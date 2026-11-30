@@ -2,7 +2,12 @@
 #
 #   cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo root> -DPROJECT_DIR=<scratch> -DMIN_TESTS=<n>
 #         [-DNDISPLAY=ON] [-DCLUSTER_PROBE=OFF] [-DPACKAGE=ON] [-DPLUGINS_FROM=<dir>]
+#         [-DAUTOMATION_TIMEOUT=<s>] [-DCLUSTER_TIMEOUT=<s>]
 #         -P run_unreal_tests.cmake
+#
+# A launch that runs into its timeout is stopped WITH the editor behind it: see
+# stop_scratch_processes.ps1 beside this file. Only a process that names PROJECT_DIR on its command
+# line can be stopped, so never point PROJECT_DIR at a project you work in.
 #
 # PLUGINS_FROM is the folder that holds BwAudio/ and BwAudioNDisplay/. It defaults to the repo's
 # bindings/unreal. Point it at build/unreal/plugins, the tree tools/unreal/pack.ps1 stages, to run
@@ -133,6 +138,55 @@ file(WRITE "${UPROJECT}" "{
 ")
 file(TO_NATIVE_PATH "${UPROJECT}" UPROJECT_NATIVE)
 
+# Every launch below goes through cmd.exe or a bootstrap executable, and execute_process's TIMEOUT
+# kills only the process it started. The editor or game behind it would live on and hold this
+# scratch project and the UnrealBuildTool mutex, so the NEXT run fails. stop_scratch_processes.ps1
+# stops a process only when its image name is one of `names` AND its command line names this
+# scratch folder. No other Unreal process can match: an editor open on another project does not
+# have this folder on its command line.
+set(STOP_PS1 "${CMAKE_CURRENT_LIST_DIR}/stop_scratch_processes.ps1")
+set(SCRATCH_NAMES "UnrealEditor-Cmd.exe,BwaTestHost.exe")
+file(TO_NATIVE_PATH "${PROJECT_DIR}" PROJECT_DIR_NATIVE)
+function(bwa_stop_scratch_processes why)
+  execute_process(
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${STOP_PS1}" -Under "${PROJECT_DIR_NATIVE}" -Names "${SCRATCH_NAMES}"
+    RESULT_VARIABLE stop_rc OUTPUT_VARIABLE stop_out ERROR_VARIABLE stop_err TIMEOUT 120)
+  string(STRIP "${stop_out}${stop_err}" stop_out)
+  if(NOT stop_out STREQUAL "")
+    message(STATUS "run_unreal_tests: ${why}:\n${stop_out}")
+  endif()
+  if(NOT stop_rc EQUAL 0)
+    message(WARNING "run_unreal_tests: could not stop every process a launch left behind (${stop_rc}). Look for "
+                    "UnrealEditor-Cmd.exe with '${PROJECT_DIR_NATIVE}' on its command line before the next run.")
+  endif()
+endfunction()
+
+# A result that is not a number is CMake's own text for a launch it had to end. One such result
+# among several (the two cluster nodes) is enough. It fails the run, whatever the launch wrote
+# before it hung: a process that logs its result and then never exits is a finding, and a pass
+# read from its log would hide it.
+function(bwa_after_launch what timeout results log)
+  foreach(r IN LISTS results)
+    if(NOT r MATCHES "^-?[0-9]+$")
+      message(STATUS "run_unreal_tests: ${what} did not finish in ${timeout} s (${r})")
+      bwa_stop_scratch_processes("stopping what ${what} left running")
+      message(FATAL_ERROR "run_unreal_tests: ${what} did not finish in ${timeout} s and was stopped. See ${log}")
+    endif()
+  endforeach()
+endfunction()
+
+# A run that was ended from outside (ctest's own timeout, Ctrl-C) never reached the line above.
+bwa_stop_scratch_processes("a previous run into this folder left processes running")
+
+# The launch timeouts in seconds. Overridable for a slow machine, and to force one in a check of
+# the cleanup above.
+if(NOT DEFINED AUTOMATION_TIMEOUT)
+  set(AUTOMATION_TIMEOUT 1500)
+endif()
+if(NOT DEFINED CLUSTER_TIMEOUT)
+  set(CLUSTER_TIMEOUT 600)
+endif()
+
 # ---- 2. build ----------------------------------------------------------------------------------
 message(STATUS "run_unreal_tests: building BwaTestHostEditor (the log is ${PROJECT_DIR}/build.log)")
 execute_process(
@@ -152,12 +206,13 @@ endif()
 # string at the semicolon inside -ExecCmds (the "; Quit" is then lost and the editor never exits),
 # and written back into a string it puts a semicolon between its elements (Unreal then reads
 # "-nosound;-ReportExportPath=..." as one switch it does not know, and opens its own audio device).
-function(bwa_launch name timeout out_rc switches)
+function(bwa_launch name timeout out_rc log switches)
   set(bat "${PROJECT_DIR}/${name}.cmd")
   file(TO_NATIVE_PATH "${EDITOR}" exe)
   file(WRITE "${bat}" "@echo off\r\n\"${exe}\" \"${UPROJECT_NATIVE}\" ${switches}\r\nexit /b %ERRORLEVEL%\r\n")
   file(TO_NATIVE_PATH "${bat}" bat_native)
   execute_process(COMMAND cmd /c "${bat_native}" RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET TIMEOUT ${timeout})
+  bwa_after_launch("the launch '${name}'" ${timeout} "${rc}" "${log}")
   set(${out_rc} "${rc}" PARENT_SCOPE)
 endfunction()
 
@@ -169,7 +224,7 @@ file(REMOVE "${LOG}")
 file(TO_NATIVE_PATH "${REPORT}" REPORT_NATIVE)
 file(TO_NATIVE_PATH "${LOG}" LOG_NATIVE)
 message(STATUS "run_unreal_tests: running the automation suite (the log is ${LOG})")
-bwa_launch(run_automation 1500 rc
+bwa_launch(run_automation ${AUTOMATION_TIMEOUT} rc "${LOG}"
   "-ExecCmds=\"Automation RunTests BwAudio; Quit\" -unattended -nopause -nosplash -NullRHI -nosound -ReportExportPath=\"${REPORT_NATIVE}\" -abslog=\"${LOG_NATIVE}\"")
 
 # ---- 4. judge ----------------------------------------------------------------------------------
@@ -296,7 +351,8 @@ if(NDISPLAY AND CLUSTER_PROBE)
   endforeach()
   message(STATUS "run_unreal_tests: launching a two-node nDisplay cluster (primary '${primary}', secondary 'BwaSecondary')")
   # Two COMMANDs run concurrently. The primary waits for the secondary to join, so they must.
-  execute_process(${cmds} RESULTS_VARIABLE rcs OUTPUT_QUIET ERROR_QUIET TIMEOUT 600)
+  execute_process(${cmds} RESULTS_VARIABLE rcs OUTPUT_QUIET ERROR_QUIET TIMEOUT ${CLUSTER_TIMEOUT})
+  bwa_after_launch("the cluster probe" ${CLUSTER_TIMEOUT} "${rcs}" "${PROJECT_DIR}/cluster-${primary}.log and ${PROJECT_DIR}/cluster-BwaSecondary.log")
   bwa_probe_line("${PROJECT_DIR}/cluster-${primary}.log" p)
   bwa_probe_line("${PROJECT_DIR}/cluster-BwaSecondary.log" s)
   message(STATUS "run_unreal_tests: primary:   ${p}")
@@ -342,6 +398,8 @@ if(PACKAGE)
   file(TO_NATIVE_PATH "${PROJECT_DIR}/packaged.log" plog)
   execute_process(COMMAND "${GAME}" -BwaProbe -nosound -NullRHI -unattended -nosplash "-abslog=${plog}"
                   RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET TIMEOUT 300)
+  # The staged executable is a bootstrap that starts the game under Binaries/Win64.
+  bwa_after_launch("the packaged game" 300 "${rc}" "${PROJECT_DIR}/packaged.log")
   bwa_probe_line("${PROJECT_DIR}/packaged.log" g)
   message(STATUS "run_unreal_tests: packaged: ${g}")
   if(NOT g MATCHES "decided=1 owns=1 ready=1 fallback=0 backend=null channels=4 playing=1")

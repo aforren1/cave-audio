@@ -411,6 +411,14 @@ count. `-DPACKAGE=ON` also cooks and stages the game and runs the staged executa
 the DLL, a loose layout and a loose clip are found there. `-DPLUGINS_FROM=<dir>` takes the two
 plugin folders from another place than this repository: see [Distribution](#distribution).
 
+A launch that runs into its timeout fails the run, and it is stopped together with the editor
+behind it. CMake stops only the `cmd.exe` it started, so `test/stop_scratch_processes.ps1` stops
+the rest: each `UnrealEditor-Cmd.exe` whose command line names the scratch project folder, with
+its child processes. No other Unreal process can match, an editor open on your own project
+included. The runner does the same at the start of a run, for a run that was ended from outside.
+Do not point `-DPROJECT_DIR` at a project you work in. `-DAUTOMATION_TIMEOUT=<s>` (1500) and
+`-DCLUSTER_TIMEOUT=<s>` (600) set the two timeouts.
+
 The suite uses the **manual sink** and pumps blocks itself (`bwa_render_block`). Audio time moves
 only when a test renders, and world time only when a test ticks, so "a clip shorter than a frame
 fires `OnFinished` exactly once" is decided by construction, and a scheduled onset is checked on
