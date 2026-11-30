@@ -35,14 +35,16 @@ languages' generators agree. [`examples/minimal.c`](../examples/minimal.c) is th
 |---|---|---|
 | C | [`examples/minimal.c`](../examples/minimal.c) | `bwa_minimal` |
 | Unity | [`bindings/unity/Samples~/MinimalOrbit/`](../bindings/unity/Samples~/MinimalOrbit/) | import the sample from the Package Manager |
+| Unreal | [`BwaMinimalOrbit.cpp`](../bindings/unreal/BwAudio/Source/BwAudio/Private/BwaMinimalOrbit.cpp) | place a **BwAudio Minimal Orbit** actor in an empty level and press Play |
 | Godot | [`bindings/godot/demo/minimal.gd`](../bindings/godot/demo/minimal.gd) | `godot --path bindings/godot res://demo/minimal.tscn` |
 | Python | [`bindings/python/examples/minimal.py`](../bindings/python/examples/minimal.py) | `uv run examples/minimal.py` |
 | MATLAB or Octave | [`bindings/matlab/examples/minimal.m`](../bindings/matlab/examples/minimal.m) | `minimal` |
 | Web | [`bindings/web/example/index.html`](../bindings/web/example/index.html) | `node bindings/web/example/serve.mjs`, then open the page and press Start |
 
 The C, Godot, Python and MATLAB/Octave copies also take `--tests`, which forces the offline sink
-and self-checks, so ctest runs them with no audio device attached. The Unity sample and the web page
-are checked by hand.
+and self-checks, so ctest runs them with no audio device attached. The Unreal copy is self-checked
+by an automation test on the manual sink (`BwAudio.Sample.MinimalOrbitSelfCheck`). The Unity sample
+and the web page are checked by hand.
 
 ## Coordinate seam (the part that silently ruins spatial audio)
 
@@ -63,8 +65,10 @@ boundary:
   to room identity). Then apply the CAVE registration matrix that maps Unity world →
   room/Motive origin. Motive's ground plane is calibrated to deck center, so the real
   mapping lives in that matrix. The bare X-negation is only the handedness part.
-- **Unreal** is left-handed, Z-up, centimeters. Convert to room meters and apply the
-  registration matrix the same way.
+- **Unreal** is left-handed, Z-up, centimeters, +X forward and +Y right. Forward and up do not
+  agree with the room's, so the conversion is an axis map and a unit change: room
+  `(x, y, z) = (-Y, Z, X) / 100`, and a quaternion `(X, Y, Z, W)` becomes `(Y, -Z, -X, W)`. An
+  unrotated actor still maps to a room identity. Then apply the registration the same way.
 
 Get this wrong and sources end up mirrored or rotated 90°. Budget time to verify the
 conversion with a known-position test source before trusting anything else.
@@ -687,7 +691,8 @@ How it behaves:
 
 The binding names no cluster toolkit. The lines that ask yours live in your project.
 
-The ownership switch is Unity-only for now. Godot's `BwaEngine` always owns audio.
+Unreal has the same switch, with nDisplay as its built-in provider (see [Unreal](#unreal)).
+Godot's `BwaEngine` always owns audio.
 
 ### Creating things at run time
 
@@ -1385,17 +1390,102 @@ one message that the control side applies as one commit.
 
 `bwa_set_output_capture` is absent from both layers. Tap the output with `outputNode()` instead.
 
-## Unreal (notes, not yet implemented)
+## Unreal
 
-Same library, same C ABI, linked as a module. The per-engine work mirrors Unity:
+**Implemented as two UE 5 plugins: [`bindings/unreal/`](../bindings/unreal/).** Its
+[README](../bindings/unreal/README.md) is the manual: install (a release zip or the `unreal`
+branch, both source plus the engine DLL), the components, nDisplay, the tests, distribution. This section carries only what belongs in the cross-engine comparison. Start with the
+**BwAudio Minimal Orbit** actor, the orbiting click on an `ABwaEngine` plus a
+`UBwaPushEmitterComponent`.
 
-- A subsystem (for example, a `UGameInstanceSubsystem`) owns `bwa_create`/`start`/`stop`/
-  `destroy` and runs the centralized per-frame push from a single tick, for the same
-  ordering reason as Unity's manager.
-- A scene component reads `GetActorLocation` (and head pose via a NatNet bridge or
-  LiveLink) each tick, converts UE LH/Z-up/cm → room RH/m via the registration
-  matrix, and pushes through the same calls.
-- No FMOD/Unreal-audio involvement; the engine is purely a control client.
+It is built and tested against Unreal Engine 5.8 on Windows x64, on the offline sinks. It has not
+been on the rig.
+
+### The binding
+
+No 1:1 binding layer, as in Godot: Unreal C++ includes `bw_audio.h`, so every call lives on the
+class that owns its handle. `BwAudioLibrary` is the engine as an Unreal external module (the
+header, the import library and the DLL, all staged build output). The DLL is delay-loaded by full
+path at module load and its major.minor is checked against the header, as the Python and MATLAB
+bindings do. On a mismatch no engine starts.
+
+| Unity | Unreal |
+|---|---|
+| `Engine` (a MonoBehaviour singleton, `DontDestroyOnLoad`) | `ABwaEngine`, a level actor, one per world, plus `UBwaSubsystem`, a world subsystem that locates it and hooks the frame |
+| `Room` (statics) | `FBwaRoomFrame`, a value the subsystem holds per world |
+| `SourceBase` / `Emitter` / `PushEmitter` | `UBwaSourceComponent` / `UBwaEmitterComponent` / `UBwaPushEmitterComponent` |
+| `AmbisonicBed` | `UBwaAmbisonicBedComponent` |
+| `AcousticGeometry` / `DynamicAcousticGeometry` / `MaterialAsset` | `UBwaAcousticGeometryComponent` / `UBwaDynamicAcousticGeometryComponent` / `UBwaMaterial` |
+| `RoomConstraints` + `RoomView`, `SpeakerView`, the `Engine` gizmos | `UBwaRoomConstraintsComponent`, `UBwaSpeakerViewComponent`, the engine actor's debug view. Debug lines, so not in a Shipping build |
+| `OwnsAudioPredicate`, `ListenerProvider` | `FBwaCluster::OwnsAudioPredicate`, `FBwaCluster::ListenerProvider`, and `IBwaClusterProvider` for a toolkit integration |
+| StreamingAssets | `Content/BwAudio`, staged as loose files |
+| **GameObject > BwAudio > CAVE Rig** | **Tools > BwAudio > Create CAVE Rig** |
+
+What differs, and why:
+
+- **The engine does not outlive its level.** Unity's `Engine` survives scene loads. `ABwaEngine`
+  owns the native engine from its bring-up to its `EndPlay`, so opening another level restarts
+  it. The registration is per world for the same reason: two worlds in one editor process (the
+  editor's and PIE's) must not share one.
+- **Bring-up needs no deferral.** Unity brings the engine up in `Start` because a cluster toolkit
+  may learn its role in an `Awake` of the same order. nDisplay knows its role before any world
+  exists. So `ABwaEngine` comes up in `UBwaSubsystem::OnWorldBeginPlay`, before every actor's
+  `BeginPlay`, and a level's components find it running. Held plays still exist, for an engine in
+  a level that streams in after its components.
+- **The frame hook is a world delegate, not a tick group.** Unity's manager pushes in
+  `LateUpdate`. Unreal's `UWorld::Tick` runs every tick group, then the player camera manager,
+  then two more tick groups, and only then broadcasts `OnWorldPostActorTick`. A tick function in
+  any group would read either the camera or a late mover a frame old. A paused world broadcasts
+  no such event, so the pump also runs from `OnWorldTickEnd` then.
+- **Components wait by being told.** Unity's components retry every frame until an `Engine` has
+  decided. Unreal's register with the subsystem and are called when the engine decides and when
+  it goes, so there is no `ComponentWaitFrames`.
+- **The listener has a default.** With nothing assigned it follows the first local player's
+  camera, as left by the camera manager that frame. Unity's rig binds the main camera at edit
+  time, and Unreal's camera does not exist then.
+- **The suite pumps the manual sink.** The Unity suite runs the null sink and waits in wall time,
+  because its binding does not bind `bwa_render_block`. The Unreal suite renders blocks itself,
+  so its order is lockstep and a scheduled onset is checked on the sample.
+
+`bwa_set_output_capture` is not wrapped, for the reason every binding gives: its callback runs on
+the audio thread. `bwa_render_block` is, as `ABwaEngine::RenderBlock`.
+
+### The seam
+
+Unreal shares neither "up" nor "forward" with the room, so the conversion is the axis map in the
+coordinate section above and not a single mirror. Three things follow that differ from Unity:
+
+- **Mesh winding is kept, not reversed.** Unreal's front normal for a triangle is the reverse
+  cross product in a left-handed frame, which is the engine's counter-clockwise rule in a
+  right-handed one. Only a mirrored transform swaps two indices. An automation test bakes the
+  engine's own cube and checks that every normal points outward.
+- **Yaw reverses, as in Unity.** `bwa_bed_set_orientation` turns left for a positive angle and
+  `FRotator::Yaw` turns right. Pitch and roll keep their sense.
+- **Room Origin's forward is its +X.** The red arrow is the layout's +z.
+
+### nDisplay
+
+In Unreal a cluster is nDisplay, so it is the counterpart of the toolkit `OwnsAudioPredicate`
+exists for in Unity. The `BwAudioNDisplay` companion plugin registers an `IBwaClusterProvider`:
+
+- The **primary node** owns audio. Every other node is inert in the Unity non-owner sense.
+- The **root actor** is the room origin when none is assigned, and on a cluster node its common
+  view point is the fed listener.
+- **The root actor is named late.** The role is known before any world exists, but nDisplay picks
+  its root actor, or spawns one, after every `BeginPlay` and before the first tick. The bring-up
+  does not wait for it. The engine holds the registration log line and the listener binding
+  until nDisplay has named it, which is in the first frame, before the first commit.
+- **Failover is not followed.** The decision is made once.
+- It is a separate plugin, not a module of `BwAudio`, because every module of an enabled plugin is
+  built: one that named nDisplay would pull it into every project that wants audio.
+- It is **off until the project enables it**. Unreal enables any plugin it finds in a project's
+  `Plugins` folder, and a release puts both plugins there, so the companion's descriptor says
+  `"EnabledByDefault": false`. An nDisplay project adds it to the `Plugins` list of its
+  `.uproject`. The editor reports a project that has nDisplay enabled and the companion not: the
+  engine actor's status warns, and **Tools > BwAudio > Check Project** offers to enable it.
+
+An explicit `FBwaCluster::OwnsAudioPredicate` wins over it. The README's nDisplay section has the
+frame relationship and what has been run.
 
 ## Profile: desk or CAVE, from the engine's view
 
@@ -1419,6 +1509,22 @@ on the machine.
 | Is it in use | `Engine.UsingFallback` | `is_using_fallback()` |
 | The profile that runs | `Engine.ActiveProfile` | `get_active_profile()` |
 | The check | `Engine.DevicePresent(profile, sink, device)` | `BwaEngine.is_device_present(profile, sink, device)` |
+
+Unreal has the same fallback (`FallbackProfile`, `FallbackSink`, `FallbackDevice`,
+`bFallbackOnlyInDevBuilds`, `ABwaEngine::IsUsingFallback`, `UBwaStatics::IsDevicePresent`). The
+four settings are not on the engine actor: they are machine settings of the project (see below).
+Its gate is the editor and non-Shipping builds. On a node of a running nDisplay cluster it is
+taken only with an explicit rehearsal opt-in (`-BwaDeskFallback` on the command line, or a
+project setting), only on the node that owns audio, and never in a Shipping build.
+
+**Unreal keeps the machine's settings in the project, not in the level.** The profile, the sink,
+the device, the sample rate and block size, the layout file, the fallback, the NatNet connection
+and the two measured latencies (pose prediction, display) are `UBwaSettings::Machine`
+(Project Settings > Plugins > BwAudio), so every level of a project runs one rig. An engine actor
+uses its own copy only while its **Override Project Settings** is on. The command line wins over
+both for one launch (`-BwaProfile=`, `-BwaSink=`, `-BwaDevice=`, `-BwaLayout=`), and a switch that
+does not parse stops the start. Unity and Godot keep these fields on the engine node of each
+scene. The Unreal README has the reference, under "Machine settings".
 
 Set the fallback profile to CaveSim or Binaural, leave its sink on Auto and its device empty, and
 keep the rig settings as they are. At a desk the node logs one `DESK FALLBACK` line and opens the

@@ -115,6 +115,28 @@ if(BWA_ENGINE_SDK)
   return()
 endif()
 
+# MSVC before 19.38 (toolset 14.38, Visual Studio 2022 version 17.8) cannot build the engine, and
+# the failure it shows invites a wrong fix. Its /experimental:c11atomics rejects _Atomic(T*) with
+# C7706 (rt.c's tracker slot). The spelling it does accept, `T* _Atomic`, compiles with no error
+# to wrong code: measured on 19.36, the engine builds and rt_set_tracker stores nothing.
+# Stop here instead, before anything is fetched. A Visual Studio 2022 install can default
+# to an old side-by-side v143 toolset while it also carries a good one, so the message says how to
+# select one. It names CMAKE_VS_GLOBALS and not `-T version=`: in that install state CMake takes
+# `-T version=<newest>` for the default and changes nothing, so the old toolset still compiles.
+# Below the SDK-mode return on purpose: that mode compiles nothing from src/.
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 19.38)
+  message(FATAL_ERROR
+    "bw_audio: MSVC ${CMAKE_C_COMPILER_VERSION} is too old to build the engine. "
+    "The minimum is MSVC 19.38 (toolset 14.38, Visual Studio 2022 version 17.8). "
+    "Older compilers reject or miscompile C11 atomic pointers under /experimental:c11atomics.\n"
+    "Update Visual Studio, or select a newer toolset that is already installed. The installed "
+    "toolsets are the directory names in VC/Tools/MSVC of the Visual Studio installation. Use a "
+    "new build directory and give one of those names to MSBuild, for example:\n"
+    "  cmake -S . -B build -G \"Visual Studio 17 2022\" -A x64 "
+    "-DCMAKE_VS_GLOBALS=VCToolsVersion=14.44.35207\n"
+    "See docs/build.md, \"Platform\".")
+endif()
+
 # The gcc/clang counterpart of the /W4 the MSVC targets carry. Applied per target below, not
 # globally, so the fetched third-party sources keep their own warning levels.
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -741,6 +763,30 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/bw_audioConfig.cmake"
               "${CMAKE_CURRENT_BINARY_DIR}/bw_audioConfigVersion.cmake"
         DESTINATION "${BWA_INSTALL_CMAKEDIR}" COMPONENT bwa_sdk)
 
+# ---- stage the engine into the Unreal plugin (bindings/unreal/BwAudio) ----
+# An Unreal external module needs three things, where Unity needs one: the DLL, the IMPORT LIBRARY
+# the plugin links against, and the header it compiles against. All three are gitignored build
+# output, and all three come from this build, so the plugin can never be compiled against one
+# engine and loaded with another (BwAudioModule.cpp checks the version at load anyway). The layout
+# is the one Unreal's third-party plugin template uses, and BwAudioLibrary.Build.cs names the same
+# three paths. Win64 only so far: the plugin's Build.cs has no other platform block.
+if(WIN32)
+  set(BWA_UNREAL_PLUGIN "${CMAKE_SOURCE_DIR}/bindings/unreal/BwAudio")
+  if(EXISTS "${BWA_UNREAL_PLUGIN}/BwAudio.uplugin")
+    set(BWA_UNREAL_TP "${BWA_UNREAL_PLUGIN}/Source/ThirdParty/BwAudioLibrary")
+    add_custom_command(TARGET bw_audio POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory
+              "${BWA_UNREAL_PLUGIN}/Binaries/ThirdParty/BwAudioLibrary/Win64"
+              "${BWA_UNREAL_TP}/Win64" "${BWA_UNREAL_TP}/include"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:bw_audio>
+              "${BWA_UNREAL_PLUGIN}/Binaries/ThirdParty/BwAudioLibrary/Win64"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_LINKER_FILE:bw_audio>
+              "${BWA_UNREAL_TP}/Win64"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${CMAKE_SOURCE_DIR}/include/bw_audio.h" "${BWA_UNREAL_TP}/include")
+  endif()
+endif()
+
 # ---- stage runtime libraries into the Unity package (bindings/unity/Runtime/Plugins/<abi>) ----
 # Gitignored build artifacts; the UPM package picks them up so it "just works" after a build.
 # Unity keys a native plugin by its FOLDER as well as by the import settings in its .meta, so each
@@ -1291,6 +1337,46 @@ if(BWA_BUILD_TESTS)
     # The first run resolves packages and imports the project from scratch; later runs reuse its
     # Library cache. RUN_SERIAL because the editor takes an exclusive lock on that project.
     set_tests_properties(unity_playmode PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  endif()
+
+  # ---- Unreal binding: the automation suite, under ctest (opt-in) ----
+  #
+  # The Unreal counterpart of unity_playmode: bindings/unreal/test/ holds a throwaway host project
+  # whose automation tests run the real components against the real bw_audio.dll, on the manual and
+  # null sinks, in a headless editor. Opt-in for the same reason: Unreal is not a build dependency
+  # and CI has no engine.
+  #   cmake ... -DBWA_UNREAL_ROOT="C:/Program Files/Epic Games/UE_5.8"
+  #
+  # The engine reaches the host project through the plugin's staged ThirdParty folders, which the
+  # bw_audio POST_BUILD above fills on every build, so `cmake --build` then `ctest` exercises the
+  # DLL that build produced. Two entries: the plugin with the BwAudioNDisplay companion in the
+  # Plugins folder but not enabled (what installing a release gives a project), and the plugin with
+  # nDisplay and the companion enabled. The first is the proof that BwAudio needs no nDisplay, and
+  # it fails if Unreal mounted the companion or nDisplay unasked.
+  set(BWA_UNREAL_ROOT "" CACHE PATH
+      "Unreal Engine install (the folder holding Engine/); set it to run the Unreal automation suite under ctest")
+  set(BWA_UNREAL_TEST_DIR "${CMAKE_SOURCE_DIR}/build-unreal" CACHE PATH
+      "Scratch folder the Unreal host projects are staged and built in")
+  if(BWA_UNREAL_ROOT)
+    # MIN_TESTS is the floor the driver refuses to pass below, as for unity_playmode: raise it
+    # whenever a test is added, and never lower it to make a run go green.
+    add_test(NAME unreal_automation
+      COMMAND ${CMAKE_COMMAND} -DUNREAL_ROOT=${BWA_UNREAL_ROOT}
+              -DREPO=${CMAKE_SOURCE_DIR}
+              -DPROJECT_DIR=${BWA_UNREAL_TEST_DIR}/host
+              -DMIN_TESTS=80
+              -P ${CMAKE_SOURCE_DIR}/bindings/unreal/test/run_unreal_tests.cmake)
+    add_test(NAME unreal_automation_ndisplay
+      COMMAND ${CMAKE_COMMAND} -DUNREAL_ROOT=${BWA_UNREAL_ROOT}
+              -DREPO=${CMAKE_SOURCE_DIR}
+              -DPROJECT_DIR=${BWA_UNREAL_TEST_DIR}/host-nd
+              -DNDISPLAY=ON
+              -DMIN_TESTS=83
+              -P ${CMAKE_SOURCE_DIR}/bindings/unreal/test/run_unreal_tests.cmake)
+    # The first run compiles the plugin and builds the editor's derived data for the project.
+    # RUN_SERIAL because both entries drive an editor, and UnrealBuildTool takes a global mutex.
+    set_tests_properties(unreal_automation unreal_automation_ndisplay
+                         PROPERTIES TIMEOUT 3600 RUN_SERIAL TRUE)
   endif()
 
   # ---- diagnostics (built under BWA_BUILD_TESTS, but NOT registered as ctests: they print reports

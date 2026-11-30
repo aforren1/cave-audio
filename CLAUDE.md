@@ -685,7 +685,106 @@ bindings/
                        none of its Web Audio). example/ is a one-button page + serve.mjs, the tiny
                        COOP/COEP node server a local try needs. tests/ runs under node against the
                        SHIPPED module (-sENVIRONMENT includes node for that). [web]
-  unreal/              module + component — planned, not yet implemented (docs/integration.md has the notes).
+  unreal/              two UE 5 plugins and their test host (Win64; built and tested against UE 5.8).
+                       BwAudio/ is the binding: Source/ThirdParty/BwAudioLibrary is the engine as an
+                       External module (header + import lib + DLL, all STAGED build output; the DLL is
+                       delay-loaded by full path and its major.minor checked against the header in
+                       BwAudioModule.cpp), Source/BwAudio the runtime (no 1:1 shim, like Godot: each call
+                       lives on the class owning its handle), Source/BwAudioEditor the CAVE Rig item, the
+                       file picker and the Details status. FBwaRoomFrame (BwaRoom.h) is the ONE seam:
+                       Unreal LH/Z-up/cm -> room is (x,y,z) = (-Y, Z, X)/100 and q = (Y, -Z, -X, W), and a
+                       mesh KEEPS its index order (Unreal's front normal is the reverse cross product).
+                       ABwaEngine (a level actor) owns the handle; UBwaSubsystem (a world subsystem) is
+                       the per-world locator and the frame hook. Bring-up runs in OnWorldBeginPlay, before
+                       any actor's BeginPlay; the pump runs on FWorldDelegates::OnWorldPostActorTick (after
+                       every tick group AND the camera manager), with OnWorldTickEnd covering a paused
+                       world. Ownership: FBwaCluster::OwnsAudioPredicate, else the IBwaClusterProvider,
+                       else yes. BwAudioNDisplay/ is that provider for nDisplay, a SEPARATE plugin so
+                       BwAudio links no nDisplay: the primary node owns audio, the root actor is the room
+                       origin, failover is NOT followed. nDisplay names its root actor in StartScene,
+                       AFTER every BeginPlay and before the first tick (it spawns one at the first
+                       PlayerStart when the level holds none), so the engine holds the registration
+                       log line and the listener binding until IBwaClusterProvider::IsRoomOriginPending
+                       reads false (bounded, 2 s); the bring-up itself does not wait. test/ is
+                       run_unreal_tests.cmake plus the host project it stages and
+                       stop_scratch_processes.ps1, which stops the editor a timed-out launch leaves
+                       behind (matched by image name AND the scratch folder on the command line, so no
+                       other Unreal process can match) (the suite pumps the MANUAL sink itself, so it is
+                       lockstep, not wall-clock; -DNDISPLAY=ON adds a real two-node cluster probe, launched
+                       twice: ownership, then a rehearsal). Raw audio files live
+                       in Content/BwAudio and must be staged NonUFS for a packaged build.
+                       MACHINE SETTINGS: FBwaMachineSettings (BwaTypes.h) is ONE struct in two places.
+                       UBwaSettings::Machine is the project's (Project Settings > Plugins > BwAudio,
+                       DefaultGame.ini as one Machine=(...) value): profile, layout file, sink, device,
+                       sink flags, sample rate, block size, the desk-fallback group, the NatNet
+                       connection, and the two measured latencies (PosePredictionSeconds,
+                       DisplayLatencySeconds: frozen at bring-up like the rest, so NOT live-tunable in
+                       PIE). ABwaEngine::Machine
+                       is a level's own copy, used only while bOverrideProjectSettings is on (off by
+                       default), and then it replaces the project's AS A WHOLE, never per value. Room
+                       Origin, the listener (bFeedListener included), the room box, reverb and the live
+                       knobs stay on the actor. The command line wins over
+                       both: -BwaProfile=, -BwaSink=, -BwaDevice=, -BwaLayout= ("default" = the default
+                       device / the built-in grid), -BwaDeskFallback. FBwaCommandLine::Parse +
+                       FBwaEffectiveSettings::Resolve (BwaStatics.h) are the rule, PURE, and
+                       ABwaEngine::GetSettings is the one reader: frozen at bring-up, re-resolved on
+                       each call before it (the Details status and the editor's debug view read it).
+                       A switch that cannot be used (bad value, EMPTY value, the same switch twice with
+                       two values, ANY other -Bwa* switch, and a -BwaLayout file that is not on disk,
+                       which BringUp adds on the OWNING node only, because the pure rule reads no
+                       disk, Binaural would otherwise run the default grid, and a launcher gives every
+                       node the same switches while the file may be on the audio machine alone) is an
+                       error and NO engine starts, which is
+                       why the test host's probe switches are -HostProbe*. The parser walks
+                       FParse::Token, NOT FParse::Value: Value stops an unquoted value at ',' or ')'
+                       and does not look inside a quoted argument. (On Windows LaunchWindows.cpp
+                       rewrites "-K=a b" to -K="a b" before FCommandLine is set, so both quotings
+                       arrive alike there; the parser takes either.) One "[bw_audio] settings:" line
+                       at bring-up states every value with its source, on EVERY node. The rig item
+                       leaves a new engine on the project's settings and writes the project's Layout
+                       File instead (FBwaCaveRig::AdoptLayoutFile). CLUSTER REHEARSAL: the desk
+                       fallback on a cluster node needs UBwaSettings::bDeskFallbackOnCluster or
+                       -BwaDeskFallback (never a level: the struct has no such field), the node must
+                       have DECIDED that it owns audio, and the build must not be Shipping whatever
+                       bFallbackOnlyInDevBuilds says; the DESK FALLBACK line is then an Error that
+                       says CLUSTER REHEARSAL. TEST TRAP: the automation framework lowers a message a
+                       test registered with AddExpectedError to Verbose BEFORE any output device sees
+                       it (errors and warnings go through GWarn, which is the framework's filter), so
+                       FLogCapture reads an expected error as "Log:" and cannot assert its level.
+                       EDITOR: FBwaProjectCheck::IsCompanionMissing (nDisplay enabled, BwAudioNDisplay
+                       not, no provider and no OwnsAudioPredicate) feeds the engine's BwAudio Status
+                       and Check Project, whose fix is IProjectManager::SetPluginEnabled +
+                       SaveCurrentProjectToDisk (what UAssetGuideline does; edits the .uproject, needs
+                       a restart). UNREAL'S OWN
+                       AUDIO: there is no project setting for "no audio device", only -nosound, and a
+                       plugin CANNOT add that switch. Unreal reads it when it pre-initializes the
+                       audio device manager at EDelayedRegisterRunPhase::IniSystemReady
+                       (AudioDeviceManager.cpp), one step BEFORE the EarliestPossible plugin modules
+                       load. Appending -nosound from StartupModule was tried (2026-11-30): the plugin
+                       logged it and Unreal opened its device anyway. What works: the BwAudio module
+                       (PreDefault, ahead of UEngine::Init) sets the console variable
+                       au.AudioMixerModuleName to a name that is no module, in a game process only
+                       (never the editor or a commandlet; -enablesound or
+                       UBwaSettings::bTurnOffUnrealAudio=false keeps Unreal's audio). Unreal's audio
+                       init then FAILS on purpose ("Audio Device Manager Initialization Failed!", a
+                       warning on every launch) and it runs with no device manager. Not identical to
+                       -nosound: FApp::CanEverRenderAudio() stays true. On an editor executable with
+                       -game, the Platform Audio API editor preference overrides the variable. The
+                       cluster probe and the packaged game are launched WITHOUT -nosound and must
+                       log both lines; -DPROBE_EXTRA_ARGS=-DeterministicAudio turns that check red.
+                       Do not move the module to a later loading phase. The ini route (a blank
+                       [Audio] AudioMixerModuleName) also silences the editor and can be SAVED from
+                       memory, and UE4's AudioDeviceModuleName is not read in 5.8.
+                       DISTRIBUTION: tools/unreal/pack.ps1 stages both plugins as SOURCE plus the
+                       Windows engine into build/unreal/plugins and zips them (bw_audio-unreal-<ver>.zip,
+                       unzip into Plugins/); a tag also publishes that stage to the `unreal` branch,
+                       tagged unreal/v<ver>, for a submodule under Plugins/. The pack loads the DLL and
+                       refuses a header of another version. BwAudioNDisplay.uplugin says
+                       "EnabledByDefault": false, because Unreal enables anything it finds in a
+                       project's Plugins folder and this one drags nDisplay in; the plain suite keeps
+                       the companion in Plugins/ unlisted and fails if Unreal mounted it. CI packs but
+                       CANNOT COMPILE the plugins (no Unreal on a hosted runner): the compile check is
+                       the suite run with -DPLUGINS_FROM=build/unreal/plugins on a machine with UE.
 cmake/                 bw_audioConfig.cmake.in + bwa_bindings.cmake. The first is the package config
                        the ENGINE SDK installs (`cmake --install <build> --prefix <sdk> --component
                        bwa_sdk`), which is how a binding links a PREBUILT engine instead of
@@ -751,15 +850,16 @@ The `linux` and `macos` jobs SHIP the same way since 2026-09-15: each builds its
 GDExtension (both flavours) and uploads a standalone engine artifact (`bw_audio-linux-x64-<ver>`,
 `bw_audio-macos-universal-<ver>`, the latter a UNIVERSAL x86_64+arm64 build) plus a fixed-name
 `linux-pack-input` / `macos-pack-input` the `package` job downloads. So both bindings now carry FOUR
-platforms' engine libraries and a tagged release has EIGHTEEN assets (nine of them Python wheels,
-see below).
+platforms' engine libraries and a tagged release has NINETEEN assets (nine of them Python wheels,
+see below; the nineteenth is the Unreal plugins zip, added on the unreal-dev branch and not yet
+through a tagged run).
 
 BUILDING AND PACKING ARE TWO JOBS since 2026-09-16. `windows` builds and tests the Windows engine
 and every binding that links it, waits for NOTHING, and ends by uploading its own fixed-name
 `windows-pack-input` the way the other three jobs do. `package` is the one that waits (`needs:
 [windows, android, linux, macos, wheels]`): it compiles nothing, downloads the four pack inputs plus
-the release wheels, packs the Godot addon, the Unity package and the MATLAB toolbox, and on a tag
-cuts the release. The per-platform engine artifacts are uploaded by the jobs that built them, so
+the release wheels, packs the Godot addon, the Unity package, the Unreal plugins and the MATLAB
+toolbox, and on a tag cuts the release. The per-platform engine artifacts are uploaded by the jobs that built them, so
 they survive a packing failure. Two consequences in the scripts: the windows job now builds the
 `template_release` Godot flavour itself (the pack used to), and `tools/godot/pack.ps1` has a
 `-WindowsFrom` switch beside its three cross-platform ones. Two wrinkles worth knowing: the Godot addon keeps the Linux engine
@@ -1379,7 +1479,7 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
   and otherwise says UNDETERMINED: a 3-speaker "OK" from positions alone would be a guess. And the
   room frame's right is -x (right-handed, +y up, +z ahead): the runbook said "step right, +x grows"
   until 2026-09-29, which would have sent someone to mirror a correct Motive setup.
-- **A shipped artifact must not cite a doc it does not ship.** Both packs run
+- **A shipped artifact must not cite a doc it does not ship.** All three packs (Unity, Godot, Unreal) run
   `tools/dist/doc-pointers.ps1`, which rewrites repo-doc references in the staged tree to
   permalinks at the packed commit and then fails the pack on any relative `.md` reference the
   stage cannot satisfy. The 0.4.0 Godot zip shipped three dangling ones.
@@ -1449,7 +1549,7 @@ freely. It still follows the US English rule above.
 - `docs/api.md` — C ABI reference and per-call threading semantics.
 - `docs/spatialization.md` — DBAP, moving observer, binaural decode (3rd-order), speaker alignment.
 - `docs/materials.md` — material/geometry model → Steam Audio occlusion + reflections → the bus.
-- `docs/integration.md` — Unity + Godot bindings + the per-engine coordinate seams; Unreal notes.
+- `docs/integration.md` — Unity + Godot + Unreal bindings + the per-engine coordinate seams.
 - `docs/build.md` — platform, dependencies, licensing, Dante config.
 - `docs/web.md` — the browser target: the settled two-thread decision, the measured toolchain
   verdicts (wasi-sdk, Emscripten, zig), the OS shim under wasm, the AudioWorklet sink and the JS

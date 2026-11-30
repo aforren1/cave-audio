@@ -1,0 +1,38 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.0.0-dev",
+	"FriendlyName": "BwAudio",
+	"Description": "Control client for the bw_audio spatial audio engine: a speaker array over ASIO/Dante and a binaural monitor. Unreal sends control only (triggers, source positions, the listener pose); no rendered audio crosses the boundary.",
+	"Category": "Audio",
+	"CreatedBy": "brainworks",
+	"CreatedByURL": "https://github.com/aforren1/cave-audio",
+	"DocsURL": "https://github.com/aforren1/cave-audio/blob/main/bindings/unreal/README.md",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"SupportedTargetPlatforms": [
+		"Win64"
+	],
+	"Modules": [
+		{
+			"Name": "BwAudio",
+			"Type": "Runtime",
+			"LoadingPhase": "PreDefault",
+			"PlatformAllowList": [
+				"Win64"
+			]
+		},
+		{
+			"Name": "BwAudioEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Win64"
+			]
+		}
+	]
+}

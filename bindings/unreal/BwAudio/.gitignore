@@ -1,0 +1,6 @@
+# UnrealBuildTool output, written in place when the plugin sits in a project's Plugins folder.
+/Binaries/
+/Intermediate/
+# The engine header is staged beside the import library by the CMake build (the repo's
+# include/bw_audio.h is the one source). The *.lib and *.dll rules at the repo root cover the rest.
+/Source/ThirdParty/BwAudioLibrary/include/

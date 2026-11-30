@@ -3,7 +3,8 @@
 # ASCII ONLY, like the pack scripts that call it: Windows PowerShell 5.1 reads a BOM-less .ps1 as
 # ANSI, so a stray em-dash becomes mojibake and breaks the PARSER.
 #
-# The problem this solves: every artifact this repo ships (the Godot addon zip, the Unity tarball)
+# The problem this solves: every artifact this repo ships (the Godot addon zip, the Unity tarball,
+# the Unreal plugins zip)
 # carries CODE, not the repo's docs/ tree. Any reference to a repo doc that survives into the stage
 # therefore points at a file the installing user does not have. A dogfooding report found exactly
 # that in bw_audio-godot-0.4.0.zip: playground.gd and scenes.gd cited api.md, THIRD_PARTY-NOTICES.md

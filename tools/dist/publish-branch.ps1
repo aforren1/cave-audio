@@ -13,6 +13,9 @@
 #   unity   ->  package.json at the root   UPM installs from a git URL only when package.json is at
 #                                          the ref's root:
 #                                            https://github.com/aforren1/cave-audio.git#unity
+#   unreal  ->  BwAudio/ and               Unreal has no installer that takes a git ref. A project
+#               BwAudioNDisplay/           takes the branch as a SUBMODULE under Plugins/, and that
+#                                          needs the engine DLL in the tree, which main never has.
 #
 # Each publish is a NORMAL COMMIT on the branch, not a force-push. The Asset Library pins a specific
 # commit hash, and rewriting history would eventually leave a published entry pointing at a commit
@@ -38,7 +41,7 @@
 #   powershell -File tools/dist/publish-branch.ps1 -Branch unity -Source build/upm/package -Version 0.4.0 -Tag unity/v0.4.0
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [string] $Branch,   # orphan branch to publish to (godot | unity)
+    [Parameter(Mandatory)] [string] $Branch,   # orphan branch to publish to (godot | unity | unreal)
     [Parameter(Mandatory)] [string] $Source,   # directory whose CONTENTS become the branch root
     [string] $Version = 'dev',
     [string] $Tag,                             # optional tag for the published commit (unity/v0.4.0)
