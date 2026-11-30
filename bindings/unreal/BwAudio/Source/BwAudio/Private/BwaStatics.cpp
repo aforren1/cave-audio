@@ -72,6 +72,7 @@ TFunction<bool()> FBwaTestSeams::DevBuildCheck;
 TFunction<bool()> FBwaTestSeams::PresentCheck;
 TFunction<uint32()> FBwaTestSeams::OutputLatencyCheck;
 double FBwaTestSeams::ListenerSearchWarnSeconds = 10.0;
+TFunction<void()> FBwaTestSeams::AfterDrain;
 
 void FBwaTestSeams::Reset()
 {
@@ -79,6 +80,7 @@ void FBwaTestSeams::Reset()
 	DevBuildCheck = nullptr;
 	PresentCheck = nullptr;
 	OutputLatencyCheck = nullptr;
+	AfterDrain = nullptr;
 	ListenerSearchWarnSeconds = 10.0;
 }
 

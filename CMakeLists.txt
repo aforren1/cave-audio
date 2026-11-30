@@ -1340,14 +1340,14 @@ if(BWA_BUILD_TESTS)
       COMMAND ${CMAKE_COMMAND} -DUNREAL_ROOT=${BWA_UNREAL_ROOT}
               -DREPO=${CMAKE_SOURCE_DIR}
               -DPROJECT_DIR=${BWA_UNREAL_TEST_DIR}/host
-              -DMIN_TESTS=62
+              -DMIN_TESTS=63
               -P ${CMAKE_SOURCE_DIR}/bindings/unreal/test/run_unreal_tests.cmake)
     add_test(NAME unreal_automation_ndisplay
       COMMAND ${CMAKE_COMMAND} -DUNREAL_ROOT=${BWA_UNREAL_ROOT}
               -DREPO=${CMAKE_SOURCE_DIR}
               -DPROJECT_DIR=${BWA_UNREAL_TEST_DIR}/host-nd
               -DNDISPLAY=ON
-              -DMIN_TESTS=65
+              -DMIN_TESTS=66
               -P ${CMAKE_SOURCE_DIR}/bindings/unreal/test/run_unreal_tests.cmake)
     # The first run compiles the plugin and builds the editor's derived data for the project.
     # RUN_SERIAL because both entries drive an editor, and UnrealBuildTool takes a global mutex.

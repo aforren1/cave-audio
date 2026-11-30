@@ -252,6 +252,9 @@ bool FBwaTickOrder::RunTest(const FString&)
 	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Listener = nullptr; X.bListenerFromPlayerCamera = true; });
 	APlayerController* Pc = W.World->SpawnActor<APlayerController>();
 	if (!TestNotNull(TEXT("a player camera manager"), Pc->PlayerCameraManager.Get())) return false;
+	// This controller has no local player, and a camera manager only updates for one unless told
+	// otherwise. Without this line the camera never moves and the check below is vacuous.
+	Pc->PlayerCameraManager->bUseClientSideCameraUpdates = false;
 	AActor* Mover = W.SpawnActor(FVector(0, 0, 150));
 	Pc->SetViewTarget(Mover);
 	// The mover steps inside UWorld::Tick, in TG_LastDemotable. There is nothing later.
@@ -276,6 +279,7 @@ bool FBwaTickOrder::RunTest(const FString&)
 		// mover within the frame. The listener must be exactly where the camera is NOW.
 		const FVector Camera = FBwaRoomFrame().Pos(Pc->PlayerCameraManager->GetCameraLocation());
 		bOk &= Near(W.ListenerRoom(), Camera, 1e-3);
+		TestTrue(TEXT("the camera follows its target, one step behind the last tick group"), Near(Camera, FVector(0, 1.5, (double)(i - 1)), 1e-3));
 		TestTrue(TEXT("the mover moved this frame"), Near(Want, FVector(0, 1.5, (double)i)));
 	}
 	TestTrue(TEXT("the listener is this frame's camera"), bOk);

@@ -94,5 +94,9 @@ struct BWAUDIO_API FBwaTestSeams
 	static TFunction<bool()> PresentCheck;       // replaces the device-list answer at bring-up
 	static TFunction<uint32()> OutputLatencyCheck;
 	static double ListenerSearchWarnSeconds;     // 10 in use
+	// Runs inside the pump, between the event drains and the post-commit pass: the window in
+	// which a real audio thread can end a voice after its event was looked for and before its
+	// is-playing flag is read. A test renders a block there to stage that race on purpose.
+	static TFunction<void()> AfterDrain;
 	static void Reset();
 };

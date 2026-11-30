@@ -95,6 +95,36 @@ bool FBwaExplicitStop::RunTest(const FString&)
 	return true;
 }
 
+// The race the duplicate-end latch exists for, staged on purpose. With a real audio thread a voice
+// can end AFTER the frame's event drain and BEFORE the same frame's is-playing read. The edge
+// then reports the end first, and the engine's event for that same end arrives one frame later.
+// The latch must swallow it, and must not swallow the end after that.
+BWA_TEST(FBwaEndInTheRaceWindow, "Completion.EndBetweenTheDrainAndTheEdgeFiresOnce")
+bool FBwaEndInTheRaceWindow::RunTest(const FString&)
+{
+	FWorld W;
+	ABwaEngine* E = W.SpawnEngine();
+	UBwaEmitterComponent* Em = W.Emitter(Short, false);
+	int32 Finished = 0;
+	Bind(Em->OnFinished, Finished);
+	Em->Play();
+	W.Run(2);                           // 12 of its 48 blocks, and the edge has seen it playing
+	TestTrue(TEXT("mid-clip"), Em->IsPlaying() && Finished == 0);
+	bool bArmed = true;
+	FBwaTestSeams::AfterDrain = [&]() { if (bArmed) { bArmed = false; E->RenderBlock(60); } };
+	W.Tick(1);                          // the clip runs out inside the pump, after the drain
+	TestEqual(TEXT("the edge reports the end in that frame"), Finished, 1);
+	W.Tick(1);                          // and here the engine's event for the same end is drained
+	TestEqual(TEXT("the straggling event is swallowed"), Finished, 1);
+	W.Run(10);
+	TestEqual(TEXT("once"), Finished, 1);
+	Em->Clip = SubFrame;
+	Em->Play();
+	W.Render(8);
+	W.Tick(1);
+	TestEqual(TEXT("and the next end is not swallowed with it"), Finished, 2);
+	return true;
+}
 BWA_TEST(FBwaStopOnFinalBlock, "Completion.StopOnTheFinalBlockFiresOnce")
 bool FBwaStopOnFinalBlock::RunTest(const FString&)
 {

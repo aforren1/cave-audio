@@ -1242,6 +1242,7 @@ void ABwaEngine::Pump()
 	// describes the same end.
 	DrainEvents(false);
 	DrainEvents(true);
+	if (FBwaTestSeams::AfterDrain) FBwaTestSeams::AfterDrain();
 	if (!IsReady()) return;                                                 // a handler destroyed the engine
 	for (const TWeakObjectPtr<UBwaSourceComponent>& S : SourceSnapshot)
 	{
