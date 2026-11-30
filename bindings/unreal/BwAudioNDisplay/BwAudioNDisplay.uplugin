@@ -1,0 +1,31 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.23.3",
+	"FriendlyName": "BwAudio for nDisplay",
+	"Description": "Makes BwAudio cluster-aware under nDisplay: the primary node owns the audio device, the nDisplay root actor is the room origin, and its view origin is the tracked head. Enable it in every nDisplay project that uses BwAudio. BwAudio itself links no nDisplay, so it also runs in projects without it.",
+	"Category": "Audio",
+	"CreatedBy": "brainworks",
+	"CreatedByURL": "https://github.com/aforren1/cave-audio",
+	"DocsURL": "https://github.com/aforren1/cave-audio/blob/main/bindings/unreal/README.md#ndisplay",
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"Installed": false,
+	"SupportedTargetPlatforms": [
+		"Win64"
+	],
+	"Modules": [
+		{
+			"Name": "BwAudioNDisplay",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Win64"
+			]
+		}
+	],
+	"Plugins": [
+		{ "Name": "BwAudio", "Enabled": true },
+		{ "Name": "nDisplay", "Enabled": true }
+	]
+}
