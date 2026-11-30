@@ -1684,17 +1684,23 @@ namespace BwAudio
         // Load-time (Start) scene bake. The box-ONLY case uses the engine's own box helper, which also
         // seeds the ISM early-reflection room. The ABI takes it live too, but Engine only calls it here,
         // so it stays on this path. Any acoustic geometry goes through RebuildSceneMesh, which is
-        // runtime-safe and shared with the live re-bake below.
+        // runtime-safe and shared with the live re-bake below. RebuildSceneMesh bakes the box walls as
+        // plain mesh and never seeds the ISM room, so a box WITH geometry must seed it here, or the
+        // image-source early reflections get no room at all (Godot's build_static_scene does the same).
         void SetupScene()
         {
             var geos = CollectStaticGeometry();
-            if (geos.Count == 0 && enableRoomBox)
+            if (enableRoomBox)
             {
                 uint mb = ResolvePreset(roomMaterial);
                 var faces = new[] { mb, mb, mb, mb, mb, mb };
-                Bwa.bwa_scene_set_box(_eng, roomSizeMeters.x, roomSizeMeters.y, roomSizeMeters.z, faces);
-                _hasStaticMesh = true;
-                return;
+                if (geos.Count == 0)
+                {
+                    Bwa.bwa_scene_set_box(_eng, roomSizeMeters.x, roomSizeMeters.y, roomSizeMeters.z, faces);
+                    _hasStaticMesh = true;
+                    return;
+                }
+                Bwa.bwa_scene_set_ism_room(_eng, roomSizeMeters.x, roomSizeMeters.y, roomSizeMeters.z, faces);
             }
             RebuildSceneMesh(geos);
         }

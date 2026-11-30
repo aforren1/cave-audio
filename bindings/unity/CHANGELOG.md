@@ -4,6 +4,12 @@ All notable changes to `com.brainworks.bw_audio`.
 
 ## [Unreleased]
 
+### Fixed: early reflections with a room box and acoustic geometry
+
+- With `Enable Room Box` on and any `AcousticGeometry` in the scene, the image-source early
+  reflections got no room, so they were silent. The box walls still occluded. Only a box with
+  no geometry seeded the image-source room. Now both cases do.
+
 ## [0.23.3]
 
 ### Added: a pinnable git URL
