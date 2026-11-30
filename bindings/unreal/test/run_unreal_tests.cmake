@@ -132,10 +132,15 @@ endif()
 # UnrealEditor-Cmd wants -ExecCmds="a b; c" with the quote AFTER the equals sign. execute_process
 # quotes a whole argument, which Unreal reads as the one word before the first space. So each
 # launch goes through a generated batch file that spells the command line out.
-function(bwa_launch name timeout out_rc)
+#
+# The switches are ONE string in a NAMED parameter, never ARGN. ARGN is a list: it splits the
+# string at the semicolon inside -ExecCmds (the "; Quit" is then lost and the editor never exits),
+# and written back into a string it puts a semicolon between its elements (Unreal then reads
+# "-nosound;-ReportExportPath=..." as one switch it does not know, and opens its own audio device).
+function(bwa_launch name timeout out_rc switches)
   set(bat "${PROJECT_DIR}/${name}.cmd")
   file(TO_NATIVE_PATH "${EDITOR}" exe)
-  file(WRITE "${bat}" "@echo off\r\n\"${exe}\" \"${UPROJECT_NATIVE}\" ${ARGN}\r\nexit /b %ERRORLEVEL%\r\n")
+  file(WRITE "${bat}" "@echo off\r\n\"${exe}\" \"${UPROJECT_NATIVE}\" ${switches}\r\nexit /b %ERRORLEVEL%\r\n")
   file(TO_NATIVE_PATH "${bat}" bat_native)
   execute_process(COMMAND cmd /c "${bat_native}" RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET TIMEOUT ${timeout})
   set(${out_rc} "${rc}" PARENT_SCOPE)
@@ -150,8 +155,7 @@ file(TO_NATIVE_PATH "${REPORT}" REPORT_NATIVE)
 file(TO_NATIVE_PATH "${LOG}" LOG_NATIVE)
 message(STATUS "run_unreal_tests: running the automation suite (the log is ${LOG})")
 bwa_launch(run_automation 1500 rc
-  "-ExecCmds=\"Automation RunTests BwAudio; Quit\" -unattended -nopause -nosplash -NullRHI -nosound"
-  "-ReportExportPath=\"${REPORT_NATIVE}\" -abslog=\"${LOG_NATIVE}\"")
+  "-ExecCmds=\"Automation RunTests BwAudio; Quit\" -unattended -nopause -nosplash -NullRHI -nosound -ReportExportPath=\"${REPORT_NATIVE}\" -abslog=\"${LOG_NATIVE}\"")
 
 # ---- 4. judge ----------------------------------------------------------------------------------
 if(NOT EXISTS "${REPORT}/index.json")
