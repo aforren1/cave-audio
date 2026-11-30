@@ -1,6 +1,8 @@
 #include "BwaStatics.h"
 #include "BwaCluster.h"
 #include "BwaNative.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 
 // The Blueprint enums are cast straight to the C enums, so pin every value.
@@ -65,11 +67,208 @@ void FBwaCluster::ResetOverrides()
 	ListenerProvider = nullptr;
 }
 
+// ---- FBwaCommandLine ----------------------------------------------------------------------------
+
+namespace
+{
+	const TCHAR* const DefaultWord = TEXT("default");
+
+	// The generated _MAX entry is the last one and is not a value anybody may ask for.
+	template <typename TEnum>
+	FString AcceptedNames()
+	{
+		const UEnum* Enum = StaticEnum<TEnum>();
+		TArray<FString> Names;
+		for (int32 i = 0; i < Enum->NumEnums() - 1; ++i) Names.Add(Enum->GetNameStringByIndex(i));
+		return FString::Join(Names, TEXT(", "));
+	}
+
+	template <typename TEnum>
+	bool ParseEnum(const FString& Text, TEnum& Out)
+	{
+		const UEnum* Enum = StaticEnum<TEnum>();
+		for (int32 i = 0; i < Enum->NumEnums() - 1; ++i)
+		{
+			if (Enum->GetNameStringByIndex(i).Equals(Text, ESearchCase::IgnoreCase))
+			{
+				Out = static_cast<TEnum>(Enum->GetValueByIndex(i));
+				return true;
+			}
+		}
+		return false;
+	}
+
+	template <typename TEnum>
+	FString EnumName(TEnum Value) { return StaticEnum<TEnum>()->GetNameStringByValue(static_cast<int64>(Value)); }
+
+	// The same switch twice is an error only when the two disagree: a launcher may add a switch
+	// the script already has, and then nothing is ambiguous.
+	template <typename T>
+	void SetOnce(TOptional<T>& Slot, const T& Value, const TCHAR* Switch, const FString& Shown, TArray<FString>& Errors, TMap<FString, FString>& Seen)
+	{
+		if (const FString* Before = Seen.Find(Switch))
+		{
+			if (!(Slot.IsSet() && Slot.GetValue() == Value))
+			{
+				Errors.Add(FString::Printf(TEXT("-%s is on the command line twice with different values ('%s' and '%s'). Give it once."), Switch, **Before, *Shown));
+			}
+			return;
+		}
+		Seen.Add(Switch, Shown);
+		Slot = Value;
+	}
+}
+
+FBwaCommandLine FBwaCommandLine::Parse(const TCHAR* CommandLine)
+{
+	FBwaCommandLine Out;
+	if (!CommandLine) return Out;
+	TMap<FString, FString> Seen;
+	const TCHAR* Cursor = CommandLine;
+	FString Token;
+	// FParse::Token and not FParse::Value: Value stops an unquoted value at a comma or a closing
+	// parenthesis, which device names have, and it does not see a switch inside a quoted
+	// argument at all. Token gives whole arguments, with -Key="a b" kept together.
+	while (FParse::Token(Cursor, Token, false))
+	{
+		if (!Token.StartsWith(TEXT("-Bwa"), ESearchCase::IgnoreCase)) continue;
+		FString Key = Token.Mid(1), Value;
+		const bool bHasValue = Token.Mid(1).Split(TEXT("="), &Key, &Value);
+		// Exact for the device and the layout: a trailing space typed inside the quotes is part
+		// of a name that then matches nothing, and the start fails with that name in the log.
+		bool bOpenQuote = false;
+		if (Value.StartsWith(TEXT("\"")))
+		{
+			bOpenQuote = Value.Len() < 2 || !Value.EndsWith(TEXT("\""));
+			if (!bOpenQuote) Value = Value.Mid(1, Value.Len() - 2);
+		}
+		if (bOpenQuote)
+		{
+			Out.Errors.Add(FString::Printf(TEXT("-%s= has an opening quote and no closing quote."), *Key));
+			continue;
+		}
+
+		auto NeedsValue = [&](const TCHAR* Accepted) -> bool
+		{
+			if (bHasValue && !Value.IsEmpty()) return true;
+			// An empty value is what an unset variable in a launch script leaves behind, so it is
+			// never read as "the default".
+			Out.Errors.Add(FString::Printf(TEXT("-%s has no value. Accepted: %s."), *Key, Accepted));
+			return false;
+		};
+		if (Key.Equals(TEXT("BwaProfile"), ESearchCase::IgnoreCase))
+		{
+			const FString Accepted = AcceptedNames<EBwaProfile>();
+			EBwaProfile P;
+			if (!NeedsValue(*Accepted)) continue;
+			if (!ParseEnum(Value, P)) { Out.Errors.Add(FString::Printf(TEXT("-BwaProfile=%s is not a profile. Accepted: %s."), *Value, *Accepted)); continue; }
+			SetOnce(Out.Profile, P, TEXT("BwaProfile"), EnumName(P), Out.Errors, Seen);
+		}
+		else if (Key.Equals(TEXT("BwaSink"), ESearchCase::IgnoreCase))
+		{
+			const FString Accepted = AcceptedNames<EBwaSink>();
+			EBwaSink S;
+			if (!NeedsValue(*Accepted)) continue;
+			if (!ParseEnum(Value, S)) { Out.Errors.Add(FString::Printf(TEXT("-BwaSink=%s is not a sink. Accepted: %s."), *Value, *Accepted)); continue; }
+			SetOnce(Out.Sink, S, TEXT("BwaSink"), EnumName(S), Out.Errors, Seen);
+		}
+		else if (Key.Equals(TEXT("BwaDevice"), ESearchCase::IgnoreCase))
+		{
+			if (!NeedsValue(TEXT("a device name or id as UBwaStatics::GetDevices lists it, or 'default' for the backend's default device"))) continue;
+			SetOnce(Out.Device, Value.Equals(DefaultWord, ESearchCase::IgnoreCase) ? FString() : Value, TEXT("BwaDevice"), Value, Out.Errors, Seen);
+		}
+		else if (Key.Equals(TEXT("BwaLayout"), ESearchCase::IgnoreCase))
+		{
+			if (!NeedsValue(TEXT("a layout file under the BwAudio content folder or an absolute path, or 'default' for the built-in default grid"))) continue;
+			SetOnce(Out.Layout, Value.Equals(DefaultWord, ESearchCase::IgnoreCase) ? FString() : Value, TEXT("BwaLayout"), Value, Out.Errors, Seen);
+		}
+		else if (Key.Equals(TEXT("BwaDeskFallback"), ESearchCase::IgnoreCase))
+		{
+			if (bHasValue) Out.Errors.Add(FString::Printf(TEXT("-BwaDeskFallback takes no value, and the command line has '%s'."), *Token));
+			else Out.bDeskFallback = true;
+		}
+		else
+		{
+			Out.Errors.Add(FString::Printf(TEXT("-%s is not a BwAudio switch. Accepted: -BwaProfile=, -BwaSink=, -BwaDevice=, -BwaLayout=, -BwaDeskFallback."), *Key));
+		}
+	}
+	return Out;
+}
+
+const FBwaCommandLine& FBwaCommandLine::OfProcess()
+{
+	// The Details panel and the debug view ask every frame, and the answer changes only when a
+	// test swaps the seam or a module appends to the command line.
+	static FString Seen;
+	static FBwaCommandLine Parsed;
+	static bool bParsed = false;
+	const TCHAR* Now = FBwaTestSeams::CommandLine.IsSet() ? **FBwaTestSeams::CommandLine : FCommandLine::Get();
+	if (!bParsed || FCString::Strcmp(*Seen, Now) != 0)
+	{
+		Seen = Now;
+		Parsed = Parse(Now);
+		bParsed = true;
+	}
+	return Parsed;
+}
+
+// ---- FBwaEffectiveSettings ----------------------------------------------------------------------
+
+const TCHAR* FBwaEffectiveSettings::SourceText(EBwaSettingSource Source)
+{
+	switch (Source)
+	{
+	case EBwaSettingSource::Level: return TEXT("level");
+	case EBwaSettingSource::CommandLine: return TEXT("command line");
+	default: return TEXT("project");
+	}
+}
+
+void FBwaEffectiveSettings::Assign(const FBwaMachineSettings& Project, bool bProjectDeskFallbackOnCluster,
+                                   const FBwaMachineSettings* Level, const FBwaCommandLine& CommandLine)
+{
+	// The level replaces the project as a whole. A per-value mix would leave nobody able to say
+	// which device goes with which layout.
+	Values = Level ? *Level : Project;
+	Base = Level ? EBwaSettingSource::Level : EBwaSettingSource::Project;
+	ProfileFrom = SinkFrom = DeviceFrom = LayoutFrom = Base;
+	if (CommandLine.Profile.IsSet()) { Values.Profile = CommandLine.Profile.GetValue(); ProfileFrom = EBwaSettingSource::CommandLine; }
+	if (CommandLine.Sink.IsSet()) { Values.Sink = CommandLine.Sink.GetValue(); SinkFrom = EBwaSettingSource::CommandLine; }
+	if (CommandLine.Device.IsSet()) { Values.Device = CommandLine.Device.GetValue(); DeviceFrom = EBwaSettingSource::CommandLine; }
+	if (CommandLine.Layout.IsSet()) { Values.LayoutFile = CommandLine.Layout.GetValue(); LayoutFrom = EBwaSettingSource::CommandLine; }
+	// Never from the level: a saved level that turned this on would turn it on at the rig too.
+	bDeskFallbackOnCluster = bProjectDeskFallbackOnCluster || CommandLine.bDeskFallback;
+	DeskFallbackOnClusterFrom = CommandLine.bDeskFallback ? EBwaSettingSource::CommandLine : EBwaSettingSource::Project;
+	Errors = CommandLine.Errors;
+}
+
+FString FBwaEffectiveSettings::Describe() const
+{
+	auto Text = [](const FString& S, const TCHAR* WhenEmpty) { return S.IsEmpty() ? FString(WhenEmpty) : FString::Printf(TEXT("'%s'"), *S); };
+	const FBwaMachineSettings& V = Values;
+	FString Fallback = TEXT("None");
+	if (V.FallbackProfile != EBwaFallbackProfile::None)
+	{
+		Fallback = FString::Printf(TEXT("%s on sink %s, device %s, sink flags %d, %s"), *EnumName(V.FallbackProfile), *EnumName(V.FallbackSink),
+			*Text(V.FallbackDevice, TEXT("(default)")), V.FallbackSinkFlags, V.bFallbackOnlyInDevBuilds ? TEXT("dev builds only") : TEXT("any build"));
+	}
+	return FString::Printf(TEXT("profile=%s [%s], sink=%s [%s], device=%s [%s], sink flags=%d [%s], layout=%s [%s], fallback=%s [%s], "
+		"fallback on a cluster node=%s [%s], natnet server=%s, body=%s, interface=%s, group=%s, ports=%d/%d [%s], "
+		"rate=%d Hz, block=%d, pose prediction=%g s, display latency=%g s [%s]"),
+		*EnumName(V.Profile), SourceText(ProfileFrom), *EnumName(V.Sink), SourceText(SinkFrom), *Text(V.Device, TEXT("(default)")), SourceText(DeviceFrom),
+		V.SinkFlags, SourceText(Base), *Text(V.LayoutFile, TEXT("(built-in default grid)")), SourceText(LayoutFrom), *Fallback, SourceText(Base),
+		bDeskFallbackOnCluster ? TEXT("allowed") : TEXT("no"), SourceText(DeskFallbackOnClusterFrom),
+		*Text(V.NatNetServer, TEXT("(none)")), *Text(V.NatNetRigidBody, TEXT("(first)")), *Text(V.NatNetLocalInterface, TEXT("(engine decides)")),
+		*Text(V.NatNetMulticastGroup, TEXT("(default)")), V.NatNetDataPort, V.NatNetCommandPort, SourceText(Base),
+		V.SampleRate, V.BlockSize, V.PosePredictionSeconds, V.DisplayLatencySeconds, SourceText(Base));
+}
+
 // ---- FBwaTestSeams ------------------------------------------------------------------------------
 
 TFunction<bool()> FBwaTestSeams::EditorCheck;
 TFunction<bool()> FBwaTestSeams::DevBuildCheck;
 TFunction<bool()> FBwaTestSeams::PresentCheck;
+TOptional<FString> FBwaTestSeams::CommandLine;
 TFunction<uint32()> FBwaTestSeams::OutputLatencyCheck;
 double FBwaTestSeams::ListenerSearchWarnSeconds = 10.0;
 double FBwaTestSeams::ClusterFrameWaitSeconds = 2.0;
@@ -80,6 +279,7 @@ void FBwaTestSeams::Reset()
 	EditorCheck = nullptr;
 	DevBuildCheck = nullptr;
 	PresentCheck = nullptr;
+	CommandLine.Reset();
 	OutputLatencyCheck = nullptr;
 	AfterDrain = nullptr;
 	ListenerSearchWarnSeconds = 10.0;

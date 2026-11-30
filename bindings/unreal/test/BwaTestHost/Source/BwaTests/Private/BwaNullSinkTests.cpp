@@ -27,7 +27,7 @@ bool FBwaNullSinkCompletion::RunTest(const FString&)
 {
 	FLogCapture Log;
 	FWorld W;
-	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Sink = EBwaSink::Null; });
+	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Machine.Sink = EBwaSink::Null; });
 	TestTrue(TEXT("running on the offline sink"), E->IsReady() && E->GetBackend() == TEXT("null"));
 	TestTrue(TEXT("RenderBlock is the manual sink's alone"), E->RenderBlock(1) == nullptr);
 
@@ -69,7 +69,7 @@ BWA_TEST(FBwaNullSinkClock, "NullSink.HostTimeAndPlatformSecondsHelpersAgree")
 bool FBwaNullSinkClock::RunTest(const FString&)
 {
 	FWorld W;
-	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Sink = EBwaSink::Null; });
+	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Machine.Sink = EBwaSink::Null; });
 	uint64 Cs = 0, Ct = 0;
 	if (!TestTrue(TEXT("a host-stamped block"), WaitWall(W, [&]() { return E->GetClock(Cs, Ct); }, 3.0))) return false;
 	// The offline sink stamps with the real host clock, so the two routes to "400 ms from now"

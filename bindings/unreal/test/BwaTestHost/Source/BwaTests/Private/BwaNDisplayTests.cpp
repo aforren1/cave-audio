@@ -28,7 +28,7 @@ bool FBwaNDisplayProviderTest::RunTest(const FString&)
 	// Not a cluster: this process owns audio, and the desk fallback is allowed as in any editor.
 	FLogCapture Log;
 	FWorld W;
-	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.FallbackProfile = EBwaFallbackProfile::Binaural; });
+	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Machine.FallbackProfile = EBwaFallbackProfile::Binaural; });
 	TestTrue(TEXT("the editor owns audio with nDisplay enabled"), E->OwnsAudio() && E->IsReady());
 	TestTrue(TEXT("and may take a desk fallback"), E->IsFallbackAllowed());
 	// Only a cluster node waits for nDisplay to name its root actor. Here nothing is pending, so

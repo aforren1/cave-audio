@@ -1,5 +1,6 @@
-// BwaStatics.h - the engine-free calls (no ABwaEngine needed), project settings, and the test
-// seams. Everything here is game-thread only, like every other bw_audio call.
+// BwaStatics.h - the engine-free calls (no ABwaEngine needed), project settings, the rule that
+// decides which machine settings an engine runs with, and the test seams. Everything here is
+// game-thread only, like every other bw_audio call.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -34,7 +35,105 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Audio", meta = (DisplayName = "Turn Off Unreal Audio In Game", ConfigRestartRequired = true))
 	bool bTurnOffUnrealAudio = true;
 
+	/** The machine and rig settings of every BwAudio Engine in the project: the output, the
+	 *  speaker layout, the desk fallback and the tracker connection. An engine uses these unless
+	 *  its own Override Project Settings is on. The command line wins over both for one launch:
+	 *  -BwaProfile=, -BwaSink=, -BwaDevice=, -BwaLayout=. Read when an engine starts. */
+	UPROPERTY(config, EditAnywhere, Category = "Machine")
+	FBwaMachineSettings Machine;
+
+	/** Allow the desk fallback on the node of a running cluster that OWNS audio, to rehearse a
+	 *  cluster on a workstation. Off: a cluster node never takes the fallback, because on the rig
+	 *  a missing device is a fault to see. Non-Shipping builds only. Leave it off in a project
+	 *  that runs on the rig, and use the command-line switch -BwaDeskFallback for a rehearsal. */
+	UPROPERTY(config, EditAnywhere, Category = "Machine", meta = (DisplayName = "Desk Fallback On A Cluster Node (Rehearsal)"))
+	bool bDeskFallbackOnCluster = false;
+
 	virtual FName GetCategoryName() const override { return TEXT("Plugins"); }
+};
+
+/** Where an effective setting comes from. */
+enum class EBwaSettingSource : uint8
+{
+	Project,        // UBwaSettings (Project Settings > Plugins > BwAudio)
+	Level,          // the ABwaEngine's own values, with its Override Project Settings on
+	CommandLine,    // a -Bwa switch of this launch
+};
+
+/** The -Bwa switches of one command line. Every switch that starts with -Bwa belongs to this
+ *  plugin, so one that is not in the list below is an error and not ignored: a misspelled switch
+ *  on the rig must not run the default in silence.
+ *
+ *    -BwaProfile=Cave|Binaural|CaveSim|CaveBoth
+ *    -BwaSink=Auto|Asio|Null|Manual|Wasapi|CoreAudio|Alsa|AAudio|Jack
+ *    -BwaDevice=<name or id>     "default" = the backend's default device
+ *    -BwaLayout=<file>           "default" = the built-in default grid
+ *    -BwaDeskFallback            allow the desk fallback on the cluster node that owns audio
+ *
+ *  A value with spaces is quoted the Unreal way, -BwaDevice="Digiface Dante", or as one whole
+ *  argument, "-BwaDevice=Digiface Dante". Names and enum values ignore case. */
+struct BWAUDIO_API FBwaCommandLine
+{
+	TOptional<EBwaProfile> Profile;
+	TOptional<EBwaSink> Sink;
+	TOptional<FString> Device;      // set and empty: the backend's default device
+	TOptional<FString> Layout;      // set and empty: the built-in default grid
+	bool bDeskFallback = false;
+	/** One entry per switch that cannot be used. Not empty: no engine starts. */
+	TArray<FString> Errors;
+
+	/** Pure: the same string gives the same answer in any process. */
+	static FBwaCommandLine Parse(const TCHAR* CommandLine);
+	/** This process's command line, parsed once and again only when it changes. */
+	static const FBwaCommandLine& OfProcess();
+};
+
+/** The machine settings one engine runs with, and where each came from. Precedence: the command
+ *  line, then the level's own values when its override switch is on, then the project's. */
+struct BWAUDIO_API FBwaEffectiveSettings
+{
+	FBwaMachineSettings Values;
+	/** The rehearsal opt-in: the desk fallback may run on the cluster node that owns audio. */
+	bool bDeskFallbackOnCluster = false;
+
+	/** Project or Level: the source of every value the command line did not set. */
+	EBwaSettingSource Base = EBwaSettingSource::Project;
+	EBwaSettingSource ProfileFrom = EBwaSettingSource::Project;
+	EBwaSettingSource SinkFrom = EBwaSettingSource::Project;
+	EBwaSettingSource DeviceFrom = EBwaSettingSource::Project;
+	EBwaSettingSource LayoutFrom = EBwaSettingSource::Project;
+	/** Project or CommandLine. A level cannot turn this on. */
+	EBwaSettingSource DeskFallbackOnClusterFrom = EBwaSettingSource::Project;
+
+	/** The command line's errors. ABwaEngine adds one of its own at bring-up, on the node that
+	 *  owns audio, which this rule cannot find because it reads no disk: a -BwaLayout file that
+	 *  does not exist. Not empty: the engine must not start. */
+	TArray<FString> Errors;
+	bool IsValid() const { return Errors.Num() == 0; }
+
+	/** Every value with its source, on one line: what ABwaEngine logs at start. */
+	FString Describe() const;
+
+	/** Pure. Level is null for an engine that does not override the project. */
+	static FBwaEffectiveSettings Resolve(const FBwaMachineSettings& Project, bool bProjectDeskFallbackOnCluster,
+	                                     const FBwaMachineSettings* Level, const FBwaCommandLine& CommandLine)
+	{
+		FBwaEffectiveSettings Out;
+		Out.Assign(Project, bProjectDeskFallbackOnCluster, Level, CommandLine);
+		return Out;
+	}
+	static FBwaEffectiveSettings Resolve(const FBwaMachineSettings& Project, bool bProjectDeskFallbackOnCluster,
+	                                     const FBwaMachineSettings* Level, const TCHAR* CommandLine)
+	{
+		return Resolve(Project, bProjectDeskFallbackOnCluster, Level, FBwaCommandLine::Parse(CommandLine));
+	}
+	/** The same rule, written into this object. The editor asks every frame for every engine in
+	 *  the level (the Details status, the debug view), and assigning in place keeps the strings'
+	 *  storage where a fresh object would allocate each one again. */
+	void Assign(const FBwaMachineSettings& Project, bool bProjectDeskFallbackOnCluster,
+	            const FBwaMachineSettings* Level, const FBwaCommandLine& CommandLine);
+
+	static const TCHAR* SourceText(EBwaSettingSource Source);
 };
 
 UCLASS()
@@ -96,12 +195,14 @@ public:
 };
 
 /** Test seams, all unset in use. They stand in for facts no test machine can stage: the build
- *  kind, a primary device that is listed and does not open, a device with an output latency. */
+ *  kind, a primary device that is listed and does not open, a device with an output latency, the
+ *  command line of the process. */
 struct BWAUDIO_API FBwaTestSeams
 {
 	static TFunction<bool()> EditorCheck;        // stands in for GIsEditor
 	static TFunction<bool()> DevBuildCheck;      // stands in for !UE_BUILD_SHIPPING
 	static TFunction<bool()> PresentCheck;       // replaces the device-list answer at bring-up
+	static TOptional<FString> CommandLine;       // stands in for FCommandLine::Get() where the -Bwa switches are read
 	static TFunction<uint32()> OutputLatencyCheck;
 	static double ListenerSearchWarnSeconds;     // 10 in use
 	static double ClusterFrameWaitSeconds;       // 2 in use: how long a cluster origin that is not named yet is waited for

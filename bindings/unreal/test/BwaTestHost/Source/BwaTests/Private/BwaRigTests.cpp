@@ -18,8 +18,10 @@ namespace
 	const TCHAR* const NoLayout = TEXT("bwa_test_no_such_layout.json");
 
 	// The rig's primary: an array on a named ASIO device this machine does not have.
-	void RigPrimary(ABwaEngine& E) { E.Profile = EBwaProfile::Cave; E.Sink = EBwaSink::Asio; E.Device = NoDevice; }
-	void Fallback(ABwaEngine& E, EBwaFallbackProfile P, EBwaSink S = EBwaSink::Manual) { E.FallbackProfile = P; E.FallbackSink = S; }
+	void RigPrimary(FBwaMachineSettings& M) { M.Profile = EBwaProfile::Cave; M.Sink = EBwaSink::Asio; M.Device = NoDevice; }
+	void RigPrimary(ABwaEngine& E) { RigPrimary(E.Machine); }
+	void Fallback(FBwaMachineSettings& M, EBwaFallbackProfile P, EBwaSink S = EBwaSink::Manual) { M.FallbackProfile = P; M.FallbackSink = S; }
+	void Fallback(ABwaEngine& E, EBwaFallbackProfile P, EBwaSink S = EBwaSink::Manual) { Fallback(E.Machine, P, S); }
 	void Build(bool bEditor, bool bDev)
 	{
 		FBwaTestSeams::EditorCheck = [bEditor]() { return bEditor; };
@@ -65,7 +67,7 @@ bool FBwaFallbackTaken::RunTest(const FString&)
 	TestTrue(TEXT("before the bring-up it reads as the primary"), !E->IsUsingFallback() && E->GetActiveProfile() == EBwaProfile::Cave);
 	W.BeginPlay();
 	TestTrue(TEXT("running on the fallback"), E->IsReady() && E->IsUsingFallback() && E->GetActiveProfile() == EBwaProfile::CaveSim);
-	TestTrue(TEXT("the properties are untouched"), E->Profile == EBwaProfile::Cave && E->Sink == EBwaSink::Asio);
+	TestTrue(TEXT("the properties are untouched"), E->Machine.Profile == EBwaProfile::Cave && E->Machine.Sink == EBwaSink::Asio);
 	TestTrue(TEXT("the fallback's sink opened"), E->GetBackend().StartsWith(TEXT("manual")) && E->GetBackend().EndsWith(TEXT("sim)")));
 	TestEqual(TEXT("one line names both"), Log.Count(TEXT("DESK FALLBACK: the primary device is not on this machine (profile Cave, sink Asio, device 'bwa_test_no_such_device'). Running profile CaveSim on sink Manual")), 1);
 	TestEqual(TEXT("a warning in the editor, not an error"), Log.Count(TEXT("Warning: [bw_audio] DESK FALLBACK")), 1);
@@ -74,7 +76,7 @@ bool FBwaFallbackTaken::RunTest(const FString&)
 	W.Engine->Destroy(); W.Engine = nullptr;
 	ABwaEngine* B = W.SpawnEngine([](ABwaEngine& X)
 	{
-		X.Profile = EBwaProfile::Cave; X.Sink = EBwaSink::Auto; X.Device = NoDevice; X.LayoutFile = NoLayout; Fallback(X, EBwaFallbackProfile::Binaural);
+		X.Machine.Profile = EBwaProfile::Cave; X.Machine.Sink = EBwaSink::Auto; X.Machine.Device = NoDevice; X.Machine.LayoutFile = NoLayout; Fallback(X, EBwaFallbackProfile::Binaural);
 	});
 	TestTrue(TEXT("binaural fallback without a layout"), B->IsReady() && B->IsUsingFallback() && B->GetBackend().EndsWith(TEXT("direct)")));
 	return true;
@@ -87,14 +89,14 @@ bool FBwaFallbackNotTaken::RunTest(const FString&)
 	FLogCapture Log;
 	{
 		FWorld W;       // no fallback profile: a missing device is a failed start, as it always was
-		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { RigPrimary(X); X.FallbackSink = EBwaSink::Manual; });
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { RigPrimary(X); X.Machine.FallbackSink = EBwaSink::Manual; });
 		TestTrue(TEXT("no profile: decided, not running"), E->IsDecided() && !E->IsReady() && !E->IsUsingFallback());
 	}
 	{
 		FWorld W;
 		Build(false, false);
 		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { RigPrimary(X); Fallback(X, EBwaFallbackProfile::CaveSim); });
-		TestTrue(TEXT("the gate is on by default"), E->bFallbackOnlyInDevBuilds && !E->IsFallbackAllowed());
+		TestTrue(TEXT("the gate is on by default"), E->Machine.bFallbackOnlyInDevBuilds && !E->IsFallbackAllowed());
 		TestTrue(TEXT("shipping build: no fallback"), E->IsDecided() && !E->IsReady() && !E->IsUsingFallback());
 	}
 	{
@@ -116,7 +118,7 @@ bool FBwaFallbackBuilds::RunTest(const FString&)
 	{
 		FWorld W;       // a shipping build with the gate turned off takes it
 		Build(false, false);
-		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { RigPrimary(X); Fallback(X, EBwaFallbackProfile::CaveSim); X.bFallbackOnlyInDevBuilds = false; });
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { RigPrimary(X); Fallback(X, EBwaFallbackProfile::CaveSim); X.Machine.bFallbackOnlyInDevBuilds = false; });
 		TestTrue(TEXT("gate off"), E->IsReady() && E->IsUsingFallback());
 	}
 	{
@@ -129,6 +131,110 @@ bool FBwaFallbackBuilds::RunTest(const FString&)
 	return true;
 }
 
+// The one way a node of a running cluster takes the desk fallback: the rehearsal opt-in, from the
+// project or from the command line. Every other rule stays in force, so each case below is the
+// opt-in plus one rule that must still hold.
+BWA_TEST(FBwaFallbackClusterRehearsal, "Fallback.ClusterRehearsalNeedsTheOptInOnTheOwner")
+bool FBwaFallbackClusterRehearsal::RunTest(const FString&)
+{
+	// Exactly the two owners that opted in announce a fallback, and exactly the two owners that
+	// may not take one fail their start on the missing device.
+	AddExpectedError(TEXT("DESK FALLBACK: the primary device"), EAutomationExpectedErrorFlags::Contains, 2);
+	AddExpectedError(TEXT("bwa_start failed"), EAutomationExpectedErrorFlags::Contains, 2);
+	const TCHAR* const Rehearsal = TEXT("This is a CLUSTER REHEARSAL: the fallback runs on this fake cluster node only because");
+	FProjectMachine Project;
+	auto RigLevel = [](ABwaEngine& X) { RigPrimary(X); Fallback(X, EBwaFallbackProfile::CaveSim); X.bFeedListener = false; X.Listener = nullptr; };
+	{
+		// The owner, with the project setting. The level is a rig's: the engine reads the tracker.
+		FLogCapture Log;
+		FFakeCluster Cluster;
+		Cluster.bOwns = true;
+		FWorld W(false);
+		Project.Settings->bDeskFallbackOnCluster = true;
+		AActor* Stage = W.SpawnActor(FVector(200, 100, 0), FRotator(0, 90, 0), TEXT("stage"));
+		AActor* Head = W.SpawnActor(FVector(200, 200, 170));
+		Cluster.Stage = Stage;
+		Cluster.Head = Head->GetRootComponent();
+		ABwaEngine* E = W.SpawnEngine(RigLevel);
+		TestFalse(TEXT("nothing is allowed on a cluster node before it has decided that it owns audio"), E->IsFallbackAllowed());
+		W.BeginPlay();
+		TestTrue(TEXT("the owner runs the fallback"), E->OwnsAudio() && E->IsReady() && E->IsUsingFallback() && E->GetActiveProfile() == EBwaProfile::CaveSim);
+		// The line is an ERROR on a cluster node, where the same line in the editor is a warning.
+		// That level cannot be read back here: the automation framework lowers a message it was
+		// told to expect before any output device sees it. What is asserted is the text that only
+		// the error branch writes, and, through AddExpectedError above, that the line was a
+		// warning or an error and not plain log.
+		TestEqual(TEXT("one line"), Log.Count(TEXT("DESK FALLBACK: the primary device")), 1);
+		TestEqual(TEXT("which says that this is a rehearsal"), Log.Count(Rehearsal), 1);
+		TestEqual(TEXT("and what allowed it"), Log.Count(TEXT("only because Project Settings > Plugins > BwAudio > Desk Fallback On A Cluster Node allows it")), 1);
+		TestTrue(TEXT("no tracker on the fallback"), E->GetTrackerStatus() == EBwaTrackerState::Disconnected);
+		W.Run(2);
+		TestTrue(TEXT("the listener is the cluster's view origin, in the stage's frame"), E->GetBoundListener() == Cluster.Head && Near(W.ListenerRoom(), FVector(0, 1.7, 1), 1e-3));
+		Head->SetActorLocation(FVector(200, 300, 170));
+		W.Run(2);
+		TestTrue(TEXT("and it is followed"), Near(W.ListenerRoom(), FVector(0, 1.7, 2), 1e-3));
+	}
+	Project.Settings->bDeskFallbackOnCluster = false;
+	{
+		// The owner, with the switch for one launch, and in nDisplay's order: the stage is named
+		// after the bring-up, so the view origin is bound in the first frame and not before.
+		FLogCapture Log;
+		FFakeCluster Cluster;
+		Cluster.bOwns = true;
+		Cluster.bPending = true;
+		FWorld W(false);
+		FBwaTestSeams::CommandLine = FString(TEXT("-game -BwaDeskFallback"));
+		ABwaEngine* E = W.SpawnEngine(RigLevel);
+		W.BeginPlay();
+		TestTrue(TEXT("the owner runs the fallback"), E->IsReady() && E->IsUsingFallback());
+		TestEqual(TEXT("the line names the switch"), Log.Count(TEXT("only because -BwaDeskFallback on the command line allows it")), 1);
+		TestEqual(TEXT("and says where the pose will come from"), Log.Count(TEXT("The listener follows the cluster's view origin, as soon as the cluster integration has named its origin")), 1);
+		TestTrue(TEXT("nothing is bound to a stage that is not named yet"), E->GetBoundListener() == nullptr);
+		Cluster.Stage = W.SpawnActor(FVector(200, 100, 0), FRotator(0, 90, 0), TEXT("stage"));
+		Cluster.Head = W.SpawnActor(FVector(200, 200, 170))->GetRootComponent();
+		Cluster.bPending = false;
+		W.Tick(1);
+		W.Render(1);
+		TestTrue(TEXT("the first frame has the view origin"), E->GetBoundListener() == Cluster.Head && Near(W.ListenerRoom(), FVector(0, 1.7, 1), 1e-3));
+		TestEqual(TEXT("and the registration line names it, once"), Log.Count(TEXT("registration: Room Origin 'stage'")), 1);
+	}
+	{
+		// Without the opt-in the owner is the rig: the missing device fails the start.
+		FLogCapture Log;
+		FFakeCluster Cluster;
+		Cluster.bOwns = true;
+		FWorld W;
+		ABwaEngine* E = W.SpawnEngine(RigLevel);
+		TestTrue(TEXT("no opt-in: no fallback, and no engine"), E->OwnsAudio() && !E->IsFallbackAllowed() && !E->IsReady() && !E->IsUsingFallback());
+		TestEqual(TEXT("and nothing announced"), Log.Count(TEXT("DESK FALLBACK")), 0);
+	}
+	{
+		// A node that does not own audio opens nothing, opt-in or not.
+		FLogCapture Log;
+		FFakeCluster Cluster;
+		FWorld W;
+		Project.Settings->bDeskFallbackOnCluster = true;
+		FBwaTestSeams::CommandLine = FString(TEXT("-BwaDeskFallback"));
+		ABwaEngine* E = W.SpawnEngine(RigLevel);
+		TestTrue(TEXT("the opt-in is in effect"), E->GetSettings().bDeskFallbackOnCluster);
+		TestTrue(TEXT("a node without audio: no fallback, no engine"), E->IsDecided() && !E->OwnsAudio() && !E->IsFallbackAllowed() && !E->IsReady() && !E->IsUsingFallback());
+		TestEqual(TEXT("and no line"), Log.Count(TEXT("DESK FALLBACK")), 0);
+		TestEqual(TEXT("and no problem logged at all"), Log.Problems(), FString());
+	}
+	{
+		// A Shipping build never, even with the level's own gate turned off.
+		FLogCapture Log;
+		FFakeCluster Cluster;
+		Cluster.bOwns = true;
+		FWorld W;
+		Build(false, false);
+		ABwaEngine* E = W.SpawnEngine([&](ABwaEngine& X) { RigLevel(X); X.Machine.bFallbackOnlyInDevBuilds = false; });
+		TestTrue(TEXT("shipping build on a cluster node: no fallback"), E->OwnsAudio() && E->GetSettings().bDeskFallbackOnCluster && !E->IsFallbackAllowed() && !E->IsReady());
+		TestEqual(TEXT("and nothing announced"), Log.Count(TEXT("DESK FALLBACK")), 0);
+	}
+	return true;
+}
+
 BWA_TEST(FBwaFallbackSilentEndings, "Fallback.SilentEndingsAreReported")
 bool FBwaFallbackSilentEndings::RunTest(const FString&)
 {
@@ -138,18 +244,18 @@ bool FBwaFallbackSilentEndings::RunTest(const FString&)
 	{
 		FWorld W;       // the one case no machine can stage: the primary is listed and does not open
 		FBwaTestSeams::PresentCheck = []() { return true; };
-		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Profile = EBwaProfile::Cave; X.Sink = EBwaSink::Auto; X.Device = NoDevice; Fallback(X, EBwaFallbackProfile::CaveSim); });
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Machine.Profile = EBwaProfile::Cave; X.Machine.Sink = EBwaSink::Auto; X.Machine.Device = NoDevice; Fallback(X, EBwaFallbackProfile::CaveSim); });
 		TestTrue(TEXT("Auto landed on the offline sink, not on the fallback"), E->IsReady() && !E->IsUsingFallback() && E->GetBackend() == TEXT("null"));
 	}
 	{
 		FWorld W;       // the fallback itself opens nothing
-		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { RigPrimary(X); Fallback(X, EBwaFallbackProfile::CaveSim, EBwaSink::Auto); X.FallbackDevice = TEXT("bwa_test_no_such_device_2"); });
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { RigPrimary(X); Fallback(X, EBwaFallbackProfile::CaveSim, EBwaSink::Auto); X.Machine.FallbackDevice = TEXT("bwa_test_no_such_device_2"); });
 		TestTrue(TEXT("on the fallback, silent"), E->IsReady() && E->IsUsingFallback() && E->GetBackend().StartsWith(TEXT("null")));
 	}
 	const int32 Errors = Log.Count(TEXT("NO AUDIO"));
 	{
 		FWorld W;       // with no fallback set, the silent Auto start says nothing new
-		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Profile = EBwaProfile::Cave; X.Sink = EBwaSink::Auto; X.Device = NoDevice; });
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Machine.Profile = EBwaProfile::Cave; X.Machine.Sink = EBwaSink::Auto; X.Machine.Device = NoDevice; });
 		TestTrue(TEXT("silent, as before"), E->IsReady() && E->GetBackend() == TEXT("null"));
 	}
 	{
@@ -174,12 +280,12 @@ bool FBwaFallbackPrimaryPresent::RunTest(const FString&)
 	}
 	{
 		FWorld W;       // a present primary that fails to START is a fault to see, not a fallback
-		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.LayoutFile = NoLayout; Fallback(X, EBwaFallbackProfile::Binaural); });
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Machine.LayoutFile = NoLayout; Fallback(X, EBwaFallbackProfile::Binaural); });
 		TestTrue(TEXT("failed, and stayed failed"), E->IsDecided() && !E->IsReady() && !E->IsUsingFallback());
 	}
 	{
 		FWorld W;       // the CaveSim fallback still needs the layout the primary names
-		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { RigPrimary(X); X.LayoutFile = NoLayout; Fallback(X, EBwaFallbackProfile::CaveSim); });
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { RigPrimary(X); X.Machine.LayoutFile = NoLayout; Fallback(X, EBwaFallbackProfile::CaveSim); });
 		TestTrue(TEXT("a failed fallback is not in use"), E->IsDecided() && !E->IsReady() && !E->IsUsingFallback() && E->GetActiveProfile() == EBwaProfile::Cave);
 	}
 	TestEqual(TEXT("the layout error names the file"), Log.Count(TEXT("bwa_test_no_such_layout.json' did not load")), 2);
@@ -195,7 +301,7 @@ bool FBwaFallbackTracking::RunTest(const FString&)
 		AActor* Head = W.SpawnActor(FVector(-75, 50, 125), FRotator::ZeroRotator, TEXT("desk_head"));
 		ABwaEngine* E = W.SpawnEngine([&](ABwaEngine& X)
 		{
-			RigPrimary(X); Fallback(X, EBwaFallbackProfile::CaveSim); X.bFeedListener = false; X.NatNetServer = TEXT("127.0.0.1"); X.Listener = Head;
+			RigPrimary(X); Fallback(X, EBwaFallbackProfile::CaveSim); X.bFeedListener = false; X.Machine.NatNetServer = TEXT("127.0.0.1"); X.Listener = Head;
 		});
 		W.BeginPlay();
 		TestTrue(TEXT("on the fallback, no tracker"), E->IsUsingFallback() && E->GetTrackerStatus() == EBwaTrackerState::Disconnected);
@@ -253,7 +359,7 @@ bool FBwaNonOwner::RunTest(const FString&)
 	FBwaCluster::OwnsAudioPredicate = [&]() { ++Asked; return false; };
 	AActor* Origin = W.SpawnActor(FVector(200, 100, 0), FRotator(0, 90, 0));
 	// A rig scene as it is on a render node: the array profile, the real device, the fallback set.
-	ABwaEngine* E = W.SpawnEngine([&](ABwaEngine& X) { RigPrimary(X); Fallback(X, EBwaFallbackProfile::CaveSim); X.RoomOrigin = Origin; X.LayoutFile = Layout4; });
+	ABwaEngine* E = W.SpawnEngine([&](ABwaEngine& X) { RigPrimary(X); Fallback(X, EBwaFallbackProfile::CaveSim); X.RoomOrigin = Origin; X.Machine.LayoutFile = Layout4; });
 	UBwaSubsystem* Sub = UBwaSubsystem::Get(W.World);
 	TestTrue(TEXT("claimed and registered before the decision"), !E->IsDecided() && Asked == 0 && Near(Sub->GetRoomFrame().Pos(FVector(200, 200, 0)), FVector(0, 0, 1)));
 	W.BeginPlay();
@@ -448,19 +554,19 @@ bool FBwaNatNetFields::RunTest(const FString&)
 		FWorld W(false);
 		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.bAutoStart = false; });
 		{
-			const FBwaTrackerRequest Empty(*E);
+			const FBwaTrackerRequest Empty(E->Machine);
 			const bwa_tracker_desc& D = Empty.Desc;
 			TestTrue(TEXT("empty properties are NULL and 0 in the ABI"), D.server == nullptr && D.multicast == nullptr && D.local_iface == nullptr &&
 				D.data_port == 0 && D.command_port == 0 && D.rigid_body_id == 0 && D.rigid_body_name == nullptr && D.version_major == 0 && D.version_minor == 0);
 		}
-		E->NatNetServer = TEXT("10.0.0.5");
-		E->NatNetLocalInterface = TEXT(" 10.0.0.9 ");
-		E->NatNetMulticastGroup = TEXT("239.255.42.100");
-		E->NatNetDataPort = 1611;
-		E->NatNetCommandPort = 1610;
-		E->NatNetRigidBody = TEXT("head");
+		E->Machine.NatNetServer = TEXT("10.0.0.5");
+		E->Machine.NatNetLocalInterface = TEXT(" 10.0.0.9 ");
+		E->Machine.NatNetMulticastGroup = TEXT("239.255.42.100");
+		E->Machine.NatNetDataPort = 1611;
+		E->Machine.NatNetCommandPort = 1610;
+		E->Machine.NatNetRigidBody = TEXT("head");
 		{
-			const FBwaTrackerRequest Set(*E);
+			const FBwaTrackerRequest Set(E->Machine);
 			const bwa_tracker_desc& D = Set.Desc;
 			auto Is = [](const char* Got, const char* Want) { return Got && FCStringAnsi::Strcmp(Got, Want) == 0; };
 			TestTrue(TEXT("the server and the body name"), Is(D.server, "10.0.0.5") && Is(D.rigid_body_name, "head") && D.rigid_body_id == 0);
@@ -468,8 +574,8 @@ bool FBwaNatNetFields::RunTest(const FString&)
 			TestTrue(TEXT("the multicast group"), Is(D.multicast, "239.255.42.100"));
 			TestTrue(TEXT("both ports"), D.data_port == 1611 && D.command_port == 1610);
 		}
-		E->NatNetRigidBody = TEXT("7");
-		const FBwaTrackerRequest ById(*E);
+		E->Machine.NatNetRigidBody = TEXT("7");
+		const FBwaTrackerRequest ById(E->Machine);
 		TestTrue(TEXT("a numeric body is a streaming id"), ById.Desc.rigid_body_id == 7 && ById.Desc.rigid_body_name == nullptr);
 	}
 	// Through the real library. The engine refuses an interface or a group that is not an IPv4
@@ -477,14 +583,14 @@ bool FBwaNatNetFields::RunTest(const FString&)
 	{
 		FLogCapture Log;
 		FWorld W;
-		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.bFeedListener = false; X.NatNetLocalInterface = TEXT("not-an-address"); });
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.bFeedListener = false; X.Machine.NatNetLocalInterface = TEXT("not-an-address"); });
 		TestTrue(TEXT("a bad local interface: the engine runs, the tracker does not"), E->IsReady() && E->GetTrackerStatus() == EBwaTrackerState::Disconnected);
 		TestEqual(TEXT("and the connect says so"), Log.Count(TEXT("tracker connect failed")), 1);
 	}
 	{
 		FLogCapture Log;
 		FWorld W;
-		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.bFeedListener = false; X.NatNetMulticastGroup = TEXT("not-a-group"); });
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.bFeedListener = false; X.Machine.NatNetMulticastGroup = TEXT("not-a-group"); });
 		TestTrue(TEXT("a bad multicast group likewise"), E->IsReady() && E->GetTrackerStatus() == EBwaTrackerState::Disconnected && Log.Count(TEXT("tracker connect failed")) == 1);
 	}
 	{
@@ -581,7 +687,7 @@ bool FBwaRoomBoxAndMaterials::RunTest(const FString&)
 	AActor* Head = W.SpawnActor(FVector(1200, 0, 150));
 	ABwaEngine* E = W.SpawnEngine([&](ABwaEngine& X)
 	{
-		X.Profile = EBwaProfile::Binaural; X.Listener = Head; X.bEnableRoomBox = true; X.bEnableFdnReverb = true; X.FdnDecayDirection = FVector(1, 0, 0);
+		X.Machine.Profile = EBwaProfile::Binaural; X.Listener = Head; X.bEnableRoomBox = true; X.bEnableFdnReverb = true; X.FdnDecayDirection = FVector(1, 0, 0);
 	});
 	W.BeginPlay();
 	TestTrue(TEXT("a box and the FDN start"), E->IsReady());
@@ -631,14 +737,28 @@ bool FBwaCaveRigTest::RunTest(const FString&)
 	TestEqual(TEXT("the calibrated one wins"), FBwaCaveRig::PickLayoutFile(Dir), FString(TEXT("trims.json")));
 	FFileHelper::SaveStringToFile(TEXT("{\"bounds\":{\"min\":[-2,0,-2],\"max\":[2,3,2]},\"nogo\":[{\"min\":[-1,0,-1],\"max\":[1,2,1],\"label\":\"screens\"}],\"obstacles\":[]}"), *(Dir / TEXT("constraints.json")));
 
+	// The layout a rig starts with is the PROJECT's now. These are the rule's cases, in memory:
+	// nothing here writes the host project's ini.
+	FProjectMachine Project;
+	Project.Machine.LayoutFile = TEXT("cave_layout.json");
+	TestTrue(TEXT("the surveyed name gives way to the calibrated file"), FBwaCaveRig::AdoptLayoutFile(Dir, false) && Project.Machine.LayoutFile == TEXT("trims.json"));
+	TestFalse(TEXT("and then there is nothing left to change"), FBwaCaveRig::AdoptLayoutFile(Dir, false));
+	Project.Machine.LayoutFile = Layout4;
+	TestTrue(TEXT("a layout somebody chose, and that exists, is left alone"), !FBwaCaveRig::AdoptLayoutFile(Dir, false) && Project.Machine.LayoutFile == Layout4);
+	Project.Machine.LayoutFile = NoLayout;
+	TestTrue(TEXT("one that is not on disk is replaced"), FBwaCaveRig::AdoptLayoutFile(Dir, false) && Project.Machine.LayoutFile == TEXT("trims.json"));
+	Project.Machine.LayoutFile = NoLayout;
+
 	UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false, TEXT("BwaRigWorld"));
 	FWorldContext& Context = GEngine->CreateNewWorldContext(EWorldType::Editor);
 	Context.SetCurrentWorld(World);
 	bool bCreated = false;
-	ABwaEngine* E = FBwaCaveRig::Create(World, bCreated);
+	ABwaEngine* E = FBwaCaveRig::Create(World, bCreated, false);
 	if (TestTrue(TEXT("created"), E && bCreated))
 	{
-		TestEqual(TEXT("the layout is pre-filled"), E->LayoutFile, FString(TEXT("trims.json")));
+		TestFalse(TEXT("the new engine is on the project's machine settings"), E->bOverrideProjectSettings);
+		TestEqual(TEXT("and the project's layout is the calibrated file"), Project.Machine.LayoutFile, FString(TEXT("trims.json")));
+		TestTrue(TEXT("which is the one in effect for the engine"), E->GetSettings().Values.LayoutFile == TEXT("trims.json") && E->GetSettings().LayoutFrom == EBwaSettingSource::Project);
 		ABwaRoomOrigin* Origin = Cast<ABwaRoomOrigin>(E->RoomOrigin);
 		TestTrue(TEXT("a Room Origin, assigned, attached to the rig, at the world origin"), Origin && Origin->GetAttachParentActor() == E && Origin->GetActorLocation().IsZero());
 		TestTrue(TEXT("the listener is left to the run-time default"), E->Listener == nullptr && E->bListenerFromPlayerCamera);
@@ -681,15 +801,15 @@ bool FBwaEditorChecksTest::RunTest(const FString&)
 	TestEqual(TEXT("an absolute path that exists is a supported value"), FBwaEditorChecks::DescribeFile(UBwaStatics::GetContentDir() / Short), FString());
 
 	FWorld W(false);
-	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.LayoutFile = TEXT("bwa_test_no_such_layout.json"); X.bEnableReflections = true; X.bEnableFdnReverb = true; });
+	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Machine.LayoutFile = TEXT("bwa_test_no_such_layout.json"); X.bEnableReflections = true; X.bEnableFdnReverb = true; });
 	auto Has = [&](const TCHAR* Needle) { return FString::Join(FBwaEditorChecks::EngineProblems(E), TEXT("\n")).Contains(Needle); };
 	TestTrue(TEXT("a missing layout on an array profile is an error"), Has(TEXT("ERROR: speaker layout not found")) && Has(TEXT("/Content/BwAudio/bwa_test_no_such_layout.json")));
 	TestTrue(TEXT("both reverb beds"), Has(TEXT("both reverb beds are enabled")));
-	E->Profile = EBwaProfile::Binaural;
+	E->Machine.Profile = EBwaProfile::Binaural;
 	TestTrue(TEXT("binaural tolerates it"), Has(TEXT("Binaural drives no speakers")) && !Has(TEXT("ERROR: speaker layout")));
-	E->Profile = EBwaProfile::Cave; E->LayoutFile = Layout4; E->Sink = EBwaSink::Asio; E->Device.Reset(); E->FallbackProfile = EBwaFallbackProfile::CaveSim;
+	E->Machine.Profile = EBwaProfile::Cave; E->Machine.LayoutFile = Layout4; E->Machine.Sink = EBwaSink::Asio; E->Machine.Device.Reset(); E->Machine.FallbackProfile = EBwaFallbackProfile::CaveSim;
 	TestTrue(TEXT("a fallback with no device name on an array profile"), Has(TEXT("Device is empty on an array profile")) && Has(TEXT("Layout: ")));
-	E->Device = TEXT("bwa_test_no_such_device");
+	E->Machine.Device = TEXT("bwa_test_no_such_device");
 	TestTrue(TEXT("the fallback is announced before Play"), Has(TEXT("takes the desk fallback")));
 
 	// The packaging entry: without it a packaged build finds no layout and no audio.

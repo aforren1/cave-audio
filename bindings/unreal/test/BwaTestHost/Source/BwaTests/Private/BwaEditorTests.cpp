@@ -13,8 +13,13 @@
 #include "Engine/StaticMeshActor.h"
 #include "IDetailTreeNode.h"
 #include "IPropertyRowGenerator.h"
+#include "Interfaces/IProjectManager.h"
 #include "Logging/MessageLog.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Modules/ModuleManager.h"
+#include "ProjectDescriptor.h"
 #include "PropertyEditorModule.h"
 #include "StaticMeshResources.h"
 #include "UObject/Package.h"
@@ -191,7 +196,7 @@ bool FBwaMetersTest::RunTest(const FString&)
 	TestTrue(TEXT("no engine: no meters, and the array is emptied"), !FBwaEditorChecks::BusMeters(nullptr, Levels) && Levels.Num() == 0);
 
 	FWorld W(false);
-	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.LayoutFile = Layout4; X.bLimiter = false; });
+	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Machine.LayoutFile = Layout4; X.bLimiter = false; });
 	const TSharedRef<SWidget> Meters = FBwaEditorWidgets::MakeBusMeters(E);
 	auto TickMeters = [&]() { Meters->Tick(FGeometry(), 0.0, 0.f); return CountWidgets(Meters, Bar); };
 	TestTrue(TEXT("before the engine runs there is nothing to show"), !FBwaEditorChecks::BusMeters(E, Levels) && TickMeters() == 0);
@@ -257,6 +262,32 @@ bool FBwaDetailsRowsTest::RunTest(const FString&)
 	UBwaAcousticGeometryComponent* OnMine = W.Add<UBwaAcousticGeometryComponent>(W.MeshActor(Mine));
 	UBwaDynamicAcousticGeometryComponent* Dynamic = W.Add<UBwaDynamicAcousticGeometryComponent>(W.MeshActor(Cube));
 
+	// The machine settings struct, on the engine actor and in Project Settings: four groups, where
+	// the struct's default layout is one flat list of twenty members with none.
+	auto HasNode = [&](UObject* Object, const TCHAR* Name) -> bool
+	{
+		const TSharedRef<IPropertyRowGenerator> Generator = PropertyEditor.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs());
+		Generator->SetObjects({ Object });
+		TArray<TSharedRef<IDetailTreeNode>> Open = Generator->GetRootTreeNodes();
+		while (Open.Num() > 0)
+		{
+			const TSharedRef<IDetailTreeNode> Node = Open.Pop();
+			if (Node->GetNodeName() == FName(Name)) return true;
+			TArray<TSharedRef<IDetailTreeNode>> Children;
+			Node->GetChildren(Children);
+			Open.Append(Children);
+		}
+		return false;
+	};
+	Engine->bOverrideProjectSettings = true;
+	for (const TCHAR* Group : { TEXT("Output"), TEXT("Desk Fallback"), TEXT("Tracker"), TEXT("AV Sync") })
+	{
+		TestTrue(FString::Printf(TEXT("the engine's own machine settings have the group '%s'"), Group), HasNode(Engine, Group));
+		TestTrue(FString::Printf(TEXT("and so have the project's, in Project Settings: '%s'"), Group), HasNode(GetMutableDefault<UBwaSettings>(), Group));
+	}
+	TestFalse(TEXT("a name that is no group is not found, so the search can fail"), HasNode(Engine, TEXT("No Such Group")));
+	Engine->bOverrideProjectSettings = false;
+
 	TestEqual(TEXT("an object the plugin does not customize has no status category"), RowsIn(W.World->SpawnActor<AStaticMeshActor>(), Status), -1);
 	TestEqual(TEXT("the engine: the status text and the meters"), RowsIn(Engine, Status), 2);
 	TestEqual(TEXT("the emitter: the status text"), RowsIn(Em, Status), 1);
@@ -265,5 +296,130 @@ bool FBwaDetailsRowsTest::RunTest(const FString&)
 
 	Package->SetDirtyFlag(false);
 	Mine->ClearFlags(RF_Public | RF_Standalone);
+	return true;
+}
+
+// ---- nDisplay without the companion plugin ------------------------------------------------------
+
+// BwAudioNDisplay is off until a project enables it. An nDisplay project that forgets it finds out
+// on the rig, where every node opens the device. The editor has to say it first. One host project
+// has nDisplay on or off for the whole process, so "on, and the companion off" is staged through
+// FBwaProjectCheck::PluginEnabledCheck, and the real plugin manager is asked for what this
+// process really is.
+BWA_TEST(FBwaCompanionCheckTest, "Editor.NDisplayWithoutTheCompanionIsReported")
+bool FBwaCompanionCheckTest::RunTest(const FString&)
+{
+	const TCHAR* const Warning = TEXT("WARNING: nDisplay is enabled in this project, and the BwAudioNDisplay plugin is not.");
+	const TCHAR* const Finding = TEXT("nDisplay: nDisplay is enabled in this project, and the BwAudioNDisplay plugin is not.");
+	const TCHAR* const WhatToTick = TEXT("Tick 'BwAudio for nDisplay' in Edit > Plugins");
+
+	TestTrue(TEXT("the rule: nDisplay on, the companion off, nothing else answering"), FBwaProjectCheck::IsCompanionMissing(true, false, false));
+	TestFalse(TEXT("the companion on"), FBwaProjectCheck::IsCompanionMissing(true, true, false));
+	TestFalse(TEXT("no nDisplay, with or without the companion"), FBwaProjectCheck::IsCompanionMissing(false, false, false) || FBwaProjectCheck::IsCompanionMissing(false, true, false));
+	TestFalse(TEXT("a project with its own cluster answer"), FBwaProjectCheck::IsCompanionMissing(true, false, true));
+
+	FEditorWorld W;
+	ABwaEngine* Engine = W.World->SpawnActor<ABwaEngine>();
+	auto Status = [&]() { return Joined(FBwaEditorChecks::EngineProblems(Engine)); };
+	auto Check = [&]() { return Joined(FBwaProjectCheck::Run(false, false, W.World)); };
+
+	// This process, asked for real. Both configurations of the suite are fine as they are: the
+	// plain one has no nDisplay, and the other has the companion. So neither may warn.
+	TestTrue(TEXT("the companion is in the Plugins folder of both configurations, as a release unzips it"), FBwaProjectCheck::IsCompanionInstalled());
+	TestFalse(TEXT("this project, as the plugin manager has it, is not missing the companion"), FBwaProjectCheck::IsCompanionMissing());
+	TestFalse(TEXT("so the status does not warn"), Status().Contains(Warning));
+	TestFalse(TEXT("and neither does Check Project"), Check().Contains(Finding));
+#if WITH_BWA_NDISPLAY
+	TestTrue(TEXT("with nDisplay on, Check Project says who answers"), Check().Contains(TEXT("nDisplay: enabled, and something answers for the cluster")));
+#else
+	TestFalse(TEXT("without nDisplay, Check Project has no nDisplay line at all"), Check().Contains(TEXT("nDisplay:")));
+#endif
+
+	// Staged: nDisplay enabled, the companion not, and nobody registered to answer.
+	IBwaClusterProvider* const Real = FBwaCluster::GetProvider();
+	ON_SCOPE_EXIT
+	{
+		FBwaProjectCheck::PluginEnabledCheck = nullptr;
+		FBwaCluster::SetProvider(Real);
+		FBwaCluster::ResetOverrides();
+	};
+	FBwaCluster::SetProvider(nullptr);
+	FBwaCluster::ResetOverrides();
+	FBwaProjectCheck::PluginEnabledCheck = [](const FString& Name) { return Name == TEXT("nDisplay"); };
+	TestTrue(TEXT("nDisplay without the companion is missing it"), FBwaProjectCheck::IsCompanionMissing());
+	TestTrue(TEXT("the engine's Details status warns, and says what to tick"), Status().Contains(Warning) && Status().Contains(WhatToTick) && Status().Contains(TEXT("EVERY node then opens the audio device")));
+	TestTrue(TEXT("Check Project reports it, and says what to tick"), Check().Contains(Finding) && Check().Contains(WhatToTick));
+
+	// The project decides ownership itself: the run-time error does not fire then, and this must not either.
+	FBwaCluster::OwnsAudioPredicate = []() { return true; };
+	TestTrue(TEXT("a project with its own predicate is not warned"), !FBwaProjectCheck::IsCompanionMissing() && !Status().Contains(Warning) && !Check().Contains(Finding));
+	FBwaCluster::ResetOverrides();
+	TestTrue(TEXT("without it the warning is back"), Status().Contains(Warning));
+
+	FBwaProjectCheck::PluginEnabledCheck = [](const FString&) { return true; };
+	TestTrue(TEXT("with the companion enabled there is nothing to report"), !FBwaProjectCheck::IsCompanionMissing() && !Status().Contains(Warning) && Check().Contains(TEXT("nDisplay: enabled, and something answers")));
+	FBwaProjectCheck::PluginEnabledCheck = [](const FString&) { return false; };
+	TestTrue(TEXT("and a project without nDisplay is never asked for it"), !FBwaProjectCheck::IsCompanionMissing() && !Status().Contains(Warning) && !Check().Contains(TEXT("nDisplay:")));
+	return true;
+}
+
+// The fix Check Project offers: the two calls a tick in Edit > Plugins makes. It is run for real on
+// the scratch project's own .uproject, and the file is put back as it was.
+BWA_TEST(FBwaCompanionEnableTest, "Editor.CheckProjectEnablesTheCompanionInTheProjectFile")
+bool FBwaCompanionEnableTest::RunTest(const FString&)
+{
+	const FString ProjectFile = FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath());
+	FString Before;
+	if (!TestTrue(TEXT("the project file is readable"), FFileHelper::LoadFileToString(Before, *ProjectFile))) return false;
+	// What the file ON DISK says about the companion: 1 enabled, 0 listed and disabled, -1 not listed.
+	auto OnDisk = [&]() -> int32
+	{
+		FProjectDescriptor Descriptor;
+		FText Fail;
+		if (!Descriptor.Load(ProjectFile, Fail)) return -2;
+		for (const FPluginReferenceDescriptor& Plugin : Descriptor.Plugins)
+		{
+			if (Plugin.Name == FBwaProjectCheck::CompanionName) return Plugin.bEnabled ? 1 : 0;
+		}
+		return -1;
+	};
+	const int32 Original = OnDisk();
+	IProjectManager& Projects = IProjectManager::Get();
+	IBwaClusterProvider* const Real = FBwaCluster::GetProvider();
+	ON_SCOPE_EXIT
+	{
+		// The project descriptor in memory first, then the file byte for byte: the next launch
+		// of this scratch project reads it.
+		FText Fail;
+		Projects.SetPluginEnabled(FBwaProjectCheck::CompanionName, Original == 1, Fail);
+		FFileHelper::SaveStringToFile(Before, *ProjectFile, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+		FBwaProjectCheck::PluginEnabledCheck = nullptr;
+		FBwaCluster::SetProvider(Real);
+		FBwaCluster::ResetOverrides();
+	};
+#if WITH_BWA_NDISPLAY
+	TestEqual(TEXT("this configuration's project file enables the companion"), Original, 1);
+#else
+	TestEqual(TEXT("this configuration's project file does not list the companion"), Original, -1);
+#endif
+
+	// Start from a project file that does not enable it, in both configurations.
+	FText Fail;
+	TestTrue(TEXT("the companion can be turned off in the project file"), Projects.SetPluginEnabled(FBwaProjectCheck::CompanionName, false, Fail) && Projects.SaveCurrentProjectToDisk(Fail));
+	if (!TestTrue(TEXT("on disk it is not enabled"), OnDisk() == 0 || OnDisk() == -1)) return false;
+
+	FBwaCluster::SetProvider(nullptr);
+	FBwaCluster::ResetOverrides();
+	FBwaProjectCheck::PluginEnabledCheck = [](const FString& Name) { return Name == TEXT("nDisplay"); };
+	FEditorWorld W;
+	const FString Report = Joined(FBwaProjectCheck::Run(false, false, W.World));
+	TestTrue(TEXT("a report does not change the file"), Report.Contains(TEXT("the BwAudioNDisplay plugin is not")) && OnDisk() != 1);
+
+	const FString Fixed = Joined(FBwaProjectCheck::Run(false, false, W.World, true));
+	TestEqual(TEXT("with the fix asked for, the file on disk enables the companion"), OnDisk(), 1);
+	TestTrue(TEXT("and the report says to restart"), Fixed.Contains(TEXT("nDisplay: enabled the BwAudioNDisplay plugin in the project file. RESTART the editor now")));
+	FString After;
+	FFileHelper::LoadFileToString(After, *ProjectFile);
+	TestTrue(TEXT("the rest of the project file is still there"), After.Contains(TEXT("\"BwaTestHost\"")) && After.Contains(TEXT("\"BwAudio\"")));
 	return true;
 }

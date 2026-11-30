@@ -72,8 +72,10 @@ namespace BwaTest
 
 		void BeginPlay();
 		/** Spawn the engine actor: Manual sink, Cave profile, the default grid, 48 kHz / 256, and
-		 *  itself as the listener. Configure runs before the actor is finished, so before any
-		 *  bring-up. In a world that has begun play the bring-up runs inside this call. */
+		 *  itself as the listener. Those machine settings are the ACTOR's (Override Project
+		 *  Settings on), so the host project's ini cannot change a test. Configure runs before the
+		 *  actor is finished, so before any bring-up. In a world that has begun play the bring-up
+		 *  runs inside this call. */
 		ABwaEngine* SpawnEngine(TFunctionRef<void(ABwaEngine&)> Configure = [](ABwaEngine&) {});
 		AActor* SpawnActor(const FVector& Location = FVector::ZeroVector, const FRotator& Rotation = FRotator::ZeroRotator, const TCHAR* Label = nullptr);
 		template <typename T>
@@ -100,6 +102,17 @@ namespace BwaTest
 		/** Wall-clock version, for the engine's own threads (the acoustics sim, the async loader). */
 		bool WaitUntil(TFunctionRef<bool()> Condition, double Seconds = 3.0);
 		FVector ListenerRoom() const;
+	};
+
+	/** The project's machine settings (Project Settings > Plugins > BwAudio) for the life of a
+	 *  scope. In memory only: nothing is saved, and the destructor puts back what was there. */
+	struct FProjectMachine
+	{
+		UBwaSettings* Settings = GetMutableDefault<UBwaSettings>();
+		const FBwaMachineSettings Saved = Settings->Machine;
+		const bool bSavedOnCluster = Settings->bDeskFallbackOnCluster;
+		FBwaMachineSettings& Machine = Settings->Machine;
+		~FProjectMachine() { Settings->Machine = Saved; Settings->bDeskFallbackOnCluster = bSavedOnCluster; }
 	};
 
 	/** Count a component's dynamic delegate into an int. The counter lives until the next FWorld dies. */

@@ -29,11 +29,20 @@
 #   4. JUDGE index.json: no test failed or was skipped, and at least MIN_TESTS ran.
 #   5. NDISPLAY=ON also enables nDisplay and the BwAudioNDisplay companion, which adds the
 #      nDisplay tests, and then (CLUSTER_PROBE, on by default) launches a real two-node nDisplay
-#      cluster on this machine, headless, and checks that exactly the primary node owns audio.
-#      Without it the companion is still IN the project's Plugins folder, as a release unzips it,
-#      and the run fails if Unreal mounted it or nDisplay: it must stay off until a project asks.
+#      cluster on this machine, headless, TWICE. The first launch checks that exactly the primary
+#      node owns audio. The second is a cluster REHEARSAL: the primary's device is one that cannot
+#      exist, and -BwaDeskFallback lets that node, and only that node, take the desk fallback.
+#      Without NDISPLAY the companion is still IN the project's Plugins folder, as a release unzips
+#      it, and the run fails if Unreal mounted it or nDisplay: it must stay off until a project asks.
 #   6. PACKAGE=ON also cooks and stages the game, runs the staged executable, and checks that the
 #      native engine loads there and finds a loose layout and a loose audio file.
+#
+# THE PROBE AND THE COMMAND LINE. The probe's engine sets no machine settings. It runs on the host
+# project's (Config/DefaultGame.ini: the offline sink, and a layout file that does not exist) plus
+# the -Bwa switches this script puts on each command line. -BwaLayout= names the real layout, a
+# file with a SPACE in its name, so the value has to survive quoting to load at all: a probe that
+# reports channels=4 has read the ini and the override. The two ways to quote are both used:
+# -BwaLayout="a b" on one launch and "-BwaLayout=a b" on another.
 #
 # -NoHotReloadFromIDE: UnrealBuildTool refuses to build an editor target while ANY editor on the
 # same engine has Live Coding active, because it keys the check on the engine's editor binary. The
@@ -298,14 +307,52 @@ endif()
 message(STATUS "run_unreal_tests: plugins mounted as the project asked")
 
 # The probe reads these two as a level's rig would: loose files in the content folder. The
-# automation run above wrote the audio fixtures.
+# automation run above wrote the audio fixtures. The layout's name has a space in it, and the
+# probe gets it from -BwaLayout= only: see "THE PROBE AND THE COMMAND LINE" at the top.
 set(CONTENT "${PROJECT_DIR}/Content/BwAudio")
+set(PROBE_LAYOUT "probe layout.json")
 function(bwa_probe_files)
   if(NOT EXISTS "${CONTENT}/bwa_test_long.wav")
     message(FATAL_ERROR "run_unreal_tests: the suite did not leave its fixtures in ${CONTENT}")
   endif()
   file(COPY_FILE "${CONTENT}/bwa_test_long.wav" "${CONTENT}/probe_click.wav")
-  file(WRITE "${CONTENT}/probe_layout.json" "{\"speakers\":[{\"index\":0,\"position\":[1,1.5,1]},{\"index\":1,\"position\":[-1,1.5,1]},{\"index\":2,\"position\":[1,1.5,-1]},{\"index\":3,\"position\":[-1,1.5,-1]}]}")
+  file(WRITE "${CONTENT}/${PROBE_LAYOUT}" "{\"speakers\":[{\"index\":0,\"position\":[1,1.5,1]},{\"index\":1,\"position\":[-1,1.5,1]},{\"index\":2,\"position\":[1,1.5,-1]},{\"index\":3,\"position\":[-1,1.5,-1]}]}")
+  # The file the host project's ini names must stay missing, and an older run of this script
+  # left its layout under another name.
+  file(REMOVE "${CONTENT}/probe_missing.json" "${CONTENT}/probe_layout.json")
+endfunction()
+
+# The one "settings:" line a BwAudio Engine logs at start, which states every machine setting in
+# effect with its source. It must hold each string in ARGN. This is where a -Bwa switch shows
+# that it reached the plugin whole: a value cut at a space, or a switch Unreal never passed on,
+# reads "[project]" here, or names another file.
+function(bwa_check_settings who log)
+  set(lines "")
+  if(EXISTS "${log}")
+    file(STRINGS "${log}" lines REGEX "\\[bw_audio\\] settings: ")
+  endif()
+  list(LENGTH lines n)
+  string(REPLACE ";" "\n  " shown "${lines}")
+  if(NOT n EQUAL 1)
+    message(FATAL_ERROR "run_unreal_tests: ${who} logged ${n} settings lines, and it must log exactly one. See ${log}\n  ${shown}")
+  endif()
+  foreach(want IN LISTS ARGN)
+    string(FIND "${lines}" "${want}" at)
+    if(at EQUAL -1)
+      message(FATAL_ERROR "run_unreal_tests: the settings line of ${who} does not hold \"${want}\", so a command-line override or "
+                          "the project's ini did not arrive. See ${log}\n  ${shown}")
+    endif()
+  endforeach()
+endfunction()
+
+# How many lines of a log match a regular expression.
+function(bwa_count_lines log regex out)
+  set(lines "")
+  if(EXISTS "${log}")
+    file(STRINGS "${log}" lines REGEX "${regex}")
+  endif()
+  list(LENGTH lines n)
+  set(${out} "${n}" PARENT_SCOPE)
 endfunction()
 
 function(bwa_probe_line log out)
@@ -349,9 +396,11 @@ endfunction()
 # plugin's own warning that a device is open, is the opposite one. This check is what notices an
 # Unreal version that reads the audio module name earlier, or no longer has the console variable.
 #
-# PROBE_EXTRA_ARGS adds switches to the probe launches. It exists to see this check fail:
+# PROBE_EXTRA_ARGS adds switches to the probe launches. It exists to see a check fail:
 # -DPROBE_EXTRA_ARGS=-DeterministicAudio makes Unreal take its offline renderer whatever the
-# plugin set, so its audio comes up (with no hardware device) and the run must go red.
+# plugin set, so its audio comes up (with no hardware device) and the run must go red. And
+# -DPROBE_EXTRA_ARGS=-BwaLayout=other.json contradicts the -BwaLayout= this script passes, which
+# the plugin refuses, so no engine starts and the cluster probe must go red.
 function(bwa_check_unreal_audio_off who log)
   set(acted "")
   set(off "")
@@ -392,40 +441,109 @@ if(NDISPLAY AND CLUSTER_PROBE)
   file(TO_NATIVE_PATH "${CFG}" CFG_NATIVE)
   file(TO_NATIVE_PATH "${EDITOR}" exe)
   set(engine_ini "-ini:Engine:[/Script/Engine.Engine]:GameEngine=/Script/DisplayCluster.DisplayClusterGameEngine,[/Script/Engine.Engine]:GameViewportClientClassName=/Script/DisplayCluster.DisplayClusterViewportClient")
-  set(cmds "")
-  foreach(n ${primary} BwaSecondary)
-    file(REMOVE "${PROJECT_DIR}/cluster-${n}.log")
-    file(TO_NATIVE_PATH "${PROJECT_DIR}/cluster-${n}.log" nlog)
-    file(WRITE "${PROJECT_DIR}/cluster-${n}.cmd" "@echo off\r\n\"${exe}\" \"${UPROJECT_NATIVE}\" /Engine/Maps/Entry -game -dc_cluster -dc_cfg=\"${CFG_NATIVE}\" -dc_node=${n} -BwaProbe -BwaProbeLinger=25 ${PROBE_EXTRA_ARGS} -RenderOffscreen -unattended -nosplash -nopause -abslog=\"${nlog}\" ${engine_ini}\r\n")
-    file(TO_NATIVE_PATH "${PROJECT_DIR}/cluster-${n}.cmd" nbat)
-    list(APPEND cmds COMMAND cmd /c "${nbat}")
-  endforeach()
+
+  # One launch of the two nodes. `tag` names its files: <tag>-<node>.cmd and <tag>-<node>.log.
+  # Each node gets its own extra switches, so the two launches can quote a value in the two ways
+  # a launch script does. The results come back as PLOG and SLOG (the two logs) and RCS.
+  function(bwa_launch_cluster tag primary_args secondary_args)
+    set(cmds "")
+    foreach(n ${primary} BwaSecondary)
+      set(extra "${secondary_args}")
+      if(n STREQUAL primary)
+        set(extra "${primary_args}")
+      endif()
+      file(REMOVE "${PROJECT_DIR}/${tag}-${n}.log")
+      file(TO_NATIVE_PATH "${PROJECT_DIR}/${tag}-${n}.log" nlog)
+      file(WRITE "${PROJECT_DIR}/${tag}-${n}.cmd" "@echo off\r\n\"${exe}\" \"${UPROJECT_NATIVE}\" /Engine/Maps/Entry -game -dc_cluster -dc_cfg=\"${CFG_NATIVE}\" -dc_node=${n} -HostProbe -HostProbeLinger=25 ${extra} ${PROBE_EXTRA_ARGS} -RenderOffscreen -unattended -nosplash -nopause -abslog=\"${nlog}\" ${engine_ini}\r\n")
+      file(TO_NATIVE_PATH "${PROJECT_DIR}/${tag}-${n}.cmd" nbat)
+      list(APPEND cmds COMMAND cmd /c "${nbat}")
+    endforeach()
+    # Two COMMANDs run concurrently. The primary waits for the secondary to join, so they must.
+    execute_process(${cmds} RESULTS_VARIABLE rcs OUTPUT_QUIET ERROR_QUIET TIMEOUT ${CLUSTER_TIMEOUT})
+    bwa_after_launch("the cluster launch '${tag}'" ${CLUSTER_TIMEOUT} "${rcs}" "${PROJECT_DIR}/${tag}-${primary}.log and ${PROJECT_DIR}/${tag}-BwaSecondary.log")
+    set(PLOG "${PROJECT_DIR}/${tag}-${primary}.log" PARENT_SCOPE)
+    set(SLOG "${PROJECT_DIR}/${tag}-BwaSecondary.log" PARENT_SCOPE)
+    set(RCS "${rcs}" PARENT_SCOPE)
+  endfunction()
+
+  # ---- 5a. who owns audio -----------------------------------------------------------------------
   message(STATUS "run_unreal_tests: launching a two-node nDisplay cluster (primary '${primary}', secondary 'BwaSecondary')")
-  # Two COMMANDs run concurrently. The primary waits for the secondary to join, so they must.
-  execute_process(${cmds} RESULTS_VARIABLE rcs OUTPUT_QUIET ERROR_QUIET TIMEOUT ${CLUSTER_TIMEOUT})
-  bwa_after_launch("the cluster probe" ${CLUSTER_TIMEOUT} "${rcs}" "${PROJECT_DIR}/cluster-${primary}.log and ${PROJECT_DIR}/cluster-BwaSecondary.log")
-  bwa_probe_line("${PROJECT_DIR}/cluster-${primary}.log" p)
-  bwa_probe_line("${PROJECT_DIR}/cluster-BwaSecondary.log" s)
+  # The same override, quoted the Unreal way on one node and as one whole argument on the other.
+  bwa_launch_cluster(cluster "-BwaLayout=\"${PROBE_LAYOUT}\"" "\"-BwaLayout=${PROBE_LAYOUT}\"")
+  bwa_probe_line("${PLOG}" p)
+  bwa_probe_line("${SLOG}" s)
   message(STATUS "run_unreal_tests: primary:   ${p}")
   message(STATUS "run_unreal_tests: secondary: ${s}")
+  # channels=4 is the layout the command line named. The ini's own layout does not exist, and the
+  # array profile refuses to start without one, so ready=1 alone already needs the override.
   if(NOT p MATCHES "decided=1 owns=1 ready=1 fallback=0 backend=null channels=4 playing=1" OR NOT p MATCHES "origin=DisplayClusterRootActor"
      OR NOT p MATCHES "listener=DisplayClusterCameraComponent")
-    message(FATAL_ERROR "run_unreal_tests: the PRIMARY node did not come up as the audio owner on the nDisplay frame (exit codes ${rcs}). "
-                        "See ${PROJECT_DIR}/cluster-${primary}.log")
+    message(FATAL_ERROR "run_unreal_tests: the PRIMARY node did not come up as the audio owner on the nDisplay frame, on the layout "
+                        "-BwaLayout= names (exit codes ${RCS}). See ${PLOG}")
   endif()
   if(NOT s MATCHES "decided=1 owns=0 ready=0 fallback=0 backend=none" OR NOT s MATCHES "origin=DisplayClusterRootActor")
-    message(FATAL_ERROR "run_unreal_tests: the SECONDARY node is not inert (exit codes ${rcs}). See ${PROJECT_DIR}/cluster-BwaSecondary.log")
+    message(FATAL_ERROR "run_unreal_tests: the SECONDARY node is not inert (exit codes ${RCS}). See ${SLOG}")
   endif()
+  # Every node logs the settings line, the ones without audio included, so both ways of quoting
+  # are judged. "[project]" on the sink is the host project's ini, read in a game process.
+  set(layout_from_cmdline "layout='${PROBE_LAYOUT}' [command line]")
+  bwa_check_settings("the PRIMARY node" "${PLOG}" "profile=Cave [project]" "sink=Null [project]" "${layout_from_cmdline}")
+  bwa_check_settings("the SECONDARY node" "${SLOG}" "sink=Null [project]" "${layout_from_cmdline}")
   # The probe's level holds no root actor, so nDisplay spawns one in StartScene, after every
   # BeginPlay: the case in which the engine comes up before the stage exists. Each node must log
   # its registration ONCE, with the stage in it. A line that says "no Room Origin", or a second
   # line that corrects the first, is a registration made from a guess.
-  bwa_check_registration("the PRIMARY node" "${PROJECT_DIR}/cluster-${primary}.log" "; listener 'DisplayClusterRootActor")
-  bwa_check_registration("the SECONDARY node" "${PROJECT_DIR}/cluster-BwaSecondary.log" "; no listener is fed on this node")
-  bwa_check_unreal_audio_off("the PRIMARY node" "${PROJECT_DIR}/cluster-${primary}.log")
-  bwa_check_unreal_audio_off("the SECONDARY node" "${PROJECT_DIR}/cluster-BwaSecondary.log")
+  bwa_check_registration("the PRIMARY node" "${PLOG}" "; listener 'DisplayClusterRootActor")
+  bwa_check_registration("the SECONDARY node" "${SLOG}" "; no listener is fed on this node")
+  bwa_check_unreal_audio_off("the PRIMARY node" "${PLOG}")
+  bwa_check_unreal_audio_off("the SECONDARY node" "${SLOG}")
+  bwa_count_lines("${PLOG}" "DESK FALLBACK" n_fallback)
+  if(NOT n_fallback EQUAL 0)
+    message(FATAL_ERROR "run_unreal_tests: the PRIMARY node took the desk fallback, and nothing allowed it on a cluster node. See ${PLOG}")
+  endif()
   message(STATUS "run_unreal_tests: the cluster probe passed: one owner, one inert node, both on the stage's frame, one registration "
-                 "line each, and no Unreal audio device although neither was launched with -nosound")
+                 "line each, the layout from the command line on both, and no Unreal audio device although neither was launched "
+                 "with -nosound")
+
+  # ---- 5b. a cluster rehearsal at a desk --------------------------------------------------------
+  # The same cluster as a developer rehearses it on a workstation. The primary's device is an ASIO
+  # device that cannot exist, which is what a rig's device is at a desk, and -BwaDeskFallback is
+  # the opt-in. bwa_device_present reads the driver list and opens nothing. The fallback is the
+  # ini's: Binaural on the offline sink. -HostProbeTracked turns Feed Listener off, as a rig level
+  # has it, so the listener must come from the cluster's view origin and not from the tracker.
+  message(STATUS "run_unreal_tests: launching the same cluster as a rehearsal (-BwaDeskFallback)")
+  set(rehearsal "-HostProbeTracked -BwaSink=Asio \"-BwaDevice=bwa probe no such device\" -BwaDeskFallback -BwaLayout=\"${PROBE_LAYOUT}\"")
+  bwa_launch_cluster(rehearsal "${rehearsal}" "${rehearsal}")
+  bwa_probe_line("${PLOG}" p)
+  bwa_probe_line("${SLOG}" s)
+  message(STATUS "run_unreal_tests: primary:   ${p}")
+  message(STATUS "run_unreal_tests: secondary: ${s}")
+  if(NOT p MATCHES "decided=1 owns=1 ready=1 fallback=1 backend=null" OR NOT p MATCHES "playing=1" OR NOT p MATCHES "origin=DisplayClusterRootActor"
+     OR NOT p MATCHES "listener=DisplayClusterCameraComponent")
+    message(FATAL_ERROR "run_unreal_tests: the PRIMARY node of the rehearsal did not take the desk fallback with the cluster's view "
+                        "origin as its listener (exit codes ${RCS}). See ${PLOG}")
+  endif()
+  if(NOT s MATCHES "decided=1 owns=0 ready=0 fallback=0 backend=none")
+    message(FATAL_ERROR "run_unreal_tests: the SECONDARY node of the rehearsal is not inert (exit codes ${RCS}). See ${SLOG}")
+  endif()
+  bwa_check_settings("the PRIMARY node of the rehearsal" "${PLOG}" "sink=Asio [command line]" "device='bwa probe no such device' [command line]"
+                     "fallback on a cluster node=allowed [command line]" "${layout_from_cmdline}")
+  # ONE loud line on the owner, which says it is a rehearsal and what allowed it. None elsewhere.
+  bwa_count_lines("${PLOG}" "DESK FALLBACK: the primary device is not on this machine.*This is a CLUSTER REHEARSAL.*-BwaDeskFallback on the command line" n_loud)
+  bwa_count_lines("${PLOG}" "DESK FALLBACK: the primary device" n_any)
+  bwa_count_lines("${PLOG}" "DESK FALLBACK: Feed Listener is off, but the tracker is not connected on the fallback" n_tracker)
+  bwa_count_lines("${SLOG}" "DESK FALLBACK" n_secondary)
+  if(NOT n_loud EQUAL 1 OR NOT n_any EQUAL 1 OR NOT n_tracker EQUAL 1 OR NOT n_secondary EQUAL 0)
+    message(FATAL_ERROR "run_unreal_tests: the rehearsal's log lines are wrong: ${n_loud} rehearsal line(s) of ${n_any} DESK FALLBACK "
+                        "line(s) on the primary (want 1 of 1), ${n_tracker} tracker line(s) there (want 1), ${n_secondary} on the "
+                        "secondary (want 0). See ${PLOG} and ${SLOG}")
+  endif()
+  bwa_check_registration("the PRIMARY node of the rehearsal" "${PLOG}" "; listener 'DisplayClusterRootActor")
+  bwa_check_registration("the SECONDARY node of the rehearsal" "${SLOG}" "; no listener is fed on this node")
+  bwa_check_unreal_audio_off("the PRIMARY node of the rehearsal" "${PLOG}")
+  bwa_check_unreal_audio_off("the SECONDARY node of the rehearsal" "${SLOG}")
+  message(STATUS "run_unreal_tests: the cluster rehearsal passed: the owner on the desk fallback with one loud line and the view "
+                 "origin as its listener, the other node inert")
 endif()
 
 # ---- 6. a packaged build -----------------------------------------------------------------------
@@ -448,7 +566,7 @@ if(PACKAGE)
   endif()
   set(GAME "${STAGE}/Windows/BwaTestHost.exe")
   foreach(f "${GAME}" "${STAGE}/Windows/BwaTestHost/Plugins/BwAudio/Binaries/ThirdParty/BwAudioLibrary/Win64/bw_audio.dll"
-            "${STAGE}/Windows/BwaTestHost/Content/BwAudio/probe_layout.json"
+            "${STAGE}/Windows/BwaTestHost/Content/BwAudio/${PROBE_LAYOUT}"
             "${STAGE}/Windows/BwaTestHost/Content/BwAudio/probe_click.wav")
     if(NOT EXISTS "${f}")
       message(FATAL_ERROR "run_unreal_tests: the staged build is missing ${f}")
@@ -457,7 +575,10 @@ if(PACKAGE)
   file(REMOVE "${PROJECT_DIR}/packaged.log")
   file(TO_NATIVE_PATH "${PROJECT_DIR}/packaged.log" plog)
   # No -nosound here either: the plugin turns Unreal's audio off, and the check below requires it.
-  execute_process(COMMAND "${GAME}" -BwaProbe ${PROBE_EXTRA_ARGS} -NullRHI -unattended -nosplash "-abslog=${plog}"
+  # The layout comes from the command line here too. CMake quotes an argument that has a space as
+  # one whole argument, "-BwaLayout=probe layout.json", which is the form a shortcut or a shell
+  # gives. The machine settings come from the ini that was cooked into the package.
+  execute_process(COMMAND "${GAME}" -HostProbe "-BwaLayout=${PROBE_LAYOUT}" ${PROBE_EXTRA_ARGS} -NullRHI -unattended -nosplash "-abslog=${plog}"
                   RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET TIMEOUT 300)
   # The staged executable is a bootstrap that starts the game under Binaries/Win64.
   bwa_after_launch("the packaged game" 300 "${rc}" "${PROJECT_DIR}/packaged.log")
@@ -468,6 +589,7 @@ if(PACKAGE)
     message(FATAL_ERROR "run_unreal_tests: the packaged game did not start the engine on its loose layout and clip (exit ${rc}). "
                         "See ${PROJECT_DIR}/packaged.log")
   endif()
+  bwa_check_settings("the packaged game" "${PROJECT_DIR}/packaged.log" "profile=Cave [project]" "sink=Null [project]" "layout='${PROBE_LAYOUT}' [command line]")
   message(STATUS "run_unreal_tests: the packaged probe passed")
 endif()
 

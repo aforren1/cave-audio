@@ -21,18 +21,29 @@ struct BWAUDIOEDITOR_API FBwaCaveRig
 	 *  running game world, where the engine would start before it is configured. One undo removes
 	 *  the rig. No dialog, so a test or a setup script can call it.
 	 *
-	 *    BwAudio (ABwaEngine)          Layout File pre-filled; a Room Constraints component when
+	 *    BwAudio (ABwaEngine)          on the project's machine settings (Override Project
+	 *                                  Settings off); a Room Constraints component when
 	 *                                  constraints.json exists
 	 *    Room Origin (ABwaRoomOrigin)  assigned to the engine's Room Origin. In a level with an
 	 *                                  nDisplay root actor it is attached to that actor with a zero
 	 *                                  relative transform, so it IS the nDisplay origin until you
 	 *                                  turn it, and it travels with the stage. Otherwise it is
-	 *                                  attached to the engine actor, at the world origin. */
-	static ABwaEngine* Create(UWorld* World, bool& bOutCreated);
+	 *                                  attached to the engine actor, at the world origin.
+	 *
+	 *  The layout is the PROJECT's (AdoptLayoutFile), so a new rig can change a project setting.
+	 *  bSaveProjectSettings false keeps that change in memory: a test must not write the ini. */
+	static ABwaEngine* Create(UWorld* World, bool& bOutCreated, bool bSaveProjectSettings = true);
 
 	/** trims.json (calibrated) if the top of Dir has one, else cave_layout.json (surveyed), else
 	 *  empty. Case-insensitive, and the result is the file's on-disk spelling. */
 	static FString PickLayoutFile(const FString& Dir);
+
+	/** Point the project's Layout File (UBwaSettings::Machine) at PickLayoutFile(Dir), when the
+	 *  project's own choice does not stand: its file is not on disk, or it is the surveyed
+	 *  cave_layout.json and the folder now holds the calibrated trims.json. A layout somebody
+	 *  chose by name and that exists is left alone. True when the setting changed. With bSave the
+	 *  change is written to DefaultGame.ini. It is not part of any undo step. */
+	static bool AdoptLayoutFile(const FString& Dir, bool bSave);
 };
 
 /** Tools > BwAudio > Check Project. */
@@ -48,8 +59,35 @@ struct BWAUDIOEDITOR_API FBwaProjectCheck
 	 *  is the project's to change. World is the level to look through for those meshes: null means
 	 *  the level the editor has open. Levels that are not loaded are not looked at. Unreal's own
 	 *  audio is reported, not fixed: the plugin keeps it off in a game process unless the project
-	 *  turned that setting off (UBwaSettings::bTurnOffUnrealAudio). */
-	static TArray<FString> Run(bool bFix, bool bFixCpuAccess = false, UWorld* World = nullptr);
+	 *  turned that setting off (UBwaSettings::bTurnOffUnrealAudio). With bEnableCompanion, a
+	 *  missing BwAudioNDisplay is enabled in the project file (IsCompanionMissing). */
+	static TArray<FString> Run(bool bFix, bool bFixCpuAccess = false, UWorld* World = nullptr, bool bEnableCompanion = false);
+
+	// ---- nDisplay without the companion plugin ----
+
+	/** The companion plugin's name, and the name the Plugins window shows for it. */
+	static const TCHAR* const CompanionName;
+	static const TCHAR* const CompanionFriendlyName;
+
+	/** nDisplay is enabled in this project and BwAudioNDisplay is not, and nothing else answers
+	 *  for the cluster. On a cluster every node would then open the audio device, and the only
+	 *  other signal is a run-time error on a node. BwAudioNDisplay is off until a project enables
+	 *  it, so that a release does not turn nDisplay on everywhere: this is the other side of that. */
+	static bool IsCompanionMissing();
+	/** The rule by itself. bOtherAnswer: a cluster provider is registered or
+	 *  FBwaCluster::OwnsAudioPredicate is set, so the project has its own integration. */
+	static bool IsCompanionMissing(bool bNDisplayEnabled, bool bCompanionEnabled, bool bOtherAnswer);
+	/** Whether the companion is in a plugin folder Unreal searched. It can only be enabled then. */
+	static bool IsCompanionInstalled();
+	/** What the Details panel and Check Project say when IsCompanionMissing, with what to tick. */
+	static FString CompanionMissingText();
+	/** Enable BwAudioNDisplay in the .uproject, as a tick in Edit > Plugins does, and save the
+	 *  file. The plugin loads at the next editor start. False with the reason when the file
+	 *  cannot be written (read-only under source control) or the plugin is not installed. */
+	static bool EnableCompanion(FString& OutFailReason);
+	/** Stands in for the plugin manager's "is this plugin enabled", which a test cannot stage:
+	 *  one host project has nDisplay on or off for the whole process. Unset in use. */
+	static TFunction<bool(const FString& PluginName)> PluginEnabledCheck;
 };
 
 /** Allow CPU Access on the static meshes the acoustic geometry reads. In a packaged build Unreal

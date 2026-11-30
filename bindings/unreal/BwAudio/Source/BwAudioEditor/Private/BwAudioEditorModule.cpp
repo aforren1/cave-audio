@@ -16,8 +16,11 @@
 #include "Engine/StaticMesh.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "IDetailChildrenBuilder.h"
 #include "IDetailCustomization.h"
+#include "IDetailGroup.h"
 #include "IDetailPropertyRow.h"
+#include "IPropertyTypeCustomization.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
@@ -38,10 +41,8 @@ namespace
 {
 	// One row per file property: the plain text field (an absolute path is a legal value), a menu
 	// of what is actually in the content folder, a browse button, and why a value is wrong.
-	void MakeFileRow(IDetailLayoutBuilder& Builder, TSharedRef<IPropertyHandle> Handle, const FString& Extensions)
+	void CustomizeFileRow(IDetailPropertyRow& Row, TSharedRef<IPropertyHandle> Handle, const FString& Extensions)
 	{
-		IDetailPropertyRow* Row = Builder.EditDefaultProperty(Handle);
-		if (!Row) return;
 		auto Menu = [Handle, Extensions]() -> TSharedRef<SWidget>
 		{
 			FMenuBuilder M(true, nullptr);
@@ -75,7 +76,7 @@ namespace
 			Handle->GetValue(Value);
 			return FText::FromString(FBwaEditorChecks::DescribeFile(Value));
 		};
-		Row->CustomWidget()
+		Row.CustomWidget()
 			.NameContent()[Handle->CreatePropertyNameWidget()]
 			.ValueContent().MinDesiredWidth(360.f)
 			[
@@ -100,6 +101,43 @@ namespace
 				]
 			];
 	}
+
+	void MakeFileRow(IDetailLayoutBuilder& Builder, TSharedRef<IPropertyHandle> Handle, const FString& Extensions)
+	{
+		if (IDetailPropertyRow* Row = Builder.EditDefaultProperty(Handle)) CustomizeFileRow(*Row, Handle, Extensions);
+	}
+
+	// The machine settings, wherever the struct shows: on the engine actor and in Project
+	// Settings. A class layout does not reach the members of a struct, so without this the
+	// layout file would lose its picker, and twenty members would be one flat list.
+	class FBwaMachineSettingsLayout : public IPropertyTypeCustomization
+	{
+	public:
+		static TSharedRef<IPropertyTypeCustomization> Make() { return MakeShared<FBwaMachineSettingsLayout>(); }
+
+		virtual void CustomizeHeader(TSharedRef<IPropertyHandle> Handle, FDetailWidgetRow& Header, IPropertyTypeCustomizationUtils&) override
+		{
+			Header.NameContent()[Handle->CreatePropertyNameWidget()];
+		}
+
+		virtual void CustomizeChildren(TSharedRef<IPropertyHandle> Handle, IDetailChildrenBuilder& Children, IPropertyTypeCustomizationUtils&) override
+		{
+			uint32 Count = 0;
+			Handle->GetNumChildren(Count);
+			TMap<FString, IDetailGroup*> Groups;
+			for (uint32 i = 0; i < Count; ++i)
+			{
+				const TSharedPtr<IPropertyHandle> Child = Handle->GetChildHandle(i);
+				if (!Child.IsValid() || !Child->GetProperty()) continue;
+				// One group per Category of the struct's members, in declaration order.
+				const FString Category = Child->GetProperty()->GetMetaData(TEXT("Category"));
+				IDetailGroup*& Group = Groups.FindOrAdd(Category);
+				if (!Group) Group = &Children.AddGroup(FName(*Category), FText::FromString(Category), Groups.Num() == 1);
+				IDetailPropertyRow& Row = Group->AddPropertyRow(Child.ToSharedRef());
+				if (Child->HasMetaData(TEXT("BwaFile"))) CustomizeFileRow(Row, Child.ToSharedRef(), Child->GetMetaData(TEXT("BwaFile")));
+			}
+		}
+	};
 
 	// One bar per speaker-bus channel, as the Unity inspector draws them. The channel count is the
 	// layout's and is known only while the engine runs, so the rows are built when it changes.
@@ -293,6 +331,8 @@ public:
 			Customized.Add(C->GetFName());
 			PropertyEditor.RegisterCustomClassLayout(C->GetFName(), FOnGetDetailCustomizationInstance::CreateStatic(&FBwaDetails::Make));
 		}
+		MachineSettingsType = FBwaMachineSettings::StaticStruct()->GetFName();
+		PropertyEditor.RegisterCustomPropertyTypeLayout(MachineSettingsType, FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FBwaMachineSettingsLayout::Make));
 		UBwaGeometryComponentBase::MapCheckHook = &FBwaCpuAccess::MapCheck;
 		UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FBwAudioEditorModule::RegisterMenus));
 	}
@@ -305,6 +345,7 @@ public:
 		if (FPropertyEditorModule* PropertyEditor = FModuleManager::GetModulePtr<FPropertyEditorModule>(TEXT("PropertyEditor")))
 		{
 			for (const FName& N : Customized) PropertyEditor->UnregisterCustomClassLayout(N);
+			PropertyEditor->UnregisterCustomPropertyTypeLayout(MachineSettingsType);
 		}
 	}
 
@@ -323,15 +364,26 @@ private:
 				if (FBwaCaveRig::Create(World, bCreated) && bCreated) ShowProjectCheck(true);
 			})));
 		Section.AddMenuEntry(TEXT("BwaProjectCheck"), LOCTEXT("ProjectCheck", "Check Project"),
-			LOCTEXT("ProjectCheckTip", "Check that a packaged build will find the BwAudio content folder and can read the acoustic meshes of this level, and what to do about Unreal's own audio."),
+			LOCTEXT("ProjectCheckTip", "Check that a packaged build will find the BwAudio content folder and can read the acoustic meshes of this level, that an nDisplay project has the BwAudioNDisplay plugin enabled, and what to do about Unreal's own audio."),
 			FSlateIcon(), FUIAction(FExecuteAction::CreateLambda([]() { ShowProjectCheck(false); })));
 	}
 
 	// From the rig item: only speak up when something needs doing. From its own item: always.
 	static void ShowProjectCheck(bool bOnlyIfNeeded)
 	{
-		if (bOnlyIfNeeded && FBwaProjectCheck::IsContentFolderStaged()) return;
+		const bool bCompanionMissing = FBwaProjectCheck::IsCompanionMissing();
+		if (bOnlyIfNeeded && FBwaProjectCheck::IsContentFolderStaged() && !bCompanionMissing) return;
 		const bool bStaged = FBwaProjectCheck::IsContentFolderStaged();
+		// A fix is offered only for a plugin that is there to enable. Enabling it edits the project
+		// file and takes effect at the next start, so it is asked for and never done in passing.
+		bool bEnableCompanion = false;
+		if (bCompanionMissing && FBwaProjectCheck::IsCompanionInstalled())
+		{
+			bEnableCompanion = FMessageDialog::Open(EAppMsgType::YesNo, FText::Format(LOCTEXT("AskCompanion",
+				"nDisplay is enabled in this project, and the {0} plugin is not. On a cluster, every node would open the audio device.\n\n"
+				"Enable {0} now? This edits the .uproject file. Restart the editor afterwards: the plugin loads at the next start."),
+				FText::FromString(FBwaProjectCheck::CompanionName))) == EAppReturnType::Yes;
+		}
 		bool bFix = false;
 		if (!bStaged)
 		{
@@ -356,12 +408,13 @@ private:
 					"Tick Allow CPU Access on them now? The meshes are rebuilt and left for you to save."), FText::AsNumber(Fixable))) == EAppReturnType::Yes;
 			}
 		}
-		const TArray<FString> Lines = FBwaProjectCheck::Run(bFix, bFixCpuAccess);
+		const TArray<FString> Lines = FBwaProjectCheck::Run(bFix, bFixCpuAccess, nullptr, bEnableCompanion);
 		for (const FString& L : Lines) UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] project check: %s"), *L);
 		FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(FString::Join(Lines, TEXT("\n\n"))));
 	}
 
 	TArray<FName> Customized;
+	FName MachineSettingsType;
 };
 
 IMPLEMENT_MODULE(FBwAudioEditorModule, BwAudioEditor)

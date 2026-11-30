@@ -56,9 +56,12 @@ void ABwaMinimalOrbit::BeginPlay()
 		ABwaEngine* Engine = World->SpawnActorDeferred<ABwaEngine>(ABwaEngine::StaticClass(), FTransform::Identity);
 		if (Engine)
 		{
-			Engine->Profile = EBwaProfile::Binaural;
-			Engine->Sink = SpawnedEngineSink;
-			Engine->LayoutFile.Reset();
+			// Its own settings, not the project's: the demo is the same click on headphones in
+			// every project, a rig project included.
+			Engine->bOverrideProjectSettings = true;
+			Engine->Machine.Profile = EBwaProfile::Binaural;
+			Engine->Machine.Sink = SpawnedEngineSink;
+			Engine->Machine.LayoutFile.Reset();
 			Engine->SetListenerComponent(Head);
 			Engine->FinishSpawning(FTransform::Identity);
 		}

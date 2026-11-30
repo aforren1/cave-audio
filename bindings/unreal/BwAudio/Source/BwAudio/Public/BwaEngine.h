@@ -5,9 +5,13 @@
 //
 // The shape, and why:
 //
-//   ABwaEngine      a level-placed actor. The settings are per level (they name actors in it: the
-//                   Room Origin, the listener), they show in the Details panel, and they can be
-//                   edited live in PIE. It owns the native engine from its bring-up to its EndPlay.
+//   ABwaEngine      a level-placed actor. The LEVEL's settings live on it (they name actors in it:
+//                   the Room Origin, the listener), they show in the Details panel, and they can
+//                   be edited live in PIE. It owns the native engine from its bring-up to its
+//                   EndPlay. The MACHINE's settings (the device, the rate, the layout, the desk
+//                   fallback, the tracker, the measured latencies) are the project's, UBwaSettings::Machine, so that every level of
+//                   a project runs the same rig. An engine uses its own copy only while its
+//                   Override Project Settings is on, and the command line wins over both.
 //   UBwaSubsystem   a world subsystem: the locator (the Unity binding's Engine.Instance, per world
 //                   instead of per process), the room registration, the list of components waiting
 //                   for an engine, and the frame hook.
@@ -35,6 +39,7 @@
 #include "Subsystems/WorldSubsystem.h"
 #include "BwaNative.h"
 #include "BwaRoom.h"
+#include "BwaStatics.h"
 #include "BwaTypes.h"
 #include "BwaEngine.generated.h"
 
@@ -150,63 +155,19 @@ public:
 	UFUNCTION(BlueprintNativeEvent, Category = "BwAudio|Cluster")
 	bool ShouldOwnAudio();
 
-	// ---- Engine --------------------------------------------------------------------------------
+	// ---- Machine settings ----------------------------------------------------------------------
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Engine")
-	EBwaProfile Profile = EBwaProfile::Binaural;
+	/** Off, the default: this engine runs with the project's machine settings (Project Settings >
+	 *  Plugins > BwAudio), like every other level of the project. On: it runs with its own, the
+	 *  Machine values below, and the project's are not used in this level. A -Bwa switch on the
+	 *  command line wins over both. BwAudio Status at the top of this panel shows the values in
+	 *  effect and where each comes from. Read once, at bring-up. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Machine", meta = (DisplayName = "Override Project Settings"))
+	bool bOverrideProjectSettings = false;
 
-	/** The surveyed speaker geometry, relative to the BwAudio content folder. EMPTY runs the
-	 *  engine's built-in 26-speaker grid, the only way to opt into it. A non-empty path MUST load:
-	 *  on a failed load the engine logs the reason and REFUSES to start, so a session never pans
-	 *  over geometry that is not the one in the room. Binaural is the exception: it drives no
-	 *  speakers, so a missing file there runs the default grid with one log line. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Engine", meta = (BwaFile = "json"))
-	FString LayoutFile = TEXT("cave_layout.json");
-
-	/** Hz. 48000 is the validated rate. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Engine", meta = (ClampMin = "8000"))
-	int32 SampleRate = 48000;
-
-	/** The render quantum in frames, and the device period hint. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Engine", meta = (ClampMin = "16"))
-	int32 BlockSize = 256;
-
-	/** Auto: a headphone profile tries WASAPI then ASIO, the array tries ASIO, and either falls
-	 *  back to the SILENT offline sink. Naming a backend is a demand: a missing device fails the
-	 *  start loudly. Null forces the offline sink. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Engine")
-	EBwaSink Sink = EBwaSink::Auto;
-
-	/** The device to open: the exact friendly name or stable id from UBwaStatics::GetDevices.
-	 *  Empty = the backend's default. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Engine")
-	FString Device;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Engine", meta = (Bitmask, BitmaskEnum = "/Script/BwAudio.EBwaSinkFlags"))
-	int32 SinkFlags = 0;
-
-	// ---- Desk fallback -------------------------------------------------------------------------
-
-	/** What to run when the primary device above is NOT on this machine: a rig level opened at a
-	 *  desk. Decided once, before the engine is created, from the device LISTS. A listed device
-	 *  that fails to open still fails the start (or runs silent under Auto). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Desk Fallback")
-	EBwaFallbackProfile FallbackProfile = EBwaFallbackProfile::None;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Desk Fallback", meta = (EditCondition = "FallbackProfile != EBwaFallbackProfile::None"))
-	EBwaSink FallbackSink = EBwaSink::Auto;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Desk Fallback", meta = (EditCondition = "FallbackProfile != EBwaFallbackProfile::None"))
-	FString FallbackDevice;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Desk Fallback", meta = (Bitmask, BitmaskEnum = "/Script/BwAudio.EBwaSinkFlags", EditCondition = "FallbackProfile != EBwaFallbackProfile::None"))
-	int32 FallbackSinkFlags = 0;
-
-	/** On: the fallback is taken only in the editor (PIE included) and in non-shipping builds. A
-	 *  Shipping build then behaves as if Fallback Profile were None. It is never taken on a node
-	 *  of a running cluster, whatever this says: a cluster node is the rig. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Desk Fallback", meta = (EditCondition = "FallbackProfile != EBwaFallbackProfile::None"))
-	bool bFallbackOnlyInDevBuilds = true;
+	/** This level's own machine settings. Used only while Override Project Settings is on. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Machine", meta = (EditCondition = "bOverrideProjectSettings", EditConditionHides, DisplayName = "Machine (This Level Only)"))
+	FBwaMachineSettings Machine;
 
 	// ---- Room registration ---------------------------------------------------------------------
 
@@ -221,71 +182,31 @@ public:
 
 	// ---- Listener ------------------------------------------------------------------------------
 
-	/** Unreal feeds the head pose. Off: the engine reads NatNet itself (the CAVE's normal path). */
+	/** Unreal feeds the head pose. Off: the engine reads NatNet itself (the CAVE's normal path),
+	 *  from the tracker the machine settings name. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener")
 	bool bFeedListener = true;
 
 	/** The tracked head. Empty: Listener Tag, then the cluster's view origin (on a cluster node),
-	 *  then the player camera. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "bFeedListener || FallbackProfile != EBwaFallbackProfile::None"))
+	 *  then the player camera. Used while Unreal feeds the pose: Feed Listener on, or the desk
+	 *  fallback, which may be set in the project and so cannot gray this out. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener")
 	TObjectPtr<AActor> Listener;
 
 	/** Find the listener by actor tag while Listener is empty: for a head a VR toolkit spawns at
 	 *  run time. Looked up a few times a second until an actor has the tag, and again if that
 	 *  actor is destroyed. FBwaCluster::ListenerProvider is the code route and is tried first. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "bFeedListener || FallbackProfile != EBwaFallbackProfile::None"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener")
 	FName ListenerTag;
 
 	/** With nothing else to follow, follow the first local player's camera, as updated by the
 	 *  player camera manager this frame. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "bFeedListener || FallbackProfile != EBwaFallbackProfile::None"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener")
 	bool bListenerFromPlayerCamera = true;
-
-	/** Internal tracking only (Feed Listener off): the Motive host IP, for the command handshake
-	 *  and rigid-body names. Empty = multicast only. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener"))
-	FString NatNetServer;
-
-	/** Internal tracking only: the rigid body to follow, a numeric streaming id or a name (names
-	 *  need the server above). Empty = the first rigid body in the frame. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener"))
-	FString NatNetRigidBody;
-
-	/** Internal tracking only: the IP address of THIS machine's network adapter that receives the
-	 *  NatNet stream, for a machine with several (Dante, Wi-Fi, a VPN). Empty = the engine decides:
-	 *  the adapter that routes to NatNet Server, else the operating system's default. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener", DisplayName = "NatNet Local Interface"))
-	FString NatNetLocalInterface;
-
-	/** Internal tracking only: the multicast group Motive streams to (Motive: Streaming > Multicast
-	 *  Interface). Empty = 239.255.42.99, the NatNet default. With NatNet Server set, the engine
-	 *  follows the group and port Motive reports. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener", DisplayName = "NatNet Multicast Group"))
-	FString NatNetMulticastGroup;
-
-	/** Internal tracking only: the UDP port the stream arrives on. 0 = 1511, the NatNet default. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener", ClampMin = "0", ClampMax = "65535", DisplayName = "NatNet Data Port"))
-	int32 NatNetDataPort = 0;
-
-	/** Internal tracking only: Motive's command port, for the handshake. 0 = 1510, the NatNet default. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener", ClampMin = "0", ClampMax = "65535", DisplayName = "NatNet Command Port"))
-	int32 NatNetCommandPort = 0;
-
-	/** Internal tracking only: lead the tracked position by the measured motion-to-ears latency,
-	 *  in seconds. 0 = off. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener", ClampMin = "0", ClampMax = "0.2"))
-	float PosePredictionSeconds = 0.f;
 
 	/** Other occupants (up to 3). Panning becomes the per-speaker energy mean of everyone's solve. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener")
 	TArray<TObjectPtr<AActor>> ExtraListeners;
-
-	// ---- AV sync -------------------------------------------------------------------------------
-
-	/** The MEASURED time from a frame's buffer swap to its light leaving the display, in seconds.
-	 *  PlayAtHostTime adds it. 0 = unknown, treated as none. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|AV Sync", meta = (ClampMin = "0"))
-	float DisplayLatencySeconds = 0.f;
 
 	// ---- Output --------------------------------------------------------------------------------
 
@@ -437,12 +358,23 @@ public:
 	 *  It ends in the first frame on an nDisplay node, and after a few seconds at the latest. */
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
 	bool IsClusterFramePending() const { return bClusterFrameHeld; }
-	/** The profile the native engine was created with: Profile, or the fallback while it runs. */
+	/** The profile the native engine was created with: the profile in effect, or the fallback
+	 *  while it runs. */
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
-	EBwaProfile GetActiveProfile() const { return bFallbackTaken ? ActiveProfile : Profile; }
-	/** Whether a fallback set on this engine may run in this process. */
+	EBwaProfile GetActiveProfile() const;
+	/** Whether the fallback in effect for this engine may run in this process. On a node of a
+	 *  running cluster that needs the rehearsal opt-in, a non-Shipping build, and an engine that
+	 *  has decided that it owns audio. */
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
 	bool IsFallbackAllowed() const;
+	/** The machine settings in effect for this engine, with the source of each: the command line,
+	 *  then this engine's own when Override Project Settings is on, then the project's. Frozen at
+	 *  bring-up: it is what the native engine was created from. Before the bring-up, and in the
+	 *  editor world, it is worked out again on each call, so it follows an edit. */
+	const FBwaEffectiveSettings& GetSettings() const;
+	/** The values of GetSettings, for Blueprint. */
+	UFUNCTION(BlueprintPure, Category = "BwAudio")
+	FBwaMachineSettings GetMachineSettingsInEffect() const { return GetSettings().Values; }
 	/** "asio:Digiface Dante", "wasapi:Headphones (steam HRTF direct)", "null", "none". For logs. */
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
 	FString GetBackend() const;
@@ -523,7 +455,7 @@ public:
 	/** The layout's speaker count (4..64). Never a constant. */
 	UFUNCTION(BlueprintPure, Category = "BwAudio|Readback")
 	int32 GetChannelCount() const { return static_cast<int32>(Channels); }
-	/** The engine's resolved sample rate in Hz, or the SampleRate property before it runs. */
+	/** The engine's resolved sample rate in Hz, or the Sample Rate in effect before it runs. */
 	UFUNCTION(BlueprintPure, Category = "BwAudio|Readback")
 	int32 GetEngineSampleRate() const;
 	/** Last block's peak per channel of the SPEAKER BUS (linear). In Binaural the bus carries only
@@ -577,7 +509,8 @@ public:
 	UFUNCTION(BlueprintPure, Category = "BwAudio|Clock")
 	double GetOutputLatencySeconds() const;
 	/** The dsp sample to start a sound on so it is heard when the frame swapped at
-	 *  SwapHostTimeNs is seen: plus DisplayLatencySeconds, minus the output latency. False while
+	 *  SwapHostTimeNs is seen: plus the machine settings' Display Latency, minus the output
+	 *  latency. False while
 	 *  the engine has no clock, and always on a node that does not own audio. */
 	UFUNCTION(BlueprintCallable, Category = "BwAudio|Clock")
 	bool TryDspTimeFramesForHostTime(int64 SwapHostTimeNs, int64& OutStartSample) const;
@@ -680,6 +613,10 @@ private:
 	bool bEarlyCallWarned = false;
 	bool bClusterFrameHeld = false;
 	double ClusterFrameHeldSince = 0.0;
+	// What the bring-up resolved, kept so that nothing reads a property the engine was not
+	// created from. Mutable: before the bring-up GetSettings refreshes it on each call.
+	mutable FBwaEffectiveSettings Effective;
+	bool bSettingsFrozen = false;
 	EBwaProfile ActiveProfile = EBwaProfile::Binaural;
 	uint32 Channels = 0;
 	uint32 EngineRate = 0;
@@ -729,13 +666,13 @@ private:
 	mutable TArray<FVector> LayoutCache;
 };
 
-/** An engine's NatNet properties as bwa_tracker_connect takes them. An empty string stays NULL and
- *  a port of 0 stays 0, which are the ABI's "let the engine decide": the default group and ports,
- *  and the adapter that routes to the server. Desc points into this object, so keep it alive for
- *  the call. */
+/** The NatNet settings as bwa_tracker_connect takes them. An empty string stays NULL and a port of
+ *  0 stays 0, which are the ABI's "let the engine decide": the default group and ports, and the
+ *  adapter that routes to the server. Desc points into this object, so keep it alive for the
+ *  call. */
 struct BWAUDIO_API FBwaTrackerRequest
 {
-	explicit FBwaTrackerRequest(const ABwaEngine& Engine);
+	explicit FBwaTrackerRequest(const FBwaMachineSettings& Settings);
 	bwa_tracker_desc Desc;
 
 private:

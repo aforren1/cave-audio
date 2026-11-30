@@ -271,6 +271,7 @@ void ABwaEngine::TearDown()
 	bStarted = false;
 	bFallbackTaken = false;
 	bClusterFrameHeld = false;
+	bSettingsFrozen = false;
 	Sources.Reset(); Beds.Reset(); SourcesByHandle.Reset(); BedsByHandle.Reset();
 	Deferred.Reset(); LoadFailed.Reset(); MaterialCache.Reset(); PresetCache.Reset();
 	BakedGeometry.Reset(); SpeakerCache.Reset();
@@ -279,14 +280,30 @@ void ABwaEngine::TearDown()
 	if (bMine) Sub->ReleaseEngine(this);
 }
 
+const FBwaEffectiveSettings& ABwaEngine::GetSettings() const
+{
+	if (!bSettingsFrozen)
+	{
+		const UBwaSettings* Project = GetDefault<UBwaSettings>();
+		Effective.Assign(Project->Machine, Project->bDeskFallbackOnCluster, bOverrideProjectSettings ? &Machine : nullptr, FBwaCommandLine::OfProcess());
+	}
+	return Effective;
+}
+
+EBwaProfile ABwaEngine::GetActiveProfile() const { return bFallbackTaken ? ActiveProfile : GetSettings().Values.Profile; }
+
 bool ABwaEngine::IsFallbackAllowed() const
 {
-	if (FallbackProfile == EBwaFallbackProfile::None) return false;
+	const FBwaEffectiveSettings& S = GetSettings();
+	if (S.Values.FallbackProfile == EBwaFallbackProfile::None) return false;
 	// A node of a running cluster is the rig. A device missing there is a fault to see, never a
-	// reason to play to somebody's headphones.
+	// reason to play to somebody's headphones. The one exception is asked for by name: a cluster
+	// rehearsed on a workstation. It holds for the node that owns audio only, and never in a
+	// Shipping build, whatever Fallback Only In Dev Builds says: that switch is the level's or
+	// the project's, and neither may arm this on the rig.
 	const IBwaClusterProvider* Provider = FBwaCluster::GetProvider();
-	if (Provider && Provider->IsClusterSession()) return false;
-	return !bFallbackOnlyInDevBuilds || IsDevBuild();
+	if (Provider && Provider->IsClusterSession()) return S.bDeskFallbackOnCluster && bOwnsAudioDecision && IsDevBuild();
+	return !S.Values.bFallbackOnlyInDevBuilds || IsDevBuild();
 }
 
 FString ABwaEngine::GetBackend() const
@@ -302,11 +319,20 @@ void ABwaEngine::BringUp()
 		UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] dedicated server: no audio engine."));
 		return;
 	}
+	// Which machine settings this engine runs with, decided once and logged on every node, the
+	// ones without audio included: a log then shows why a machine did what it did, and a bad
+	// switch is reported wherever the operator looks.
+	GetSettings();
+	bSettingsFrozen = true;
+	const FBwaMachineSettings& Use = Effective.Values;
+	UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] settings: %s"), *Effective.Describe());
+	for (const FString& Problem : Effective.Errors) UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] command line: %s"), *Problem);
 	// An nDisplay node with nothing to tell it its role: every node would open the device.
 	if (!FBwaCluster::GetProvider() && !FBwaCluster::OwnsAudioPredicate && FParse::Param(FCommandLine::Get(), TEXT("dc_cluster")))
 	{
 		UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] this process is an nDisplay cluster node (-dc_cluster), but the BwAudioNDisplay plugin is not "
-			"enabled and no FBwaCluster::OwnsAudioPredicate is set, so EVERY node opens the audio device. Enable BwAudioNDisplay."));
+			"enabled and no FBwaCluster::OwnsAudioPredicate is set, so EVERY node opens the audio device. Enable BwAudioNDisplay: tick "
+			"'BwAudio for nDisplay' in Edit > Plugins, or run Tools > BwAudio > Check Project in the editor."));
 	}
 	bOwnsAudioDecision = bOwnsAudio && ShouldOwnAudio();
 	if (bOwnsAudioDecision && GActiveEngine.IsValid() && GActiveEngine.Get() != this)
@@ -320,6 +346,24 @@ void ABwaEngine::BringUp()
 		UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] this process does not own audio: no device opened, no native engine. Room Origin still applies."));
 		return;
 	}
+	// The one check the rule itself cannot make, because it reads the disk. A layout named for
+	// this launch that is not there is a typo. The array profiles would refuse it further down,
+	// but Binaural tolerates a missing layout and would run the default grid in its place. Only
+	// on the node that owns audio: a launcher gives every node the same switches, and the file
+	// may be on the audio machine alone.
+	if (Effective.LayoutFrom == EBwaSettingSource::CommandLine && !Use.LayoutFile.IsEmpty() && !FPaths::FileExists(UBwaStatics::ResolveAssetPath(Use.LayoutFile)))
+	{
+		Effective.Errors.Add(FString::Printf(TEXT("-BwaLayout=%s names '%s', which does not exist."), *Use.LayoutFile, *UBwaStatics::ResolveAssetPath(Use.LayoutFile)));
+		UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] command line: %s"), *Effective.Errors.Last());
+	}
+	if (!Effective.IsValid())
+	{
+		// Not with the values that did parse, and not with the project's: a launch that asked for
+		// something this could not read must not run something else in its place.
+		UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] NO AUDIO: the command line has %d BwAudio switch(es) that cannot be used (above). Refusing to "
+			"start. Correct the command line and launch again."), Effective.Errors.Num());
+		return;
+	}
 	if (!FBwaNative::IsReady())
 	{
 		UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] the engine library is not usable (%s). Refusing to start."), *FBwaNative::GetLoadError());
@@ -329,31 +373,41 @@ void ABwaEngine::BringUp()
 	// The desk fallback, decided here: after the ownership decision (a node that does not own
 	// audio never reaches this line) and before bwa_create, from the device lists. Never after a
 	// failed bwa_start: a device that is present and will not open is a rig fault.
-	EBwaProfile UseProfile = Profile;
-	EBwaSink UseSink = Sink;
-	FString UseDevice = Device;
-	int32 UseFlags = SinkFlags;
+	EBwaProfile UseProfile = Use.Profile;
+	EBwaSink UseSink = Use.Sink;
+	FString UseDevice = Use.Device;
+	int32 UseFlags = Use.SinkFlags;
 	bFallbackTaken = false;
 	const bool bAllowed = IsFallbackAllowed();
-	if (bAllowed && !(FBwaTestSeams::PresentCheck ? FBwaTestSeams::PresentCheck() : UBwaStatics::IsDevicePresent(Profile, Sink, Device)))
+	if (bAllowed && !(FBwaTestSeams::PresentCheck ? FBwaTestSeams::PresentCheck() : UBwaStatics::IsDevicePresent(Use.Profile, Use.Sink, Use.Device)))
 	{
-		UseProfile = static_cast<EBwaProfile>(FallbackProfile);
-		UseSink = FallbackSink;
-		UseDevice = FallbackDevice;
-		UseFlags = FallbackSinkFlags;
+		UseProfile = static_cast<EBwaProfile>(Use.FallbackProfile);
+		UseSink = Use.FallbackSink;
+		UseDevice = Use.FallbackDevice;
+		UseFlags = Use.FallbackSinkFlags;
 		bFallbackTaken = true;
 		ActiveProfile = UseProfile;
 		const FString Msg = FString::Printf(TEXT("[bw_audio] DESK FALLBACK: the primary device is not on this machine (profile %s, sink %s, "
-			"device %s). Running profile %s on sink %s, device %s instead."), *EnumText(Profile), *EnumText(Sink), *DeviceText(Device),
+			"device %s). Running profile %s on sink %s, device %s instead."), *EnumText(Use.Profile), *EnumText(Use.Sink), *DeviceText(Use.Device),
 			*EnumText(UseProfile), *EnumText(UseSink), *DeviceText(UseDevice));
+		const IBwaClusterProvider* Cluster = FBwaCluster::GetProvider();
+		if (Cluster && Cluster->IsClusterSession())
+		{
+			// Always an error, whatever the build: the one place where a cluster node plays to a
+			// desk output, and the line an operator must not miss if this is the rig after all.
+			UE_LOG(LogBwAudio, Error, TEXT("%s This is a CLUSTER REHEARSAL: the fallback runs on this %s cluster node only because %s allows it. "
+				"If this machine is the rig, remove that, and check Device and the driver."), *Msg, *Cluster->GetProviderName(),
+				Effective.DeskFallbackOnClusterFrom == EBwaSettingSource::CommandLine ? TEXT("-BwaDeskFallback on the command line")
+				: TEXT("Project Settings > Plugins > BwAudio > Desk Fallback On A Cluster Node"));
+		}
 		// In a packaged build this is a development build that may be standing on the rig, where
 		// the same line means a typo in Device or a driver that is not installed.
-		if (InEditor()) { UE_LOG(LogBwAudio, Warning, TEXT("%s"), *Msg); }
+		else if (InEditor()) { UE_LOG(LogBwAudio, Warning, TEXT("%s"), *Msg); }
 		else { UE_LOG(LogBwAudio, Error, TEXT("%s This is a development build: if this machine is the rig, check Device and the driver."), *Msg); }
 	}
 
 	// Empty maps to layout_path = NULL, the ABI's only way to run the default grid.
-	FString LayoutFull = LayoutFile.IsEmpty() ? FString() : UBwaStatics::ResolveAssetPath(LayoutFile);
+	FString LayoutFull = Use.LayoutFile.IsEmpty() ? FString() : UBwaStatics::ResolveAssetPath(Use.LayoutFile);
 	// Binaural drives no speakers: the layout only places the virtual speakers the diffuse bed
 	// decodes through, and the default grid serves that. A file that exists still has to load.
 	if (!LayoutFull.IsEmpty() && UseProfile == EBwaProfile::Binaural && !FPaths::FileExists(LayoutFull))
@@ -369,8 +423,8 @@ void ABwaEngine::BringUp()
 	FMemory::Memzero(Cfg);
 	Cfg.profile = static_cast<bwa_profile>(UseProfile);
 	Cfg.layout_path = LayoutFull.IsEmpty() ? nullptr : LayoutUtf8.Get();
-	Cfg.sample_rate = (uint32)FMath::Max(SampleRate, 0);
-	Cfg.block_size = (uint32)FMath::Max(BlockSize, 0);
+	Cfg.sample_rate = (uint32)FMath::Max(Use.SampleRate, 0);
+	Cfg.block_size = (uint32)FMath::Max(Use.BlockSize, 0);
 	Cfg.sink = static_cast<bwa_sink_type>(UseSink);
 	Cfg.device = UseDevice.IsEmpty() ? nullptr : DeviceUtf8.Get();
 	Cfg.sink_flags = (uint32)UseFlags;
@@ -415,14 +469,14 @@ void ABwaEngine::BringUp()
 	// ended on the offline sink: the device is listed and did not open. The check cannot see
 	// that, so the level is silent, and that must not pass quietly.
 	const bool bLandedOnNull = bwa_get_sink_type(Handle) == BWA_SINK_NULL;
-	if (bAllowed && !bFallbackTaken && Sink != EBwaSink::Null && Sink != EBwaSink::Manual && bLandedOnNull)
+	if (bAllowed && !bFallbackTaken && Use.Sink != EBwaSink::Null && Use.Sink != EBwaSink::Manual && bLandedOnNull)
 	{
 		UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] NO AUDIO, and the desk fallback did NOT trigger: the primary device (profile %s, sink %s, "
 			"device %s) is listed on this machine but did not open, so the engine runs the silent offline sink. Reason: %s. The check reads "
 			"device lists: an installed driver with its hardware unplugged, too few channels, a busy device or a wrong rate all read as "
-			"present. On the rig: fix the device. At a desk: set Profile to %s by hand for this machine."),
-			*EnumText(Profile), *EnumText(Sink), *DeviceText(Device), *FBwaNative::LastError(Handle),
-			*EnumText(static_cast<EBwaProfile>(FallbackProfile)));
+			"present. On the rig: fix the device. At a desk: launch this machine with -BwaProfile=%s -BwaSink=Auto -BwaDevice=default."),
+			*EnumText(Use.Profile), *EnumText(Use.Sink), *DeviceText(Use.Device), *FBwaNative::LastError(Handle),
+			*EnumText(static_cast<EBwaProfile>(Use.FallbackProfile)));
 	}
 	// The other silent ending: the fallback was taken and IT did not open.
 	if (bFallbackTaken && UseSink != EBwaSink::Null && UseSink != EBwaSink::Manual && bLandedOnNull)
@@ -442,14 +496,18 @@ void ABwaEngine::BringUp()
 		// from Unreal instead.
 		FVector P; FQuat Q; FString Name;
 		const bool bHas = ReadListenerPose(P, Q, Name);
+		// A cluster node binds the cluster's view origin, and not before the integration has
+		// named its origin. What ReadListenerPose finds until then is not what will be followed.
+		const bool bViewOriginComing = bClusterFrameHeld && !ListenerOverride.IsValid() && !IsValid(Listener) && ListenerExpected();
 		UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] DESK FALLBACK: Feed Listener is off, but the tracker is not connected on the fallback. "
-			"The listener follows %s."), bHas ? *Name : TEXT("the Listener actor, the Listener Tag or the player camera once one exists; until then it stays at the array centroid"));
+			"The listener follows %s."), bViewOriginComing ? TEXT("the cluster's view origin, as soon as the cluster integration has named its origin")
+			: bHas ? *Name : TEXT("the Listener actor, the Listener Tag or the player camera once one exists; until then it stays at the array centroid"));
 	}
 	else if (!bFeedListener)
 	{
 		// Internal tracking: connect the engine to the NatNet stream itself. Not fatal: the engine
 		// keeps rendering from the committed pose, loudly.
-		const FBwaTrackerRequest Request(*this);
+		const FBwaTrackerRequest Request(Use);
 		if (bwa_tracker_connect(Handle, &Request.Desc) != BWA_OK)
 		{
 			UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] tracker connect failed (listener stays at the committed pose): %s"), *FBwaNative::LastError(Handle));
@@ -501,20 +559,20 @@ void ABwaEngine::LogRegistration()
 // Empty and 0 are passed on as NULL and 0, never replaced here by the NatNet defaults: the engine
 // owns those, and its default for the interface is a decision it makes per connect (the adapter
 // that routes to the server), which a value filled in here would take away from it.
-FBwaTrackerRequest::FBwaTrackerRequest(const ABwaEngine& Engine)
-	: Server(*Engine.NatNetServer.TrimStartAndEnd())
-	, Body(*Engine.NatNetRigidBody.TrimStartAndEnd())
-	, Multicast(*Engine.NatNetMulticastGroup.TrimStartAndEnd())
-	, LocalInterface(*Engine.NatNetLocalInterface.TrimStartAndEnd())
+FBwaTrackerRequest::FBwaTrackerRequest(const FBwaMachineSettings& Settings)
+	: Server(*Settings.NatNetServer.TrimStartAndEnd())
+	, Body(*Settings.NatNetRigidBody.TrimStartAndEnd())
+	, Multicast(*Settings.NatNetMulticastGroup.TrimStartAndEnd())
+	, LocalInterface(*Settings.NatNetLocalInterface.TrimStartAndEnd())
 {
 	FMemory::Memzero(Desc);
 	auto OrNull = [](const FTCHARToUTF8& Text) -> const char* { return Text.Length() > 0 ? Text.Get() : nullptr; };
 	Desc.server = OrNull(Server);
 	Desc.multicast = OrNull(Multicast);
 	Desc.local_iface = OrNull(LocalInterface);
-	Desc.data_port = (uint16)FMath::Clamp(Engine.NatNetDataPort, 0, 65535);
-	Desc.command_port = (uint16)FMath::Clamp(Engine.NatNetCommandPort, 0, 65535);
-	const FString BodyText = Engine.NatNetRigidBody.TrimStartAndEnd();
+	Desc.data_port = (uint16)FMath::Clamp(Settings.NatNetDataPort, 0, 65535);
+	Desc.command_port = (uint16)FMath::Clamp(Settings.NatNetCommandPort, 0, 65535);
+	const FString BodyText = Settings.NatNetRigidBody.TrimStartAndEnd();
 	if (BodyText.IsNumeric()) Desc.rigid_body_id = FCString::Atoi(*BodyText);
 	else Desc.rigid_body_name = OrNull(Body);
 }
@@ -620,7 +678,8 @@ void ABwaEngine::ApplyLiveSettings()
 	bwa_set_early_reflections_gain(Handle, EarlyReflectionGain);
 	bwa_set_limiter(Handle, bLimiter);
 	bwa_set_limiter_ceiling(Handle, LimiterCeiling);
-	bwa_set_pose_prediction(Handle, FeedsListener() ? 0.f : PosePredictionSeconds);   // internal tracking only
+	// Internal tracking only. A machine setting, so the value is the one the bring-up froze.
+	bwa_set_pose_prediction(Handle, FeedsListener() ? 0.f : GetSettings().Values.PosePredictionSeconds);
 }
 
 // A preset seeds THE PROPERTIES, then re-pushes them. It deliberately does not call
@@ -751,7 +810,7 @@ int32 ABwaEngine::GetClipChannels(const FString& Clip)
 
 // ---- readback -----------------------------------------------------------------------------------
 
-int32 ABwaEngine::GetEngineSampleRate() const { return EngineRate > 0 ? (int32)EngineRate : SampleRate; }
+int32 ABwaEngine::GetEngineSampleRate() const { return EngineRate > 0 ? (int32)EngineRate : GetSettings().Values.SampleRate; }
 
 TArray<float> ABwaEngine::GetBusLevels() const
 {
@@ -789,6 +848,8 @@ TArray<FVector> ABwaEngine::GetSpeakerPositionsWorld() const
 // The layout as authored, for when the engine is not up to ask. Only the speaker POSITIONS.
 TArray<FVector> ABwaEngine::LayoutFileSpeakers() const
 {
+	// The layout in effect, which may be the project's or the command line's, not this actor's.
+	const FString& LayoutFile = GetSettings().Values.LayoutFile;
 	if (LayoutCacheFrom == LayoutFile) return LayoutCache;
 	LayoutCacheFrom = LayoutFile;
 	LayoutCache.Reset();
@@ -876,7 +937,7 @@ bool ABwaEngine::TryDspTimeFramesForHostTime(int64 SwapHostTimeNs, int64& OutSta
 	// The manual sink's stamps are SYNTHESIZED from the sample position, so once it is pumped this
 	// returns true and the mapping means nothing against a real host time: arithmetic tests only.
 	const uint32 Lat = FBwaTestSeams::OutputLatencyCheck ? FBwaTestSeams::OutputLatencyCheck() : bwa_get_output_latency_frames(Handle);
-	OutStartSample = (int64)UBwaStatics::DspTimeFramesForHostTime(Cs, Ct, (double)GetEngineSampleRate(), (uint64)SwapHostTimeNs, DisplayLatencySeconds, Lat);
+	OutStartSample = (int64)UBwaStatics::DspTimeFramesForHostTime(Cs, Ct, (double)GetEngineSampleRate(), (uint64)SwapHostTimeNs, GetSettings().Values.DisplayLatencySeconds, Lat);
 	return true;
 }
 

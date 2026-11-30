@@ -161,6 +161,121 @@ enum class EBwaTrackerState : uint8
 	Live = 3,
 };
 
+/** The settings that describe the MACHINE or the RIG, and not a level: what the engine renders
+ *  and to which device, at which rate and block size, the speaker layout, the desk fallback,
+ *  where the tracker is, and the two measured latencies (motion to ears, swap to light). One
+ *  struct in two places: the project's (UBwaSettings::Machine, Project Settings > Plugins >
+ *  BwAudio, DefaultGame.ini) and a level's own (ABwaEngine::Machine, used only while that
+ *  engine's Override Project Settings is on). The command line wins over both for one launch:
+ *  FBwaEffectiveSettings (BwaStatics.h) is the rule. Everything here is read once, at bring-up. */
+USTRUCT(BlueprintType)
+struct BWAUDIO_API FBwaMachineSettings
+{
+	GENERATED_BODY()
+
+	// ---- Output --------------------------------------------------------------------------------
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Output")
+	EBwaProfile Profile = EBwaProfile::Binaural;
+
+	/** The surveyed speaker geometry, relative to the BwAudio content folder. EMPTY runs the
+	 *  engine's built-in 26-speaker grid, the only way to opt into it. A non-empty path MUST load:
+	 *  on a failed load the engine logs the reason and REFUSES to start, so a session never pans
+	 *  over geometry that is not the one in the room. Binaural is the exception: it drives no
+	 *  speakers, so a missing file there runs the default grid with one log line. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Output", meta = (BwaFile = "json"))
+	FString LayoutFile = TEXT("cave_layout.json");
+
+	/** Auto: a headphone profile tries WASAPI then ASIO, the array tries ASIO, and either falls
+	 *  back to the SILENT offline sink. Naming a backend is a demand: a missing device fails the
+	 *  start loudly. Null forces the offline sink. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Output")
+	EBwaSink Sink = EBwaSink::Auto;
+
+	/** The device to open: the exact friendly name or stable id from UBwaStatics::GetDevices.
+	 *  Empty = the backend's default. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Output")
+	FString Device;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Output", meta = (Bitmask, BitmaskEnum = "/Script/BwAudio.EBwaSinkFlags"))
+	int32 SinkFlags = 0;
+
+	/** Hz. 48000 is the validated rate. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Output", meta = (ClampMin = "8000"))
+	int32 SampleRate = 48000;
+
+	/** The render quantum in frames, and the device period hint. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Output", meta = (ClampMin = "16"))
+	int32 BlockSize = 256;
+
+	// ---- Desk fallback -------------------------------------------------------------------------
+
+	/** What to run when the primary device above is NOT on this machine: a rig level opened at a
+	 *  desk. Decided once, before the engine is created, from the device LISTS. A listed device
+	 *  that fails to open still fails the start (or runs silent under Auto). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Desk Fallback")
+	EBwaFallbackProfile FallbackProfile = EBwaFallbackProfile::None;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Desk Fallback", meta = (EditCondition = "FallbackProfile != EBwaFallbackProfile::None"))
+	EBwaSink FallbackSink = EBwaSink::Auto;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Desk Fallback", meta = (EditCondition = "FallbackProfile != EBwaFallbackProfile::None"))
+	FString FallbackDevice;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Desk Fallback", meta = (Bitmask, BitmaskEnum = "/Script/BwAudio.EBwaSinkFlags", EditCondition = "FallbackProfile != EBwaFallbackProfile::None"))
+	int32 FallbackSinkFlags = 0;
+
+	/** On: the fallback is taken only in the editor (PIE included) and in non-shipping builds. A
+	 *  Shipping build then behaves as if Fallback Profile were None. On a node of a running
+	 *  cluster the fallback needs the rehearsal opt-in as well (UBwaSettings::
+	 *  bDeskFallbackOnCluster, or -BwaDeskFallback), and never runs in a Shipping build there,
+	 *  whatever this says: a cluster node is the rig. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Desk Fallback", meta = (EditCondition = "FallbackProfile != EBwaFallbackProfile::None"))
+	bool bFallbackOnlyInDevBuilds = true;
+
+	// ---- Tracker (used only while the engine's Feed Listener is off) ----------------------------
+
+	/** The Motive host IP, for the command handshake and rigid-body names. Empty = multicast only. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tracker", meta = (DisplayName = "NatNet Server"))
+	FString NatNetServer;
+
+	/** The rigid body to follow, a numeric streaming id or a name (names need the server above).
+	 *  Empty = the first rigid body in the frame. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tracker", meta = (DisplayName = "NatNet Rigid Body"))
+	FString NatNetRigidBody;
+
+	/** The IP address of THIS machine's network adapter that receives the NatNet stream, for a
+	 *  machine with several (Dante, Wi-Fi, a VPN). Empty = the engine decides: the adapter that
+	 *  routes to NatNet Server, else the operating system's default. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tracker", meta = (DisplayName = "NatNet Local Interface"))
+	FString NatNetLocalInterface;
+
+	/** The multicast group Motive streams to (Motive: Streaming > Multicast Interface). Empty =
+	 *  239.255.42.99, the NatNet default. With NatNet Server set, the engine follows the group and
+	 *  port Motive reports. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tracker", meta = (DisplayName = "NatNet Multicast Group"))
+	FString NatNetMulticastGroup;
+
+	/** The UDP port the stream arrives on. 0 = 1511, the NatNet default. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tracker", meta = (ClampMin = "0", ClampMax = "65535", DisplayName = "NatNet Data Port"))
+	int32 NatNetDataPort = 0;
+
+	/** Motive's command port, for the handshake. 0 = 1510, the NatNet default. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tracker", meta = (ClampMin = "0", ClampMax = "65535", DisplayName = "NatNet Command Port"))
+	int32 NatNetCommandPort = 0;
+
+	/** Lead the tracked position by the measured motion-to-ears latency, in seconds. 0 = off. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tracker", meta = (ClampMin = "0", ClampMax = "0.2"))
+	float PosePredictionSeconds = 0.f;
+
+	// ---- AV sync -------------------------------------------------------------------------------
+
+	/** The MEASURED time from a frame's buffer swap to its light leaving the display, in seconds.
+	 *  PlayAtHostTime adds it. 0 = unknown, treated as none. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AV Sync", meta = (ClampMin = "0"))
+	float DisplayLatencySeconds = 0.f;
+};
+
 /** bwa_health: was the device callback starved, and by whom. */
 USTRUCT(BlueprintType)
 struct FBwaHealth

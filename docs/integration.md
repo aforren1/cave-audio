@@ -1481,7 +1481,8 @@ exists for in Unity. The `BwAudioNDisplay` companion plugin registers an `IBwaCl
 - It is **off until the project enables it**. Unreal enables any plugin it finds in a project's
   `Plugins` folder, and a release puts both plugins there, so the companion's descriptor says
   `"EnabledByDefault": false`. An nDisplay project adds it to the `Plugins` list of its
-  `.uproject`.
+  `.uproject`. The editor reports a project that has nDisplay enabled and the companion not: the
+  engine actor's status warns, and **Tools > BwAudio > Check Project** offers to enable it.
 
 An explicit `FBwaCluster::OwnsAudioPredicate` wins over it. The README's nDisplay section has the
 frame relationship and what has been run.
@@ -1509,10 +1510,21 @@ on the machine.
 | The profile that runs | `Engine.ActiveProfile` | `get_active_profile()` |
 | The check | `Engine.DevicePresent(profile, sink, device)` | `BwaEngine.is_device_present(profile, sink, device)` |
 
-Unreal's `ABwaEngine` carries the same fallback (`FallbackProfile`, `FallbackSink`,
-`FallbackDevice`, `bFallbackOnlyInDevBuilds`, `IsUsingFallback`, `UBwaStatics::IsDevicePresent`).
-Its gate is the editor and non-Shipping builds, and it is never taken on a node of a running
-nDisplay cluster.
+Unreal has the same fallback (`FallbackProfile`, `FallbackSink`, `FallbackDevice`,
+`bFallbackOnlyInDevBuilds`, `ABwaEngine::IsUsingFallback`, `UBwaStatics::IsDevicePresent`). The
+four settings are not on the engine actor: they are machine settings of the project (see below).
+Its gate is the editor and non-Shipping builds. On a node of a running nDisplay cluster it is
+taken only with an explicit rehearsal opt-in (`-BwaDeskFallback` on the command line, or a
+project setting), only on the node that owns audio, and never in a Shipping build.
+
+**Unreal keeps the machine's settings in the project, not in the level.** The profile, the sink,
+the device, the sample rate and block size, the layout file, the fallback, the NatNet connection
+and the two measured latencies (pose prediction, display) are `UBwaSettings::Machine`
+(Project Settings > Plugins > BwAudio), so every level of a project runs one rig. An engine actor
+uses its own copy only while its **Override Project Settings** is on. The command line wins over
+both for one launch (`-BwaProfile=`, `-BwaSink=`, `-BwaDevice=`, `-BwaLayout=`), and a switch that
+does not parse stops the start. Unity and Godot keep these fields on the engine node of each
+scene. The Unreal README has the reference, under "Machine settings".
 
 Set the fallback profile to CaveSim or Binaural, leave its sink on Auto and its device empty, and
 keep the rig settings as they are. At a desk the node logs one `DESK FALLBACK` line and opens the

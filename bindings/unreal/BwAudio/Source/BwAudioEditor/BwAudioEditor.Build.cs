@@ -7,7 +7,7 @@ public class BwAudioEditor : ModuleRules
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "BwAudio" });
 		PrivateDependencyModuleNames.AddRange(new string[] {
-			"UnrealEd", "Slate", "SlateCore", "PropertyEditor", "ToolMenus", "DeveloperToolSettings", "DesktopPlatform", "InputCore"
+			"UnrealEd", "Slate", "SlateCore", "PropertyEditor", "ToolMenus", "DeveloperToolSettings", "DesktopPlatform", "InputCore", "Projects"
 		});
 	}
 }

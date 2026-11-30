@@ -565,7 +565,7 @@ BWA_TEST(FBwaPlayAtHostTime, "OnsetSync.PlayAtHostTimeStartsOnThePredictedSample
 bool FBwaPlayAtHostTime::RunTest(const FString&)
 {
 	FWorld W;
-	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.DisplayLatencySeconds = 0.1f; });
+	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Machine.DisplayLatencySeconds = 0.1f; });
 	// The offline sinks report no output latency, and 0 would leave the subtraction unexercised.
 	FBwaTestSeams::OutputLatencyCheck = []() { return 2400u; };
 	UBwaEmitterComponent* Em = W.Emitter(Dc, false);
@@ -591,13 +591,17 @@ bool FBwaPlayAtHostTime::RunTest(const FString&)
 	const int64 BedStart = E->GetDspTimeFrames() + Block - Bed->GetPlayheadFrames();
 	TestEqual(TEXT("the bed started on the same sample"), BedStart, Want);
 
-	// A NaN in the property schedules as 0, not as an unspecified sample.
-	int64 Zero = 0, FromNan = 0;
-	E->DisplayLatencySeconds = 0.f;
-	E->TryDspTimeFramesForHostTime(Swap, Zero);
-	E->DisplayLatencySeconds = FMath::Sqrt(-1.f);
-	E->TryDspTimeFramesForHostTime(Swap, FromNan);
-	TestEqual(TEXT("NaN display latency"), FromNan, Zero);
+	// The latency is a machine setting, frozen at bring-up: an edit during play changes nothing.
+	int64 AfterEdit = 0;
+	E->Machine.DisplayLatencySeconds = 0.f;
+	TestTrue(TEXT("the running engine keeps the latency it started with"), E->TryDspTimeFramesForHostTime(Swap, AfterEdit) && AfterEdit == Want);
+
+	// A NaN in the setting schedules as 0, not as an unspecified sample. The rule is the pure
+	// function the engine calls, asked here with the engine's own clock pair.
+	const double EngineRate = E->GetEngineSampleRate();
+	const uint64 Zero = UBwaStatics::DspTimeFramesForHostTime(Cs, Ct, EngineRate, (uint64)Swap, 0.0, 2400u);
+	const uint64 FromNan = UBwaStatics::DspTimeFramesForHostTime(Cs, Ct, EngineRate, (uint64)Swap, FMath::Sqrt(-1.f), 2400u);
+	TestTrue(TEXT("NaN display latency"), FromNan == Zero && (int64)Zero == Want - 4800);
 	return true;
 }
 

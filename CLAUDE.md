@@ -710,8 +710,52 @@ bindings/
                        stop_scratch_processes.ps1, which stops the editor a timed-out launch leaves
                        behind (matched by image name AND the scratch folder on the command line, so no
                        other Unreal process can match) (the suite pumps the MANUAL sink itself, so it is
-                       lockstep, not wall-clock; -DNDISPLAY=ON adds a real two-node cluster probe). Raw audio files live
-                       in Content/BwAudio and must be staged NonUFS for a packaged build. UNREAL'S OWN
+                       lockstep, not wall-clock; -DNDISPLAY=ON adds a real two-node cluster probe, launched
+                       twice: ownership, then a rehearsal). Raw audio files live
+                       in Content/BwAudio and must be staged NonUFS for a packaged build.
+                       MACHINE SETTINGS: FBwaMachineSettings (BwaTypes.h) is ONE struct in two places.
+                       UBwaSettings::Machine is the project's (Project Settings > Plugins > BwAudio,
+                       DefaultGame.ini as one Machine=(...) value): profile, layout file, sink, device,
+                       sink flags, sample rate, block size, the desk-fallback group, the NatNet
+                       connection, and the two measured latencies (PosePredictionSeconds,
+                       DisplayLatencySeconds: frozen at bring-up like the rest, so NOT live-tunable in
+                       PIE). ABwaEngine::Machine
+                       is a level's own copy, used only while bOverrideProjectSettings is on (off by
+                       default), and then it replaces the project's AS A WHOLE, never per value. Room
+                       Origin, the listener (bFeedListener included), the room box, reverb and the live
+                       knobs stay on the actor. The command line wins over
+                       both: -BwaProfile=, -BwaSink=, -BwaDevice=, -BwaLayout= ("default" = the default
+                       device / the built-in grid), -BwaDeskFallback. FBwaCommandLine::Parse +
+                       FBwaEffectiveSettings::Resolve (BwaStatics.h) are the rule, PURE, and
+                       ABwaEngine::GetSettings is the one reader: frozen at bring-up, re-resolved on
+                       each call before it (the Details status and the editor's debug view read it).
+                       A switch that cannot be used (bad value, EMPTY value, the same switch twice with
+                       two values, ANY other -Bwa* switch, and a -BwaLayout file that is not on disk,
+                       which BringUp adds on the OWNING node only, because the pure rule reads no
+                       disk, Binaural would otherwise run the default grid, and a launcher gives every
+                       node the same switches while the file may be on the audio machine alone) is an
+                       error and NO engine starts, which is
+                       why the test host's probe switches are -HostProbe*. The parser walks
+                       FParse::Token, NOT FParse::Value: Value stops an unquoted value at ',' or ')'
+                       and does not look inside a quoted argument. (On Windows LaunchWindows.cpp
+                       rewrites "-K=a b" to -K="a b" before FCommandLine is set, so both quotings
+                       arrive alike there; the parser takes either.) One "[bw_audio] settings:" line
+                       at bring-up states every value with its source, on EVERY node. The rig item
+                       leaves a new engine on the project's settings and writes the project's Layout
+                       File instead (FBwaCaveRig::AdoptLayoutFile). CLUSTER REHEARSAL: the desk
+                       fallback on a cluster node needs UBwaSettings::bDeskFallbackOnCluster or
+                       -BwaDeskFallback (never a level: the struct has no such field), the node must
+                       have DECIDED that it owns audio, and the build must not be Shipping whatever
+                       bFallbackOnlyInDevBuilds says; the DESK FALLBACK line is then an Error that
+                       says CLUSTER REHEARSAL. TEST TRAP: the automation framework lowers a message a
+                       test registered with AddExpectedError to Verbose BEFORE any output device sees
+                       it (errors and warnings go through GWarn, which is the framework's filter), so
+                       FLogCapture reads an expected error as "Log:" and cannot assert its level.
+                       EDITOR: FBwaProjectCheck::IsCompanionMissing (nDisplay enabled, BwAudioNDisplay
+                       not, no provider and no OwnsAudioPredicate) feeds the engine's BwAudio Status
+                       and Check Project, whose fix is IProjectManager::SetPluginEnabled +
+                       SaveCurrentProjectToDisk (what UAssetGuideline does; edits the .uproject, needs
+                       a restart). UNREAL'S OWN
                        AUDIO: there is no project setting for "no audio device", only -nosound, and a
                        plugin CANNOT add that switch. Unreal reads it when it pre-initializes the
                        audio device manager at EDelayedRegisterRunPhase::IniSystemReady

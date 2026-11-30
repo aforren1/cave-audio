@@ -129,11 +129,14 @@ namespace BwaTest
 	ABwaEngine* FWorld::SpawnEngine(TFunctionRef<void(ABwaEngine&)> Configure)
 	{
 		ABwaEngine* E = World->SpawnActorDeferred<ABwaEngine>(ABwaEngine::StaticClass(), FTransform::Identity);
-		E->Sink = EBwaSink::Manual;
-		E->Profile = EBwaProfile::Cave;         // straight to the 26-channel bus, no HRTF
-		E->LayoutFile.Reset();                  // the default grid
-		E->SampleRate = Rate;
-		E->BlockSize = Block;
+		// Its own machine settings, so that no test depends on what the host project's ini holds.
+		// A test of the project's settings turns this off again in Configure.
+		E->bOverrideProjectSettings = true;
+		E->Machine.Sink = EBwaSink::Manual;
+		E->Machine.Profile = EBwaProfile::Cave; // straight to the 26-channel bus, no HRTF
+		E->Machine.LayoutFile.Reset();          // the default grid
+		E->Machine.SampleRate = Rate;
+		E->Machine.BlockSize = Block;
 		E->bFeedListener = true;
 		E->Listener = E;
 		E->bListenerFromPlayerCamera = false;

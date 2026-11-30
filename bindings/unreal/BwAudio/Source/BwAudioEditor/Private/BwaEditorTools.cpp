@@ -11,6 +11,8 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "HAL/FileManager.h"
+#include "Interfaces/IPluginManager.h"
+#include "Interfaces/IProjectManager.h"
 #include "Logging/MessageLog.h"
 #include "Logging/TokenizedMessage.h"
 #include "Misc/Paths.h"
@@ -67,7 +69,49 @@ FString FBwaCaveRig::PickLayoutFile(const FString& Dir)
 	return FString();
 }
 
-ABwaEngine* FBwaCaveRig::Create(UWorld* World, bool& bOutCreated)
+bool FBwaCaveRig::AdoptLayoutFile(const FString& Dir, bool bSave)
+{
+	UBwaSettings* Settings = GetMutableDefault<UBwaSettings>();
+	const FString Current = Settings->Machine.LayoutFile;
+	const FString Pick = PickLayoutFile(Dir);
+	const bool bCurrentExists = !Current.IsEmpty() && FPaths::FileExists(UBwaStatics::ResolveAssetPath(Current));
+	if (Pick.IsEmpty())
+	{
+		if (!bCurrentExists)
+		{
+			UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] CAVE Rig: no trims.json or cave_layout.json at the top of '%s' (subfolders are not "
+				"searched), and the project's Layout File is %s. The array profiles do not run your room without a layout. Put the "
+				"calibrated layout there, or set Project Settings > Plugins > BwAudio > Machine > Layout File."), *Dir,
+				Current.IsEmpty() ? TEXT("empty, which is the built-in default grid") : *FString::Printf(TEXT("'%s', which is not there either"), *Current));
+		}
+		return false;
+	}
+	if (Pick.Equals(Current, ESearchCase::CaseSensitive)) return false;
+	// The surveyed file gives way to the calibrated one, as PickLayoutFile orders them. Any other
+	// name that exists is somebody's decision.
+	const bool bSuperseded = Current.Equals(TEXT("cave_layout.json"), ESearchCase::IgnoreCase) && Pick.Equals(TEXT("trims.json"), ESearchCase::IgnoreCase);
+	if (bCurrentExists && !bSuperseded && !Pick.Equals(Current, ESearchCase::IgnoreCase))
+	{
+		UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] CAVE Rig: the project's Layout File stays '%s' (Project Settings > Plugins > BwAudio)."), *Current);
+		return false;
+	}
+	Settings->Machine.LayoutFile = Pick;
+	const bool bSaved = bSave && Settings->TryUpdateDefaultConfigFile();
+	if (bSave && !bSaved)
+	{
+		UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] CAVE Rig: the project's Layout File is now '%s', but DefaultGame.ini could not be saved (is "
+			"it read-only?), so that holds for this editor session only. Set it in Project Settings > Plugins > BwAudio > Machine."), *Pick);
+	}
+	else
+	{
+		UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] CAVE Rig: the project's Layout File is now '%s' (it was %s). Every BwAudio Engine of the "
+			"project that does not override the project settings uses it.%s"), *Pick,
+			Current.IsEmpty() ? TEXT("empty") : *FString::Printf(TEXT("'%s'"), *Current), bSaved ? TEXT(" Saved to DefaultGame.ini.") : TEXT(""));
+	}
+	return true;
+}
+
+ABwaEngine* FBwaCaveRig::Create(UWorld* World, bool& bOutCreated, bool bSaveProjectSettings)
 {
 	bOutCreated = false;
 	if (!World) return nullptr;
@@ -92,14 +136,10 @@ ABwaEngine* FBwaCaveRig::Create(UWorld* World, bool& bOutCreated)
 	if (!Engine) return nullptr;
 	Engine->SetActorLabel(TEXT("BwAudio"));
 
+	// The engine stays on the project's machine settings, so every level of the project runs one
+	// rig. What a new rig used to fill in on the actor, the layout, goes to the project.
 	const FString ContentDir = UBwaStatics::GetContentDir();
-	Engine->LayoutFile = PickLayoutFile(ContentDir);
-	if (Engine->LayoutFile.IsEmpty())
-	{
-		UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] CAVE Rig: no trims.json or cave_layout.json at the top of '%s' (subfolders are not "
-			"searched), so Layout File is empty and the engine runs its built-in default grid, not your room. Put the calibrated layout "
-			"there, or pick a file with the engine's Layout File."), *ContentDir);
-	}
+	AdoptLayoutFile(ContentDir, bSaveProjectSettings);
 
 	ABwaRoomOrigin* Origin = World->SpawnActor<ABwaRoomOrigin>(ABwaRoomOrigin::StaticClass(), FTransform::Identity, Params);
 	Origin->SetActorLabel(TEXT("Room Origin"));
@@ -170,7 +210,77 @@ bool FBwaProjectCheck::StageContentFolder()
 	return P->TryUpdateDefaultConfigFile();
 }
 
-TArray<FString> FBwaProjectCheck::Run(bool bFix, bool bFixCpuAccess, UWorld* World)
+const TCHAR* const FBwaProjectCheck::CompanionName = TEXT("BwAudioNDisplay");
+const TCHAR* const FBwaProjectCheck::CompanionFriendlyName = TEXT("BwAudio for nDisplay");
+TFunction<bool(const FString&)> FBwaProjectCheck::PluginEnabledCheck;
+
+namespace
+{
+	bool IsPluginEnabled(const TCHAR* Name)
+	{
+		if (FBwaProjectCheck::PluginEnabledCheck) return FBwaProjectCheck::PluginEnabledCheck(Name);
+		const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(Name);
+		return Plugin.IsValid() && Plugin->IsEnabled();
+	}
+}
+
+bool FBwaProjectCheck::IsCompanionMissing(bool bNDisplayEnabled, bool bCompanionEnabled, bool bOtherAnswer)
+{
+	return bNDisplayEnabled && !bCompanionEnabled && !bOtherAnswer;
+}
+
+bool FBwaProjectCheck::IsCompanionMissing()
+{
+	// The same two things the run-time error on a cluster node looks for, asked in the editor,
+	// where there is still time to do something about it.
+	const bool bOtherAnswer = FBwaCluster::GetProvider() != nullptr || static_cast<bool>(FBwaCluster::OwnsAudioPredicate);
+	return IsCompanionMissing(IsPluginEnabled(TEXT("nDisplay")), IsPluginEnabled(CompanionName), bOtherAnswer);
+}
+
+bool FBwaProjectCheck::IsCompanionInstalled()
+{
+	return IPluginManager::Get().FindPlugin(CompanionName).IsValid();
+}
+
+FString FBwaProjectCheck::CompanionMissingText()
+{
+	if (!IsCompanionInstalled())
+	{
+		return FString::Printf(TEXT("nDisplay is enabled in this project, and the %s plugin is not installed. On a cluster, EVERY node then opens "
+			"the audio device, and the nDisplay root actor is not used as the room frame. Put the %s folder of the BwAudio release into the "
+			"project's Plugins folder beside BwAudio, restart the editor, then tick '%s' in Edit > Plugins."),
+			CompanionName, CompanionName, CompanionFriendlyName);
+	}
+	return FString::Printf(TEXT("nDisplay is enabled in this project, and the %s plugin is not. On a cluster, EVERY node then opens the audio "
+		"device, and the nDisplay root actor is not used as the room frame. Tick '%s' in Edit > Plugins (category Audio) and restart the "
+		"editor, or run Tools > BwAudio > Check Project, which does it. By hand: add { \"Name\": \"%s\", \"Enabled\": true } to the Plugins "
+		"list of the .uproject."), CompanionName, CompanionFriendlyName, CompanionName);
+}
+
+bool FBwaProjectCheck::EnableCompanion(FString& OutFailReason)
+{
+	OutFailReason.Reset();
+	if (!IsCompanionInstalled())
+	{
+		OutFailReason = FString::Printf(TEXT("the %s plugin is not in a plugin folder of this project"), CompanionName);
+		return false;
+	}
+	// The two calls the Plugins window and Unreal's own asset guidelines make. The first edits the
+	// project descriptor in memory, the second writes the .uproject. Nothing is loaded now: a
+	// plugin with a module cannot be mounted into a running editor.
+	FText Fail;
+	IProjectManager& Projects = IProjectManager::Get();
+	if (!Projects.SetPluginEnabled(CompanionName, true, Fail) || !Projects.SaveCurrentProjectToDisk(Fail))
+	{
+		OutFailReason = Fail.ToString();
+		return false;
+	}
+	UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] enabled the %s plugin in '%s'. Restart the editor: the plugin loads at the next start."),
+		CompanionName, *FPaths::GetProjectFilePath());
+	return true;
+}
+
+TArray<FString> FBwaProjectCheck::Run(bool bFix, bool bFixCpuAccess, UWorld* World, bool bEnableCompanion)
 {
 	TArray<FString> Out;
 	if (!World && GEditor) World = GEditor->GetEditorWorldContext().World();
@@ -233,6 +343,29 @@ TArray<FString> FBwaProjectCheck::Run(bool bFix, bool bFixCpuAccess, UWorld* Wor
 	{
 		Out.Add(TEXT("Unreal audio: Turn Off Unreal Audio In Game is OFF (Project Settings > Plugins > BwAudio). Unreal then opens its own "
 			"audio device in the game and on every nDisplay node, unless each is launched with -nosound."));
+	}
+	if (IsCompanionMissing())
+	{
+		FString Why;
+		if (bEnableCompanion && EnableCompanion(Why))
+		{
+			Out.Add(FString::Printf(TEXT("nDisplay: enabled the %s plugin in the project file. RESTART the editor now: the plugin loads at the "
+				"next start, and Unreal asks to compile it."), CompanionName));
+		}
+		else
+		{
+			Out.Add(TEXT("nDisplay: ") + CompanionMissingText() + (Why.IsEmpty() ? FString() : FString::Printf(TEXT(" (It could not be enabled from here: %s.)"), *Why)));
+		}
+	}
+	else if (IsPluginEnabled(TEXT("nDisplay")))
+	{
+		Out.Add(TEXT("nDisplay: enabled, and something answers for the cluster (the BwAudioNDisplay plugin, or the project's own "
+			"FBwaCluster provider or predicate). OK."));
+	}
+	const FBwaCommandLine& Switches = FBwaCommandLine::OfProcess();
+	for (const FString& Problem : Switches.Errors)
+	{
+		Out.Add(FString::Printf(TEXT("Command line: %s No BwAudio Engine starts in this editor session."), *Problem));
 	}
 	if (!UBwaStatics::IsNativeLibraryReady()) Out.Add(TEXT("Engine library: NOT loaded. See the log for the reason. Nothing will start."));
 	return Out;
@@ -376,17 +509,43 @@ TArray<FString> FBwaEditorChecks::EngineProblems(const ABwaEngine* A)
 	if (!A) return Out;
 	if (!UBwaStatics::IsNativeLibraryReady()) Out.Add(TEXT("ERROR: the engine library did not load, so this engine will not start. See the log."));
 
-	if (!A->LayoutFile.IsEmpty())
+	// Which machine settings this engine runs with. The actor shows its own only while it
+	// overrides, so without this block nothing in the panel would say what the device is.
+	const FBwaEffectiveSettings& Effective = A->GetSettings();
+	const FBwaMachineSettings& S = Effective.Values;
 	{
-		const FString Full = UBwaStatics::ResolveAssetPath(A->LayoutFile);
+		FString From = Effective.Base == EBwaSettingSource::Level
+			? TEXT("Machine settings: THIS ENGINE's own (Override Project Settings is on). The project's are not used in this level.")
+			: TEXT("Machine settings: the PROJECT's (Project Settings > Plugins > BwAudio). To give this level its own, turn on Override Project Settings.");
+		TArray<FString> Switches;
+		if (Effective.ProfileFrom == EBwaSettingSource::CommandLine) Switches.Add(TEXT("-BwaProfile"));
+		if (Effective.SinkFrom == EBwaSettingSource::CommandLine) Switches.Add(TEXT("-BwaSink"));
+		if (Effective.DeviceFrom == EBwaSettingSource::CommandLine) Switches.Add(TEXT("-BwaDevice"));
+		if (Effective.LayoutFrom == EBwaSettingSource::CommandLine) Switches.Add(TEXT("-BwaLayout"));
+		if (Effective.DeskFallbackOnClusterFrom == EBwaSettingSource::CommandLine) Switches.Add(TEXT("-BwaDeskFallback"));
+		if (Switches.Num() > 0)
+		{
+			From += FString::Printf(TEXT(" The command line of this editor has %s, which wins over both until the editor is closed."), *FString::Join(Switches, TEXT(", ")));
+		}
+		Out.Add(From + TEXT("\nIn effect: ") + Effective.Describe());
+	}
+	for (const FString& Problem : Effective.Errors)
+	{
+		Out.Add(FString::Printf(TEXT("ERROR: the command line of this editor has a BwAudio switch that cannot be used, so this engine will NOT start. %s"), *Problem));
+	}
+	if (FBwaProjectCheck::IsCompanionMissing()) Out.Add(TEXT("WARNING: ") + FBwaProjectCheck::CompanionMissingText());
+
+	if (!S.LayoutFile.IsEmpty())
+	{
+		const FString Full = UBwaStatics::ResolveAssetPath(S.LayoutFile);
 		if (!FPaths::FileExists(Full))
 		{
-			if (A->Profile == EBwaProfile::Binaural)
+			if (S.Profile == EBwaProfile::Binaural)
 			{
 				Out.Add(FString::Printf(TEXT("No speaker layout at:\n%s\nBinaural drives no speakers, so the engine runs its built-in default grid "
 					"for the diffuse bed. Cave, CaveSim and CaveBoth need the file, and refuse to start without it."), *Full));
 			}
-			else if (A->FallbackProfile == EBwaFallbackProfile::Binaural)
+			else if (S.FallbackProfile == EBwaFallbackProfile::Binaural)
 			{
 				Out.Add(FString::Printf(TEXT("WARNING: speaker layout not found. The engine will look for it here:\n%s\nOn the primary device this "
 					"level will NOT start (BWA_ERR_LAYOUT). The Binaural desk fallback runs without the file, on the default grid."), *Full));
@@ -400,10 +559,10 @@ TArray<FString> FBwaEditorChecks::EngineProblems(const ABwaEngine* A)
 		}
 		else Out.Add(FString::Printf(TEXT("Layout: %s"), *Full));
 	}
-	if (A->FallbackProfile != EBwaFallbackProfile::None)
+	if (S.FallbackProfile != EBwaFallbackProfile::None)
 	{
-		const bool bArray = A->Profile == EBwaProfile::Cave || A->Profile == EBwaProfile::CaveBoth;
-		if (bArray && A->Device.IsEmpty() && A->Sink != EBwaSink::Null)
+		const bool bArray = S.Profile == EBwaProfile::Cave || S.Profile == EBwaProfile::CaveBoth;
+		if (bArray && S.Device.IsEmpty() && S.Sink != EBwaSink::Null)
 		{
 			Out.Add(TEXT("WARNING: a fallback is set, but Device is empty on an array profile. The check then only asks whether the backend "
 				"lists ANY device (any installed ASIO driver), which cannot tell a desk from the rig. Put the rig's device name in Device."));
@@ -411,13 +570,20 @@ TArray<FString> FBwaEditorChecks::EngineProblems(const ABwaEngine* A)
 		// Device lists are read once per (profile, sink, device): this text is rebuilt every frame.
 		static FString Key;
 		static bool bPresent = true;
-		const FString Now = FString::Printf(TEXT("%d|%d|%s"), (int32)A->Profile, (int32)A->Sink, *A->Device);
-		if (Now != Key) { Key = Now; bPresent = UBwaStatics::IsDevicePresent(A->Profile, A->Sink, A->Device); }
+		const FString Now = FString::Printf(TEXT("%d|%d|%s"), (int32)S.Profile, (int32)S.Sink, *S.Device);
+		if (Now != Key) { Key = Now; bPresent = UBwaStatics::IsDevicePresent(S.Profile, S.Sink, S.Device); }
 		if (!bPresent && !A->IsReady())
 		{
 			Out.Add(FString::Printf(TEXT("The primary device %s is not listed on this machine, so playing here takes the desk fallback."),
-				A->Device.IsEmpty() ? TEXT("") : *FString::Printf(TEXT("'%s'"), *A->Device)));
+				S.Device.IsEmpty() ? TEXT("") : *FString::Printf(TEXT("'%s'"), *S.Device)));
 		}
+	}
+	if (Effective.bDeskFallbackOnCluster)
+	{
+		Out.Add(FString::Printf(TEXT("WARNING: the desk fallback is allowed on a cluster node (%s). That is for a cluster rehearsal at a desk. On the "
+			"rig it turns a missing device into headphone audio with one log line: turn it off before the project goes to the rig."),
+			Effective.DeskFallbackOnClusterFrom == EBwaSettingSource::CommandLine ? TEXT("-BwaDeskFallback on this editor's command line")
+			: TEXT("Project Settings > Plugins > BwAudio > Desk Fallback On A Cluster Node")));
 	}
 	if (A->bEnableReflections && A->bEnableFdnReverb)
 	{
@@ -429,7 +595,7 @@ TArray<FString> FBwaEditorChecks::EngineProblems(const ABwaEngine* A)
 		Out.Add(TEXT("WARNING: Feed Listener is on but there is nothing to follow, so the listener will never move from the array centroid. "
 			"Assign Listener, set a Listener Tag, or turn Listener From Player Camera on."));
 	}
-	if (A->Profile != EBwaProfile::Cave && !A->bEnableRoomBox && A->bEnableReflections)
+	if (S.Profile != EBwaProfile::Cave && !A->bEnableRoomBox && A->bEnableReflections)
 	{
 		Out.Add(TEXT("Reflections are on but there may be no acoustic geometry: add a Room Box, or Acoustic Geometry components. With nothing to reflect off, the bed stays silent."));
 	}
