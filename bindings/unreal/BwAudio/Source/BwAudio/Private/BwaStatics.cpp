@@ -72,6 +72,7 @@ TFunction<bool()> FBwaTestSeams::DevBuildCheck;
 TFunction<bool()> FBwaTestSeams::PresentCheck;
 TFunction<uint32()> FBwaTestSeams::OutputLatencyCheck;
 double FBwaTestSeams::ListenerSearchWarnSeconds = 10.0;
+double FBwaTestSeams::ClusterFrameWaitSeconds = 2.0;
 TFunction<void()> FBwaTestSeams::AfterDrain;
 
 void FBwaTestSeams::Reset()
@@ -82,6 +83,7 @@ void FBwaTestSeams::Reset()
 	OutputLatencyCheck = nullptr;
 	AfterDrain = nullptr;
 	ListenerSearchWarnSeconds = 10.0;
+	ClusterFrameWaitSeconds = 2.0;
 }
 
 // ---- UBwaStatics --------------------------------------------------------------------------------

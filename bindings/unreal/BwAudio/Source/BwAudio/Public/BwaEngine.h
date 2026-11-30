@@ -412,6 +412,11 @@ public:
 	bool OwnsAudio() const { return bOwnsAudioDecision; }
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
 	bool IsUsingFallback() const { return bFallbackTaken && IsReady(); }
+	/** The cluster integration had not named its origin when the engine came up, and the engine is
+	 *  still waiting for it: no registration line is logged and no cluster listener is bound yet.
+	 *  It ends in the first frame on an nDisplay node, and after a few seconds at the latest. */
+	UFUNCTION(BlueprintPure, Category = "BwAudio")
+	bool IsClusterFramePending() const { return bClusterFrameHeld; }
 	/** The profile the native engine was created with: Profile, or the fallback while it runs. */
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
 	EBwaProfile GetActiveProfile() const { return bFallbackTaken ? ActiveProfile : Profile; }
@@ -630,7 +635,9 @@ private:
 	void CheckOriginShape(const AActor* Origin);
 	bool FeedsListener() const { return bFeedListener || bFallbackTaken; }
 	bool ListenerExpected() const;
-	void ResolveListener(bool bForce);
+	bool ClusterFrameUnknown() const;
+	void SettleClusterFrame();
+	bool ResolveListener(bool bForce);
 	bool ReadListenerPose(FVector& OutPos, FQuat& OutRot, FString& OutName);
 	void CheckListenerPlacement(const FVector& RoomPos, const FString& Name);
 	void PushExtraListeners();
@@ -651,6 +658,8 @@ private:
 	bool bFallbackTaken = false;
 	bool bPaused = false;
 	bool bEarlyCallWarned = false;
+	bool bClusterFrameHeld = false;
+	double ClusterFrameHeldSince = 0.0;
 	EBwaProfile ActiveProfile = EBwaProfile::Binaural;
 	uint32 Channels = 0;
 	uint32 EngineRate = 0;

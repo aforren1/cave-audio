@@ -26,10 +26,16 @@ bool FBwaNDisplayProviderTest::RunTest(const FString&)
 	TestFalse(TEXT("so the provider reports no cluster session"), Provider->IsClusterSession());
 
 	// Not a cluster: this process owns audio, and the desk fallback is allowed as in any editor.
+	FLogCapture Log;
 	FWorld W;
 	ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.FallbackProfile = EBwaFallbackProfile::Binaural; });
 	TestTrue(TEXT("the editor owns audio with nDisplay enabled"), E->OwnsAudio() && E->IsReady());
 	TestTrue(TEXT("and may take a desk fallback"), E->IsFallbackAllowed());
+	// Only a cluster node waits for nDisplay to name its root actor. Here nothing is pending, so
+	// the registration line is logged in the bring-up. The cluster side of this is the probe in
+	// run_unreal_tests.cmake, which requires exactly one registration line per node, on the stage.
+	TestTrue(TEXT("outside a cluster no root actor is pending"), !Provider->IsRoomOriginPending(W.World) && !FBwaNDisplay::IsRootActorPending(W.World) && !E->IsClusterFramePending());
+	TestEqual(TEXT("so the registration line is logged at once"), Log.Count(TEXT("[bw_audio] registration:")), 1);
 	return true;
 }
 

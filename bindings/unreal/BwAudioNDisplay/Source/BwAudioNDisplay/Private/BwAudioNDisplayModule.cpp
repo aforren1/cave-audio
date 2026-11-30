@@ -43,6 +43,14 @@ ADisplayClusterRootActor* FBwaNDisplay::FindRootActor(const UWorld* World)
 	return First;
 }
 
+bool FBwaNDisplay::IsRootActorPending(const UWorld* World)
+{
+	if (!World || !IsClusterNode()) return false;
+	const IDisplayClusterGameManager* Game = IDisplayCluster::Get().GetGameMgr();
+	const ADisplayClusterRootActor* Active = Game ? Game->GetRootActor() : nullptr;
+	return !Active || Active->GetWorld() != World;
+}
+
 USceneComponent* FBwaNDisplay::FindViewOrigin(const UWorld* World)
 {
 	const ADisplayClusterRootActor* Root = FindRootActor(World);
@@ -69,6 +77,12 @@ namespace
 
 		// In every mode: the level has the same root actor in the editor, in PIE and on a node.
 		virtual AActor* FindRoomOriginActor(const UWorld* World) const override { return FBwaNDisplay::FindRootActor(World); }
+
+		// UDisplayClusterGameEngine::LoadMap runs the whole of UEngine::LoadMap, every BeginPlay
+		// included, and only then StartScene, which picks the level's root actor or spawns one at
+		// the first player start. Until then the game manager has none, and FindRootActor can only
+		// guess among the level's own.
+		virtual bool IsRoomOriginPending(const UWorld* World) const override { return FBwaNDisplay::IsRootActorPending(World); }
 
 		// On a cluster node only. At a desk the picture comes from the player camera, and the
 		// view origin sits wherever the configuration left it.

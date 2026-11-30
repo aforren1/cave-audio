@@ -314,6 +314,23 @@ tracked head.
   Then nDisplay's view origin is not used for audio at all. Both must describe the same head in
   the same frame: the Room Origin is what ties the engine's tracker frame to the stage.
 
+**When the frame is known.** nDisplay names its root actor after every `BeginPlay` and before the
+first frame. If the level holds no root actor for the configuration, nDisplay spawns one then,
+at the first Player Start.
+
+- The engine does not wait: it runs in `BeginPlay`, as on any machine.
+- It holds the `registration:` log line and the listener binding until nDisplay has named the
+  root actor. That is in the first frame, before the first commit, so no source and no listener
+  pose is rendered through another frame. Each node logs one registration line.
+- After 2 seconds with no root actor named, the engine logs a warning and continues with the
+  root actor that the level holds.
+- During `BeginPlay`, with **Room Origin** empty, the room frame is that of the first root actor
+  in the level. With none in the level it is the world frame. A `PlayOneShot` made from
+  `BeginPlay` is positioned there and does not move afterwards. To avoid that, put the root actor
+  in the level, or assign a Room Origin.
+- The FDN decay direction is set when the engine starts, so it has the same limit. The engine
+  logs a warning when it applies.
+
 Audio state exists on the owner only. `IsPlaying`, the playheads, the dsp clock and both events are
 zero, false or silent on every other node. Never drive visuals or trial flow from them on a
 cluster: read them on the owner and send them through an nDisplay cluster event.
@@ -403,7 +420,9 @@ Without `BWA_UNREAL_ROOT` the tests are not registered. Two entries:
   fails if Unreal mounted the companion or nDisplay.
 - **`unreal_automation_ndisplay`**: nDisplay and `BwAudioNDisplay` enabled, the nDisplay tests
   added, then a real two-node nDisplay cluster launched headless on this machine. The primary
-  must own audio, and the secondary must be inert.
+  must own audio, and the secondary must be inert. Each node must log exactly one
+  `registration:` line, with the nDisplay root actor as the Room Origin. The probe's level holds
+  no root actor, so nDisplay spawns it after `BeginPlay`: the late case.
 
 `test/run_unreal_tests.cmake` stages the project, builds it, runs `UnrealEditor-Cmd` with
 `-NullRHI -nosound`, and judges the run from the automation report with a floor on the test
@@ -461,7 +480,8 @@ the only compile check, so run it before a release tag.
 
 ## API surface
 
-- `ABwaEngine`: lifecycle (`StartNow`, `IsReady`, `IsDecided`, `OwnsAudio`), the mix (`SetMasterGain`,
+- `ABwaEngine`: lifecycle (`StartNow`, `IsReady`, `IsDecided`, `OwnsAudio`,
+  `IsClusterFramePending`), the mix (`SetMasterGain`,
   `SetPaused`, groups, `StopAll`), assets (`Preload`, `GetClipFrames`), readback (`GetBusLevels`,
   `GetSpeakerPositionsWorld`, `GetHealth`, `GetTrackerStatus`), the clock (`GetDspTimeFrames`,
   `TryDspTimeFramesForHostTime`, `DspTimeFramesAtPlatformSeconds`), the scene (`SceneSetGround`,

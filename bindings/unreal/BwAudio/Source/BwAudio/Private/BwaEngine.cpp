@@ -238,12 +238,17 @@ void ABwaEngine::StartNow()
 	UBwaSubsystem* Sub = UBwaSubsystem::Get(this);
 	if (!Sub || Sub->GetEngine() != this) return;
 	bBringUpBegun = true;
+	// Before the bring-up, which looks for the listener: a cluster integration that has not named
+	// its origin yet can only offer a guess, and a head bound to the wrong stage stays bound.
+	bClusterFrameHeld = ClusterFrameUnknown();
+	ClusterFrameHeldSince = FPlatformTime::Seconds();
 	BringUp();
 	bDecided = true;
 	// A fallback that did not start is not in use: GetActiveProfile reads as Profile again.
 	if (!IsReady()) bFallbackTaken = false;
-	// On every node, the ones without audio included: they all draw with this registration.
-	LogRegistration();
+	// On every node, the ones without audio included: they all draw with this registration. A
+	// held one is logged by SettleClusterFrame, once it says where the room really is.
+	if (!bClusterFrameHeld) LogRegistration();
 	RunDeferred();
 	Sub->NotifyDecided(this);
 }
@@ -265,6 +270,7 @@ void ABwaEngine::TearDown()
 	}
 	bStarted = false;
 	bFallbackTaken = false;
+	bClusterFrameHeld = false;
 	Sources.Reset(); Beds.Reset(); SourcesByHandle.Reset(); BedsByHandle.Reset();
 	Deferred.Reset(); LoadFailed.Reset(); MaterialCache.Reset(); PresetCache.Reset();
 	BakedGeometry.Reset(); SpeakerCache.Reset();
@@ -1003,8 +1009,8 @@ void ABwaEngine::OnRegistrationChanged()
 	if (bEnableFdnReverb && !FdnDecayDirection.IsNearlyZero() && !bFdnDirectionWarned)
 	{
 		bFdnDirectionWarned = true;
-		UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] Room Origin moved after start. The FDN decay direction is load-time and keeps the "
-			"room direction it had at start."));
+		UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] %s. The FDN decay direction is load-time and keeps the room direction it had at start."),
+			bClusterFrameHeld ? TEXT("The cluster integration named its origin after the engine started") : TEXT("Room Origin moved after start"));
 	}
 }
 
@@ -1028,14 +1034,14 @@ void ABwaEngine::SetListenerComponent(USceneComponent* Component)
 // the cluster integration for its view origin, on a timer: walking every actor is too slow for
 // every frame and fast enough for four times a second. Once the warning has fired the tag is
 // probably wrong, so it drops to once a second. A destroyed listener reads as empty again, so the
-// same search re-binds it after a toolkit rebuilds its rig.
-void ABwaEngine::ResolveListener(bool bForce)
+// same search re-binds it after a toolkit rebuilds its rig. True when this call bound one.
+bool ABwaEngine::ResolveListener(bool bForce)
 {
-	if (ListenerOverride.IsValid() || IsValid(Listener) || BoundListener.IsValid()) { ListenerSearchSince = -1.0; return; }
-	if (!ListenerExpected()) return;
+	if (ListenerOverride.IsValid() || IsValid(Listener) || BoundListener.IsValid()) { ListenerSearchSince = -1.0; return false; }
+	if (!ListenerExpected()) return false;
 	const double Now = FPlatformTime::Seconds();
 	if (ListenerSearchSince < 0.0) { ListenerSearchSince = Now; bListenerSearchWarned = false; bForce = true; }
-	if (!bForce && Now < ListenerSearchNext) return;
+	if (!bForce && Now < ListenerSearchNext) return false;
 	ListenerSearchNext = Now + (bListenerSearchWarned ? ListenerSearchSlowEveryS : ListenerSearchEveryS);
 	++ListenerSearches;
 
@@ -1048,7 +1054,9 @@ void ABwaEngine::ResolveListener(bool bForce)
 			if (It->ActorHasTag(ListenerTag) && It->GetRootComponent()) { Found = It->GetRootComponent(); break; }
 		}
 	}
-	if (!Found && bUseClusterFrame)
+	// Not while the cluster's origin is held: a binding lasts until its component dies, so a
+	// view origin taken from a guessed stage would be followed for the whole session.
+	if (!Found && bUseClusterFrame && !bClusterFrameHeld)
 	{
 		if (const IBwaClusterProvider* Provider = FBwaCluster::GetProvider()) Found = Provider->FindListenerComponent(World);
 	}
@@ -1057,8 +1065,7 @@ void ABwaEngine::ResolveListener(bool bForce)
 		BoundListener = Found;
 		ListenerSearchSince = -1.0;
 		bListenerSeen = bListenerArmed = false;         // a new head gets its own placement grace
-		if (bDecided) LogRegistration();                // not during the bring-up: its own line follows
-		return;
+		return true;
 	}
 	if (!bListenerSearchWarned && Now - ListenerSearchSince > FBwaTestSeams::ListenerSearchWarnSeconds)
 	{
@@ -1071,6 +1078,35 @@ void ABwaEngine::ResolveListener(bool bForce)
 			                      : (FBwaCluster::ListenerProvider ? TEXT("") : TEXT("the cluster integration has no view origin in this level")),
 			bListenerFromPlayerCamera ? TEXT("follows the player camera meanwhile") : TEXT("stays at the array centroid"));
 	}
+	return false;
+}
+
+bool ABwaEngine::ClusterFrameUnknown() const
+{
+	const IBwaClusterProvider* Provider = bUseClusterFrame ? FBwaCluster::GetProvider() : nullptr;
+	return Provider && Provider->IsRoomOriginPending(GetWorld());
+}
+
+// The cluster integration had not named its origin when this engine came up. nDisplay does it
+// after the world's BeginPlay and before the first tick, so this normally ends in the first pump,
+// ahead of the first commit: no source is ever committed through the guessed frame. The wait is
+// bounded for a world nDisplay never starts a scene in (seamless travel), where the guess is all
+// there will be.
+void ABwaEngine::SettleClusterFrame()
+{
+	const bool bUnknown = ClusterFrameUnknown();
+	const double Waited = FPlatformTime::Seconds() - ClusterFrameHeldSince;
+	if (bUnknown && Waited < FBwaTestSeams::ClusterFrameWaitSeconds) return;
+	bClusterFrameHeld = false;
+	if (bUnknown)
+	{
+		const IBwaClusterProvider* Provider = FBwaCluster::GetProvider();
+		UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] the %s integration has not named its origin %.0f s after the engine started. Going on "
+			"with what the level holds. If the registration line below is wrong, assign Room Origin and Listener on the engine."),
+			Provider ? *Provider->GetProviderName() : TEXT("cluster"), Waited);
+	}
+	if (IsReady() && FeedsListener()) ResolveListener(true);
+	LogRegistration();
 }
 
 bool ABwaEngine::ReadListenerPose(FVector& OutPos, FQuat& OutRot, FString& OutName)
@@ -1214,6 +1250,7 @@ void ABwaEngine::Pump()
 {
 	check(IsInGameThread());
 	ApplyRoomOrigin();          // before the ready check: a node without audio still follows the origin
+	if (bClusterFrameHeld) SettleClusterFrame();    // after it, so the line it logs has the origin
 	if (!IsReady() || !bStarted) return;
 	if (bRebakeStatic) RebuildSceneMesh();
 
@@ -1225,7 +1262,7 @@ void ABwaEngine::Pump()
 	}
 	if (FeedsListener())
 	{
-		ResolveListener(false);
+		if (ResolveListener(false)) LogRegistration();
 		FVector P; FQuat Q; FString Name;
 		if (ReadListenerPose(P, Q, Name))                                   // ...then the listener...
 		{

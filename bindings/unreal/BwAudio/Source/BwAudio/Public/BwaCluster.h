@@ -48,6 +48,12 @@ public:
 	 *  mode, the editor included, because the level has the same actor in all of them. */
 	virtual AActor* FindRoomOriginActor(const UWorld* World) const { return nullptr; }
 
+	/** True while the toolkit has not yet named the origin it will use in this world, so the two
+	 *  Find calls here answer with a guess or with nothing. nDisplay picks its root actor, or spawns
+	 *  one, after the world has begun play. ABwaEngine then holds its registration log line and
+	 *  the listener binding until this reads false, for a bounded time. */
+	virtual bool IsRoomOriginPending(const UWorld* World) const { return false; }
+
 	/** The tracked head in this world (nDisplay: the root actor's view origin), or null. Used as
 	 *  the fed listener when nothing more specific is set. A provider should return it only in a
 	 *  cluster session: at a desk the picture comes from the player camera, and so must the ears. */

@@ -320,6 +320,28 @@ function(bwa_probe_line log out)
   set(${out} "${line}" PARENT_SCOPE)
 endfunction()
 
+# Exactly one "registration:" line in a node's log, naming the nDisplay root actor as the Room
+# Origin and holding `tail`. file(STRINGS) escapes the semicolon each line has, so the list length
+# is the line count.
+function(bwa_check_registration who log tail)
+  set(lines "")
+  if(EXISTS "${log}")
+    file(STRINGS "${log}" lines REGEX "\\[bw_audio\\] registration: ")
+  endif()
+  list(LENGTH lines n)
+  string(REPLACE ";" "\n  " shown "${lines}")
+  if(NOT n EQUAL 1)
+    message(FATAL_ERROR "run_unreal_tests: ${who} logged ${n} registration lines, and it must log exactly one, after nDisplay "
+                        "named its root actor. See ${log}\n  ${shown}")
+  endif()
+  string(FIND "${lines}" "registration: Room Origin 'DisplayClusterRootActor" at_origin)
+  string(FIND "${lines}" "${tail}" at_tail)
+  if(at_origin EQUAL -1 OR at_tail EQUAL -1)
+    message(FATAL_ERROR "run_unreal_tests: the registration line of ${who} does not name the nDisplay root actor as the Room "
+                        "Origin, or lacks '${tail}'. See ${log}\n  ${shown}")
+  endif()
+endfunction()
+
 # ---- 5. a real nDisplay cluster, two nodes on this machine --------------------------------------
 if(NDISPLAY AND CLUSTER_PROBE)
   # The configuration is the engine's own single-node example with a second node added. Nothing
@@ -365,7 +387,13 @@ if(NDISPLAY AND CLUSTER_PROBE)
   if(NOT s MATCHES "decided=1 owns=0 ready=0 fallback=0 backend=none" OR NOT s MATCHES "origin=DisplayClusterRootActor")
     message(FATAL_ERROR "run_unreal_tests: the SECONDARY node is not inert (exit codes ${rcs}). See ${PROJECT_DIR}/cluster-BwaSecondary.log")
   endif()
-  message(STATUS "run_unreal_tests: the cluster probe passed: one owner, one inert node, both on the stage's frame")
+  # The probe's level holds no root actor, so nDisplay spawns one in StartScene, after every
+  # BeginPlay: the case in which the engine comes up before the stage exists. Each node must log
+  # its registration ONCE, with the stage in it. A line that says "no Room Origin", or a second
+  # line that corrects the first, is a registration made from a guess.
+  bwa_check_registration("the PRIMARY node" "${PROJECT_DIR}/cluster-${primary}.log" "; listener 'DisplayClusterRootActor")
+  bwa_check_registration("the SECONDARY node" "${PROJECT_DIR}/cluster-BwaSecondary.log" "; no listener is fed on this node")
+  message(STATUS "run_unreal_tests: the cluster probe passed: one owner, one inert node, both on the stage's frame, one registration line each")
 endif()
 
 # ---- 6. a packaged build -----------------------------------------------------------------------

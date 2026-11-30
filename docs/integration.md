@@ -1471,6 +1471,10 @@ exists for in Unity. The `BwAudioNDisplay` companion plugin registers an `IBwaCl
 - The **primary node** owns audio. Every other node is inert in the Unity non-owner sense.
 - The **root actor** is the room origin when none is assigned, and on a cluster node its common
   view point is the fed listener.
+- **The root actor is named late.** The role is known before any world exists, but nDisplay picks
+  its root actor, or spawns one, after every `BeginPlay` and before the first tick. The bring-up
+  does not wait for it. The engine holds the registration log line and the listener binding
+  until nDisplay has named it, which is in the first frame, before the first commit.
 - **Failover is not followed.** The decision is made once.
 - It is a separate plugin, not a module of `BwAudio`, because every module of an enabled plugin is
   built: one that named nDisplay would pull it into every project that wants audio.
