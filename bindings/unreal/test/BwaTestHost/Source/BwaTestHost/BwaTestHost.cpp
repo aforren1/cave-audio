@@ -57,14 +57,25 @@ private:
 	{
 		const ABwaEngine* E = Engine.Get();
 		if (E && E->IsDecided() && FPlatformTime::Seconds() - Started < 3.0) return true;
+		// A cluster node that quits takes the other nodes down with it, and they do not all reach
+		// this line at the same moment. So a node logs, then LINGERS (-BwaProbeLinger=seconds)
+		// before it quits, long enough for the slowest node to have logged too.
+		if (bLogged)
+		{
+			if (FPlatformTime::Seconds() - LoggedAt < Linger) return true;
+			FPlatformMisc::RequestExit(false);
+			return false;
+		}
+		bLogged = true;
+		LoggedAt = FPlatformTime::Seconds();
+		FParse::Value(FCommandLine::Get(), TEXT("BwaProbeLinger="), Linger);
 		const UBwaEmitterComponent* Em = Emitter.Get();
 		UE_LOG(LogBwAudio, Display, TEXT("BWA_PROBE decided=%d owns=%d ready=%d fallback=%d backend=%s channels=%d playing=%d playhead=%lld dsp=%lld origin=%s listener=%s content=%s"),
 			E && E->IsDecided(), E && E->OwnsAudio(), E && E->IsReady(), E && E->IsUsingFallback(), E ? *E->GetBackend() : TEXT("-"),
 			E ? E->GetChannelCount() : 0, Em && Em->IsPlaying(), Em ? Em->GetPlayheadFrames() : 0, E ? E->GetDspTimeFrames() : 0,
 			E && E->ResolveRoomOriginActor() ? *E->ResolveRoomOriginActor()->GetClass()->GetName() : TEXT("none"),
 			E && E->GetBoundListener() ? *E->GetBoundListener()->GetClass()->GetName() : TEXT("none"), *UBwaStatics::GetContentDir());
-		FPlatformMisc::RequestExit(false);
-		return false;
+		return true;
 	}
 
 	TWeakObjectPtr<ABwaEngine> Engine;
@@ -72,6 +83,9 @@ private:
 	FDelegateHandle InitHandle;
 	FTSTicker::FDelegateHandle TickHandle;
 	double Started = 0.0;
+	double LoggedAt = 0.0;
+	double Linger = 0.5;
+	bool bLogged = false;
 };
 
 IMPLEMENT_PRIMARY_GAME_MODULE(FBwaTestHostModule, BwaTestHost, "BwaTestHost");
