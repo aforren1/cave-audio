@@ -15,9 +15,12 @@
 # byte-order mark as the system codepage.
 param(
     [Parameter(Mandatory = $true)][string]$From,
-    [string]$Plugin = (Join-Path $PSScriptRoot '..\..\bindings\unreal\BwAudio')
+    [string]$Plugin = ''
 )
 $ErrorActionPreference = 'Stop'
+# Not a parameter default: Windows PowerShell 5.1 has no $PSScriptRoot yet when it binds them.
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $Plugin) { $Plugin = Join-Path $here '..\..\bindings\unreal\BwAudio' }
 
 function Find-One([string]$name) {
     foreach ($dir in @($From, (Join-Path $From 'RelWithDebInfo'), (Join-Path $From 'Release'))) {
@@ -31,7 +34,7 @@ $dll = Find-One 'bw_audio.dll'
 $lib = Find-One 'bw_audio.lib'
 if (-not $dll -or -not $lib) { throw "stage.ps1: no bw_audio.dll and bw_audio.lib under '$From'" }
 $header = Join-Path $From 'bw_audio.h'
-if (-not (Test-Path $header)) { $header = Join-Path $PSScriptRoot '..\..\include\bw_audio.h' }
+if (-not (Test-Path $header)) { $header = Join-Path $here '..\..\include\bw_audio.h' }
 if (-not (Test-Path $header)) { throw "stage.ps1: no bw_audio.h beside the binaries or in the repo's include folder" }
 $Plugin = (Resolve-Path $Plugin).Path
 
