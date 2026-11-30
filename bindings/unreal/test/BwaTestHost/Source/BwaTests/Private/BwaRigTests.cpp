@@ -28,7 +28,7 @@ namespace
 
 	struct FFakeCluster : public IBwaClusterProvider
 	{
-		bool bSession = true, bOwns = false;
+		bool bSession = true, bOwns = false, bPending = false;
 		mutable int32 Asked = 0;
 		AActor* Stage = nullptr;
 		USceneComponent* Head = nullptr;
@@ -41,6 +41,7 @@ namespace
 		virtual bool OwnsAudio() const override { ++Asked; return bOwns; }
 		virtual FString DescribeNode() const override { return TEXT("node_test"); }
 		virtual AActor* FindRoomOriginActor(const UWorld*) const override { return Stage; }
+		virtual bool IsRoomOriginPending(const UWorld*) const override { return bPending; }
 		virtual USceneComponent* FindListenerComponent(const UWorld*) const override { return bSession ? Head : nullptr; }
 	};
 
@@ -351,6 +352,147 @@ bool FBwaClusterFrame::RunTest(const FString&)
 	E->RoomOrigin = Mine;
 	W.Tick(1);
 	TestTrue(TEXT("an assigned origin wins"), Near(Sub->GetRoomFrame().Pos(FVector(100, 0, 0)), FVector(0, 0, -1)));
+	return true;
+}
+
+// nDisplay names its root actor in StartScene, which UDisplayClusterGameEngine::LoadMap calls after
+// the whole of UEngine::LoadMap: after every BeginPlay, and before the first world tick. Until then
+// the provider can only offer what the level happens to hold. The fake stages exactly that order.
+BWA_TEST(FBwaClusterFrameLate, "Cluster.OriginNamedAfterBeginPlayIsWaitedFor")
+bool FBwaClusterFrameLate::RunTest(const FString&)
+{
+	const TCHAR* const Line = TEXT("[bw_audio] registration:");
+	{
+		FLogCapture Log;
+		FFakeCluster Cluster;
+		Cluster.bOwns = true;
+		Cluster.bPending = true;
+		FWorld W(false);
+		// What the level holds before the toolkit has chosen: a stage it is NOT going to use.
+		AActor* Stale = W.SpawnActor(FVector(1000, 0, 0), FRotator::ZeroRotator, TEXT("stale_stage"));
+		AActor* StaleHead = W.SpawnActor(FVector(1000, 0, 170));
+		Cluster.Stage = Stale;
+		Cluster.Head = StaleHead->GetRootComponent();
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Listener = nullptr; });
+		W.BeginPlay();
+		TestTrue(TEXT("the bring-up does not wait: the engine runs in BeginPlay as on any machine"), E->IsDecided() && E->IsReady());
+		TestTrue(TEXT("the frame is held"), E->IsClusterFramePending());
+		TestEqual(TEXT("no registration line about a guess"), Log.Count(Line), 0);
+		TestTrue(TEXT("and no head bound to the guessed stage, which would stay bound"), E->GetBoundListener() == nullptr);
+
+		// StartScene: the toolkit names its own stage. No world tick has run yet.
+		AActor* Stage = W.SpawnActor(FVector(200, 100, 0), FRotator(0, 90, 0), TEXT("stage"));
+		AActor* Head = W.SpawnActor(FVector(200, 200, 170));
+		Cluster.Stage = Stage;
+		Cluster.Head = Head->GetRootComponent();
+		Cluster.bPending = false;
+		W.Tick(1);          // the first pump, with the first commit in it
+		W.Render(1);
+		TestFalse(TEXT("settled in the first frame"), E->IsClusterFramePending());
+		TestEqual(TEXT("exactly one registration line"), Log.Count(Line), 1);
+		TestEqual(TEXT("and it names the stage the toolkit chose"), Log.Count(TEXT("Room Origin 'stage'")), 1);
+		TestEqual(TEXT("the stale stage is never named"), Log.Count(TEXT("stale_stage")), 0);
+		TestTrue(TEXT("the first commit already has the head of that stage, in its frame"), E->GetBoundListener() == Cluster.Head && Near(W.ListenerRoom(), FVector(0, 1.7, 1), 1e-3));
+		TestEqual(TEXT("with no problem logged"), Log.Problems(), FString());
+	}
+	{
+		// A world the toolkit never starts a scene in. The wait is bounded.
+		FLogCapture Log;
+		FFakeCluster Cluster;
+		Cluster.bOwns = true;
+		Cluster.bPending = true;
+		FWorld W(false);
+		FBwaTestSeams::ClusterFrameWaitSeconds = 1.0e6;
+		AActor* Stage = W.SpawnActor(FVector(200, 100, 0), FRotator(0, 90, 0), TEXT("lone_stage"));
+		AActor* Head = W.SpawnActor(FVector(200, 200, 170));
+		Cluster.Stage = Stage;
+		Cluster.Head = Head->GetRootComponent();
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Listener = nullptr; });
+		W.BeginPlay();
+		W.Run(3);
+		TestTrue(TEXT("inside the bound: running, still held, nothing logged, nothing bound"),
+			E->IsReady() && E->IsClusterFramePending() && Log.Count(Line) == 0 && E->GetBoundListener() == nullptr);
+		TestTrue(TEXT("the room still follows the best origin there is meanwhile"), E->ResolveRoomOriginActor() == Stage);
+		FBwaTestSeams::ClusterFrameWaitSeconds = 0.0;
+		W.Run(2);
+		TestTrue(TEXT("past the bound it goes on with what the level holds"), !E->IsClusterFramePending() && E->GetBoundListener() == Cluster.Head);
+		TestEqual(TEXT("says that it gave up waiting, once"), Log.Count(TEXT("has not named its origin")), 1);
+		TestEqual(TEXT("and logs the registration, once"), Log.Count(Line), 1);
+		TestEqual(TEXT("which names what it used"), Log.Count(TEXT("Room Origin 'lone_stage'")), 1);
+	}
+	{
+		// A node that does not own audio logs its line the same way: late, once, and right.
+		FLogCapture Log;
+		FFakeCluster Cluster;
+		Cluster.bPending = true;
+		FWorld W(false);
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Listener = nullptr; });
+		W.BeginPlay();
+		TestTrue(TEXT("a secondary node: decided, no engine, held"), E->IsDecided() && !E->IsReady() && E->IsClusterFramePending() && Log.Count(Line) == 0);
+		Cluster.Stage = W.SpawnActor(FVector(200, 100, 0), FRotator(0, 90, 0), TEXT("stage"));
+		Cluster.bPending = false;
+		W.Tick(1);
+		TestTrue(TEXT("one line, with the stage"), Log.Count(Line) == 1 && Log.Count(TEXT("Room Origin 'stage'")) == 1 && Log.Count(TEXT("no listener is fed on this node")) == 1);
+	}
+	return true;
+}
+
+// The NatNet properties, as they reach bwa_tracker_connect. Empty has to stay "the engine decides":
+// its default interface is the adapter that routes to the server, and a default filled in on this
+// side would take that decision away.
+BWA_TEST(FBwaNatNetFields, "Listener.NatNetFieldsReachTheTracker")
+bool FBwaNatNetFields::RunTest(const FString&)
+{
+	AddExpectedError(TEXT("tracker connect failed"), EAutomationExpectedErrorFlags::Contains, 2);
+	{
+		FWorld W(false);
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.bAutoStart = false; });
+		{
+			const FBwaTrackerRequest Empty(*E);
+			const bwa_tracker_desc& D = Empty.Desc;
+			TestTrue(TEXT("empty properties are NULL and 0 in the ABI"), D.server == nullptr && D.multicast == nullptr && D.local_iface == nullptr &&
+				D.data_port == 0 && D.command_port == 0 && D.rigid_body_id == 0 && D.rigid_body_name == nullptr && D.version_major == 0 && D.version_minor == 0);
+		}
+		E->NatNetServer = TEXT("10.0.0.5");
+		E->NatNetLocalInterface = TEXT(" 10.0.0.9 ");
+		E->NatNetMulticastGroup = TEXT("239.255.42.100");
+		E->NatNetDataPort = 1611;
+		E->NatNetCommandPort = 1610;
+		E->NatNetRigidBody = TEXT("head");
+		{
+			const FBwaTrackerRequest Set(*E);
+			const bwa_tracker_desc& D = Set.Desc;
+			auto Is = [](const char* Got, const char* Want) { return Got && FCStringAnsi::Strcmp(Got, Want) == 0; };
+			TestTrue(TEXT("the server and the body name"), Is(D.server, "10.0.0.5") && Is(D.rigid_body_name, "head") && D.rigid_body_id == 0);
+			TestTrue(TEXT("the local interface, without the spaces typed around it"), Is(D.local_iface, "10.0.0.9"));
+			TestTrue(TEXT("the multicast group"), Is(D.multicast, "239.255.42.100"));
+			TestTrue(TEXT("both ports"), D.data_port == 1611 && D.command_port == 1610);
+		}
+		E->NatNetRigidBody = TEXT("7");
+		const FBwaTrackerRequest ById(*E);
+		TestTrue(TEXT("a numeric body is a streaming id"), ById.Desc.rigid_body_id == 7 && ById.Desc.rigid_body_name == nullptr);
+	}
+	// Through the real library. The engine refuses an interface or a group that is not an IPv4
+	// address, and it can only refuse what reached it.
+	{
+		FLogCapture Log;
+		FWorld W;
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.bFeedListener = false; X.NatNetLocalInterface = TEXT("not-an-address"); });
+		TestTrue(TEXT("a bad local interface: the engine runs, the tracker does not"), E->IsReady() && E->GetTrackerStatus() == EBwaTrackerState::Disconnected);
+		TestEqual(TEXT("and the connect says so"), Log.Count(TEXT("tracker connect failed")), 1);
+	}
+	{
+		FLogCapture Log;
+		FWorld W;
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.bFeedListener = false; X.NatNetMulticastGroup = TEXT("not-a-group"); });
+		TestTrue(TEXT("a bad multicast group likewise"), E->IsReady() && E->GetTrackerStatus() == EBwaTrackerState::Disconnected && Log.Count(TEXT("tracker connect failed")) == 1);
+	}
+	{
+		FLogCapture Log;
+		FWorld W;
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.bFeedListener = false; });
+		TestTrue(TEXT("left empty, the connect succeeds as before"), E->IsReady() && E->GetTrackerStatus() != EBwaTrackerState::Disconnected && Log.Count(TEXT("tracker connect failed")) == 0);
+	}
 	return true;
 }
 

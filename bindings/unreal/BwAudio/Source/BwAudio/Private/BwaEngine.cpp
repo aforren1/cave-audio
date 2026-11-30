@@ -449,17 +449,8 @@ void ABwaEngine::BringUp()
 	{
 		// Internal tracking: connect the engine to the NatNet stream itself. Not fatal: the engine
 		// keeps rendering from the committed pose, loudly.
-		const FTCHARToUTF8 Server(*NatNetServer);
-		const FTCHARToUTF8 Body(*NatNetRigidBody);
-		bwa_tracker_desc Td;
-		FMemory::Memzero(Td);
-		Td.server = NatNetServer.IsEmpty() ? nullptr : Server.Get();
-		if (!NatNetRigidBody.IsEmpty())
-		{
-			if (NatNetRigidBody.IsNumeric()) Td.rigid_body_id = FCString::Atoi(*NatNetRigidBody);
-			else Td.rigid_body_name = Body.Get();
-		}
-		if (bwa_tracker_connect(Handle, &Td) != BWA_OK)
+		const FBwaTrackerRequest Request(*this);
+		if (bwa_tracker_connect(Handle, &Request.Desc) != BWA_OK)
 		{
 			UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] tracker connect failed (listener stays at the committed pose): %s"), *FBwaNative::LastError(Handle));
 		}
@@ -500,6 +491,27 @@ void ABwaEngine::LogRegistration()
 	else if (ReadListenerPose(P, Q, Name)) Where = FString::Printf(TEXT("listener %s at room %s"), *Name, *VecText(P));
 	else Where = TEXT("no listener yet");
 	UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] registration: %s; %s."), *Origin, *Where);
+}
+
+// Empty and 0 are passed on as NULL and 0, never replaced here by the NatNet defaults: the engine
+// owns those, and its default for the interface is a decision it makes per connect (the adapter
+// that routes to the server), which a value filled in here would take away from it.
+FBwaTrackerRequest::FBwaTrackerRequest(const ABwaEngine& Engine)
+	: Server(*Engine.NatNetServer.TrimStartAndEnd())
+	, Body(*Engine.NatNetRigidBody.TrimStartAndEnd())
+	, Multicast(*Engine.NatNetMulticastGroup.TrimStartAndEnd())
+	, LocalInterface(*Engine.NatNetLocalInterface.TrimStartAndEnd())
+{
+	FMemory::Memzero(Desc);
+	auto OrNull = [](const FTCHARToUTF8& Text) -> const char* { return Text.Length() > 0 ? Text.Get() : nullptr; };
+	Desc.server = OrNull(Server);
+	Desc.multicast = OrNull(Multicast);
+	Desc.local_iface = OrNull(LocalInterface);
+	Desc.data_port = (uint16)FMath::Clamp(Engine.NatNetDataPort, 0, 65535);
+	Desc.command_port = (uint16)FMath::Clamp(Engine.NatNetCommandPort, 0, 65535);
+	const FString BodyText = Engine.NatNetRigidBody.TrimStartAndEnd();
+	if (BodyText.IsNumeric()) Desc.rigid_body_id = FCString::Atoi(*BodyText);
+	else Desc.rigid_body_name = OrNull(Body);
 }
 
 bool ABwaEngine::DeferToStart(UActorComponent* Component, TFunction<void()> Call)

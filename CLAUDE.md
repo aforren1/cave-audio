@@ -701,9 +701,16 @@ bindings/
                        world. Ownership: FBwaCluster::OwnsAudioPredicate, else the IBwaClusterProvider,
                        else yes. BwAudioNDisplay/ is that provider for nDisplay, a SEPARATE plugin so
                        BwAudio links no nDisplay: the primary node owns audio, the root actor is the room
-                       origin, failover is NOT followed. test/ is run_unreal_tests.cmake plus the host
-                       project it stages (the suite pumps the MANUAL sink itself, so it is lockstep, not
-                       wall-clock; -DNDISPLAY=ON adds a real two-node cluster probe). Raw audio files live
+                       origin, failover is NOT followed. nDisplay names its root actor in StartScene,
+                       AFTER every BeginPlay and before the first tick (it spawns one at the first
+                       PlayerStart when the level holds none), so the engine holds the registration
+                       log line and the listener binding until IBwaClusterProvider::IsRoomOriginPending
+                       reads false (bounded, 2 s); the bring-up itself does not wait. test/ is
+                       run_unreal_tests.cmake plus the host project it stages and
+                       stop_scratch_processes.ps1, which stops the editor a timed-out launch leaves
+                       behind (matched by image name AND the scratch folder on the command line, so no
+                       other Unreal process can match) (the suite pumps the MANUAL sink itself, so it is
+                       lockstep, not wall-clock; -DNDISPLAY=ON adds a real two-node cluster probe). Raw audio files live
                        in Content/BwAudio and must be staged NonUFS for a packaged build.
                        DISTRIBUTION: tools/unreal/pack.ps1 stages both plugins as SOURCE plus the
                        Windows engine into build/unreal/plugins and zips them (bw_audio-unreal-<ver>.zip,

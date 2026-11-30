@@ -110,6 +110,16 @@ FTransform UBwaGeometryComponentBase::ResolveTransform() const
 	return C ? C->GetComponentTransform() : FTransform::Identity;
 }
 
+#if WITH_EDITOR
+TFunction<void(const UBwaGeometryComponentBase*)> UBwaGeometryComponentBase::MapCheckHook;
+
+void UBwaGeometryComponentBase::CheckForErrors()
+{
+	Super::CheckForErrors();
+	if (MapCheckHook) MapCheckHook(this);
+}
+#endif
+
 // ---- UBwaAcousticGeometryComponent --------------------------------------------------------------
 
 UBwaAcousticGeometryComponent::UBwaAcousticGeometryComponent()

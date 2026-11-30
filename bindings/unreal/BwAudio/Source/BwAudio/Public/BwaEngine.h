@@ -251,6 +251,26 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener"))
 	FString NatNetRigidBody;
 
+	/** Internal tracking only: the IP address of THIS machine's network adapter that receives the
+	 *  NatNet stream, for a machine with several (Dante, Wi-Fi, a VPN). Empty = the engine decides:
+	 *  the adapter that routes to NatNet Server, else the operating system's default. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener", DisplayName = "NatNet Local Interface"))
+	FString NatNetLocalInterface;
+
+	/** Internal tracking only: the multicast group Motive streams to (Motive: Streaming > Multicast
+	 *  Interface). Empty = 239.255.42.99, the NatNet default. With NatNet Server set, the engine
+	 *  follows the group and port Motive reports. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener", DisplayName = "NatNet Multicast Group"))
+	FString NatNetMulticastGroup;
+
+	/** Internal tracking only: the UDP port the stream arrives on. 0 = 1511, the NatNet default. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener", ClampMin = "0", ClampMax = "65535", DisplayName = "NatNet Data Port"))
+	int32 NatNetDataPort = 0;
+
+	/** Internal tracking only: Motive's command port, for the handshake. 0 = 1510, the NatNet default. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener", ClampMin = "0", ClampMax = "65535", DisplayName = "NatNet Command Port"))
+	int32 NatNetCommandPort = 0;
+
 	/** Internal tracking only: lead the tracked position by the measured motion-to-ears latency,
 	 *  in seconds. 0 = off. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Listener", meta = (EditCondition = "!bFeedListener", ClampMin = "0", ClampMax = "0.2"))
@@ -707,4 +727,17 @@ private:
 	mutable TArray<FVector> SpeakerCache;
 	mutable FString LayoutCacheFrom;
 	mutable TArray<FVector> LayoutCache;
+};
+
+/** An engine's NatNet properties as bwa_tracker_connect takes them. An empty string stays NULL and
+ *  a port of 0 stays 0, which are the ABI's "let the engine decide": the default group and ports,
+ *  and the adapter that routes to the server. Desc points into this object, so keep it alive for
+ *  the call. */
+struct BWAUDIO_API FBwaTrackerRequest
+{
+	explicit FBwaTrackerRequest(const ABwaEngine& Engine);
+	bwa_tracker_desc Desc;
+
+private:
+	FTCHARToUTF8 Server, Body, Multicast, LocalInterface;
 };

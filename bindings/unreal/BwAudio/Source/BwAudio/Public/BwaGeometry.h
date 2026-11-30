@@ -4,7 +4,9 @@
 // Keep acoustic meshes SIMPLE (tens to hundreds of triangles): the engine ray-traces them. By
 // default a component takes the mesh's LAST LOD, the coarsest one. In a packaged build the mesh
 // needs "Allow CPU Access" ticked, because Unreal otherwise frees the CPU copy of the vertex and
-// index buffers after upload. A mesh that cannot be read is skipped with a warning.
+// index buffers after upload. A mesh that cannot be read is skipped with a warning. The editor
+// never frees them, so nothing shows there: the Details panel, the map check and Check Project
+// say it before a build is made (FBwaCpuAccess, in the editor module).
 #pragma once
 
 #include "CoreMinimal.h"
@@ -97,6 +99,13 @@ public:
 	USceneComponent* ResolveTransformSource() const;
 	UStaticMesh* ResolveMesh() const;
 	FTransform ResolveTransform() const;
+
+#if WITH_EDITOR
+	/** What the editor's map check runs for each of these components. The BwAudioEditor module
+	 *  sets it: the check offers a fix that edits an asset, and that is editor code. */
+	static TFunction<void(const UBwaGeometryComponentBase*)> MapCheckHook;
+	virtual void CheckForErrors() override;
+#endif
 };
 
 /** STATIC acoustic geometry. The engine bakes every registered one into a single mesh:

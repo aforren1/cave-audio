@@ -193,11 +193,33 @@ The parts:
 
 1. **`ABwaEngine`**, one per world. Set the profile, the layout, the sink and the device.
    `UBwaStatics::GetDevices` lists the exact strings Device accepts. To let the engine read NatNet
-   itself, turn **Feed Listener** off and set the NatNet server and rigid body.
+   itself, turn **Feed Listener** off and set the NatNet server and rigid body. See
+   [NatNet on a machine with several network adapters](#natnet-on-a-machine-with-several-network-adapters).
 2. **`UBwaEmitterComponent`** on each sound source. Its world transform drives the source position
-   every frame. `ApplyPreset` fills every property from one of the engine's source presets.
+   every frame. `ApplyPreset` fills every property from one of the engine's source presets. In
+   the Details panel that is the **Preset** row: pick a preset and click **Apply**. It fills the
+   properties of every selected source in one undo step. The presets are starting points, not
+   measured values.
 3. The engine runs the **centralized per-frame push**: every source, then the listener, then one
    `bwa_commit`. Components never push or commit by themselves.
+
+### NatNet on a machine with several network adapters
+
+With **Feed Listener** off, the engine joins Motive's multicast stream itself. A rig machine can
+have a Dante adapter, Wi-Fi and a VPN, and the stream arrives on one of them only. Four
+properties of `ABwaEngine` say where to listen. Leave each one empty, or 0, to let the engine
+decide.
+
+| Property | Empty or 0 means |
+|---|---|
+| **NatNet Local Interface**: the IP address of this machine's adapter on Motive's network | the adapter that routes to **NatNet Server**. With no server, the default adapter of the operating system |
+| **NatNet Multicast Group** | `239.255.42.99`. With a server set, the engine follows the group and the port that Motive reports |
+| **NatNet Data Port** | 1511 |
+| **NatNet Command Port** | 1510 |
+
+Set **NatNet Server** first: it is usually sufficient. Set **NatNet Local Interface** when the
+Details panel shows `tracker NO DATA` during play and Motive is streaming. An address that is
+not a numeric IPv4 address fails the connect, and the log gives the reason.
 
 ### Why an actor and a world subsystem
 
@@ -371,10 +393,26 @@ device check can and cannot see.
 - The engine's **Room Box** is a floor-based shoebox in room meters, for the image-source early
   reflections and as walls.
 
-Keep acoustic meshes simple. A component reads the mesh's last LOD by default. **In a packaged
-build the mesh needs Allow CPU Access**: Unreal otherwise frees the CPU copy of its buffers, and
-the piece is skipped with a warning. Occlusion, the reflection bed and pathing need an engine
-build with Steam Audio. The FDN reverb, early reflections and manual occlusion do not.
+Keep acoustic meshes simple. A component reads the mesh's last LOD by default. Occlusion, the
+reflection bed and pathing need an engine build with Steam Audio. The FDN reverb, early
+reflections and manual occlusion do not.
+
+**In a packaged build the mesh needs Allow CPU Access.** Unreal otherwise frees the CPU copy of
+the mesh's buffers, and the piece is left out of the acoustic scene with a warning in the log.
+The editor keeps the buffers, so you cannot hear the mistake there. The editor tells you in
+three places:
+
+- The component's Details panel. **BwAudio Status** shows a warning, and the
+  **Allow CPU Access on the mesh** button sets the flag on the mesh asset.
+- The map check (**Build > Map Check**). Each component that reads such a mesh gets a warning
+  with an **Allow CPU Access** action.
+- **Tools > BwAudio > Check Project**. It lists the meshes of the open level and offers to set
+  the flag on all of them. It does not look at levels that are not loaded.
+
+Each fix is one undo step and leaves the mesh asset for you to save. The fix is not offered for
+an engine asset such as `/Engine/BasicShapes/Cube`: the change would be made in the engine
+install and not in the project. Copy the mesh into the project, or give the component a **Mesh
+Override** that has the flag.
 
 ## Seeing the room
 
@@ -388,6 +426,11 @@ build**, so there is no in-headset view there.
 - `UBwaRoomConstraintsComponent` draws `constraints.json`: the truss, the keep-out volumes and the
   obstacles. It is the same file `bwa_layout_tool` and `bwa_playground` read.
 - `UBwaSpeakerViewComponent` draws one marker per speaker with a peak hold, while playing.
+
+The engine's Details panel has **level meters**: one bar per channel of the speaker bus, shown
+while the engine runs. A full bar is 0 dBFS. During play, select the engine in the playing world
+(the Outliner shows that world while you play), because the engine of the edited level is not
+running. In the Binaural profile the bus carries only the reverb, so a dry source does not show.
 
 ## Threading and lifecycle notes
 
@@ -469,7 +512,7 @@ are the last configuration built and can be Debug. The script:
 To check that the zip is complete, run the suite against the staged tree and not the repository:
 
 ```
-cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo> -DPROJECT_DIR=<scratch> -DMIN_TESTS=63 -DPLUGINS_FROM=<repo>/build/unreal/plugins -P bindings/unreal/test/run_unreal_tests.cmake
+cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo> -DPROJECT_DIR=<scratch> -DMIN_TESTS=69 -DPLUGINS_FROM=<repo>/build/unreal/plugins -P bindings/unreal/test/run_unreal_tests.cmake
 ```
 
 CI packs the zip on every run and attaches it to the release on a tag. On a tag it also pushes the

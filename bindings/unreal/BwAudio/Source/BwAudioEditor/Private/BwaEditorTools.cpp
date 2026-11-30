@@ -1,15 +1,20 @@
 #include "BwaEditorTools.h"
 #include "BwaCluster.h"
 #include "BwaEngine.h"
+#include "BwaGeometry.h"
 #include "BwaSource.h"
 #include "BwaStatics.h"
 #include "BwaViews.h"
 #include "Editor.h"
 #include "Engine/Engine.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "HAL/FileManager.h"
+#include "Logging/MessageLog.h"
+#include "Logging/TokenizedMessage.h"
 #include "Misc/Paths.h"
+#include "Misc/UObjectToken.h"
 #include "ScopedTransaction.h"
 #include "Settings/ProjectPackagingSettings.h"
 
@@ -165,9 +170,10 @@ bool FBwaProjectCheck::StageContentFolder()
 	return P->TryUpdateDefaultConfigFile();
 }
 
-TArray<FString> FBwaProjectCheck::Run(bool bFix)
+TArray<FString> FBwaProjectCheck::Run(bool bFix, bool bFixCpuAccess, UWorld* World)
 {
 	TArray<FString> Out;
+	if (!World && GEditor) World = GEditor->GetEditorWorldContext().World();
 	const FString Folder = GetDefault<UBwaSettings>()->ContentSubfolder;
 	if (IsContentFolderStaged())
 	{
@@ -186,10 +192,147 @@ TArray<FString> FBwaProjectCheck::Run(bool bFix)
 	{
 		Out.Add(FString::Printf(TEXT("Files: '%s' does not exist yet. Create it and put the layout and the audio files there."), *UBwaStatics::GetContentDir()));
 	}
+	// The acoustic meshes of the level that is open. Only that level: a geometry component lives
+	// in a level, and a level that is not loaded cannot be asked.
+	TArray<FString> Fixed, Fixable, NotOurs;
+	for (UStaticMesh* Mesh : FBwaCpuAccess::FindInWorld(World))
+	{
+		if (!FBwaCpuAccess::CanFix(Mesh)) NotOurs.Add(Mesh->GetPathName());
+		else if (bFixCpuAccess && FBwaCpuAccess::Fix(Mesh)) Fixed.Add(Mesh->GetPathName());
+		else Fixable.Add(Mesh->GetPathName());
+	}
+	if (Fixed.Num() > 0)
+	{
+		Out.Add(FString::Printf(TEXT("Acoustic geometry: ticked Allow CPU Access on %d static mesh(es): %s. Save them (File > Save All)."),
+			Fixed.Num(), *FString::Join(Fixed, TEXT(", "))));
+	}
+	if (Fixable.Num() > 0)
+	{
+		Out.Add(FString::Printf(TEXT("Acoustic geometry: %d static mesh(es) in this level do NOT have Allow CPU Access: %s. A packaged build "
+			"frees their CPU buffers, so the BwAudio geometry components that read them are left out of the acoustic scene. Tick Allow CPU "
+			"Access on each mesh, or run this check again and let it do so."), Fixable.Num(), *FString::Join(Fixable, TEXT(", "))));
+	}
+	if (NotOurs.Num() > 0)
+	{
+		Out.Add(FString::Printf(TEXT("Acoustic geometry: %d engine static mesh(es) in this level do NOT have Allow CPU Access: %s. A packaged "
+			"build frees their CPU buffers, so the BwAudio geometry components that read them are left out of the acoustic scene. An "
+			"engine asset is not the project's to change: copy the mesh into the project and tick Allow CPU Access on the copy, or give "
+			"the component a Mesh Override that has it."), NotOurs.Num(), *FString::Join(NotOurs, TEXT(", "))));
+	}
+	if (World && Fixed.Num() + Fixable.Num() + NotOurs.Num() == 0)
+	{
+		Out.Add(TEXT("Acoustic geometry: every static mesh the open level's BwAudio geometry reads has Allow CPU Access, or the level has "
+			"none. OK. Levels that are not loaded are not checked: each has the same check under Build > Map Check."));
+	}
 	Out.Add(TEXT("Unreal audio: Unreal has no project setting that turns its own audio off. Launch the game (and every nDisplay node) "
 		"with -nosound, so the bw_audio engine is the only thing that opens an audio device."));
 	if (!UBwaStatics::IsNativeLibraryReady()) Out.Add(TEXT("Engine library: NOT loaded. See the log for the reason. Nothing will start."));
 	return Out;
+}
+
+// ---- FBwaCpuAccess ------------------------------------------------------------------------------
+
+UStaticMesh* FBwaCpuAccess::MeshWithout(const UBwaGeometryComponentBase* Geometry)
+{
+	UStaticMesh* Mesh = Geometry ? Geometry->ResolveMesh() : nullptr;
+	return Mesh && !Mesh->bAllowCPUAccess ? Mesh : nullptr;
+}
+
+bool FBwaCpuAccess::CanFix(const UStaticMesh* Mesh, FString* OutWhyNot)
+{
+	if (!Mesh) return false;
+	const FString Package = Mesh->GetOutermost()->GetName();
+	if (Package.StartsWith(TEXT("/Engine/")))
+	{
+		if (OutWhyNot)
+		{
+			*OutWhyNot = TEXT("It is an engine asset, so the change would be made in the engine install and not in the project. Copy the "
+				"mesh into the project and tick Allow CPU Access on the copy, or assign a Mesh Override that has it.");
+		}
+		return false;
+	}
+	return true;
+}
+
+bool FBwaCpuAccess::Fix(UStaticMesh* Mesh)
+{
+	if (!CanFix(Mesh)) return false;
+	if (Mesh->bAllowCPUAccess) return true;
+	// The steps a tick in the mesh's own Details panel takes. The flag decides how the mesh is
+	// built for a target platform, so PostEditChangeProperty rebuilds it: setting the bit alone
+	// would leave the render data that PreEditChange released.
+	FProperty* Flag = FindFProperty<FProperty>(UStaticMesh::StaticClass(), TEXT("bAllowCPUAccess"));
+	const FScopedTransaction Transaction(LOCTEXT("AllowCpuAccess", "Allow CPU Access"));
+	Mesh->SetFlags(RF_Transactional);       // an asset nobody has opened is not recorded for undo without it
+	Mesh->Modify();
+	Mesh->PreEditChange(Flag);
+	Mesh->bAllowCPUAccess = true;
+	FPropertyChangedEvent Event(Flag, EPropertyChangeType::ValueSet);
+	Mesh->PostEditChangeProperty(Event);
+	Mesh->MarkPackageDirty();
+	UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] ticked Allow CPU Access on '%s'. The asset is not saved yet."), *Mesh->GetPathName());
+	return true;
+}
+
+TArray<UStaticMesh*> FBwaCpuAccess::FindInWorld(const UWorld* World)
+{
+	TArray<UStaticMesh*> Out;
+	if (!World) return Out;
+	for (TActorIterator<AActor> It(World); It; ++It)
+	{
+		TInlineComponentArray<UBwaGeometryComponentBase*> Pieces(*It);
+		for (const UBwaGeometryComponentBase* G : Pieces)
+		{
+			if (UStaticMesh* Mesh = MeshWithout(G)) Out.AddUnique(Mesh);
+		}
+	}
+	return Out;
+}
+
+void FBwaCpuAccess::MapCheck(const UBwaGeometryComponentBase* Geometry)
+{
+	UStaticMesh* Mesh = MeshWithout(Geometry);
+	if (!Mesh) return;
+	FString WhyNot;
+	const bool bCanFix = CanFix(Mesh, &WhyNot);
+	TSharedRef<FTokenizedMessage> Message = FMessageLog("MapCheck").Warning();
+	Message->AddToken(FUObjectToken::Create(Geometry->GetOwner()));
+	Message->AddToken(FTextToken::Create(LOCTEXT("CpuAccessReads", "BwAudio acoustic geometry reads static mesh")));
+	Message->AddToken(FUObjectToken::Create(Mesh));
+	FString Why = TEXT("which does not have Allow CPU Access. A packaged build frees the mesh's CPU buffers, and this piece is then left "
+		"out of the acoustic scene.");
+	if (!bCanFix) Why += TEXT(" ") + WhyNot;
+	Message->AddToken(FTextToken::Create(FText::FromString(Why)));
+	if (bCanFix)
+	{
+		const TWeakObjectPtr<UStaticMesh> Weak(Mesh);
+		Message->AddToken(FActionToken::Create(LOCTEXT("CpuAccessFix", "Allow CPU Access"),
+			LOCTEXT("CpuAccessFixTip", "Tick Allow CPU Access on this static mesh. The asset is left for you to save."),
+			FOnActionTokenExecuted::CreateLambda([Weak]() { if (UStaticMesh* M = Weak.Get()) FBwaCpuAccess::Fix(M); }), true));
+	}
+}
+
+// ---- FBwaSourcePreset ---------------------------------------------------------------------------
+
+int32 FBwaSourcePreset::Apply(const TArray<TWeakObjectPtr<UObject>>& Objects, EBwaSourceKind Kind)
+{
+	// The preset table lives in the engine library. Without it ApplyPreset changes nothing, and a
+	// transaction that changed nothing would still be an entry in the undo history.
+	if (!UBwaStatics::IsNativeLibraryReady())
+	{
+		UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] source presets need the engine library, which is not loaded. The properties were left alone."));
+		return 0;
+	}
+	const FScopedTransaction Transaction(LOCTEXT("ApplySourcePreset", "Apply Source Preset"));
+	int32 Changed = 0;
+	for (const TWeakObjectPtr<UObject>& Object : Objects)
+	{
+		UBwaSourceComponent* Source = Cast<UBwaSourceComponent>(Object.Get());
+		if (!Source) continue;
+		Source->ApplyPreset(Kind);          // records itself for undo, and pushes to a live voice
+		++Changed;
+	}
+	return Changed;
 }
 
 // ---- FBwaEditorChecks ---------------------------------------------------------------------------
@@ -302,7 +445,8 @@ TArray<FString> FBwaEditorChecks::EngineProblems(const ABwaEngine* A)
 			switch (A->GetTrackerStatus())
 			{
 			case EBwaTrackerState::Live: Out.Add(TEXT("LIVE: tracker LIVE. Head pose is arriving and current.")); break;
-			case EBwaTrackerState::NoData: Out.Add(TEXT("LIVE: tracker NO DATA. No frames arriving: check Motive is streaming, the network, and the port.")); break;
+			case EBwaTrackerState::NoData: Out.Add(TEXT("LIVE: tracker NO DATA. No frames arriving: check Motive is streaming, the network, and the port. "
+				"On a machine with several network adapters, set NatNet Local Interface to the address of the one on Motive's network.")); break;
 			case EBwaTrackerState::NoBody: Out.Add(TEXT("LIVE: tracker NO BODY. Frames arrive but the followed rigid body has no pose.")); break;
 			default: Out.Add(TEXT("LIVE: tracker DISCONNECTED. The NatNet connect did not succeed (see the log).")); break;
 			}
@@ -326,6 +470,39 @@ TArray<FString> FBwaEditorChecks::SourceProblems(const UBwaSourceComponent* S)
 	}
 	if (S->HasBegunPlay()) Out.Add(FString::Printf(TEXT("LIVE: playing %s, unoccluded %.2f"), S->IsPlaying() ? TEXT("yes") : TEXT("no"), S->GetOcclusion()));
 	return Out;
+}
+
+TArray<FString> FBwaEditorChecks::GeometryProblems(const UBwaGeometryComponentBase* G)
+{
+	TArray<FString> Out;
+	if (!G) return Out;
+	const UStaticMesh* Mesh = G->ResolveMesh();
+	if (!Mesh)
+	{
+		Out.Add(TEXT("WARNING: no static mesh. Give the owner a static mesh component, or assign a Mesh Override. With neither, this piece adds "
+			"nothing to the acoustic scene."));
+		return Out;
+	}
+	Out.Add(FString::Printf(TEXT("Mesh: %s"), *Mesh->GetPathName()));
+	if (FBwaCpuAccess::MeshWithout(G))
+	{
+		FString WhyNot;
+		const bool bCanFix = FBwaCpuAccess::CanFix(Mesh, &WhyNot);
+		Out.Add(FString::Printf(TEXT("WARNING: this mesh does not have Allow CPU Access. It works in the editor. In a packaged build Unreal "
+			"frees the mesh's CPU buffers, and this piece is then left out of the acoustic scene with a warning in the log. %s"),
+			bCanFix ? TEXT("The button below ticks it on the mesh asset.") : *WhyNot));
+	}
+	return Out;
+}
+
+bool FBwaEditorChecks::BusMeters(const ABwaEngine* Engine, TArray<float>& Out)
+{
+	Out.Reset();
+	if (!Engine || !Engine->IsReady()) return false;
+	Out = Engine->GetBusLevels();
+	// A bar is full at 0 dBFS. A peak past it is the limiter's business, not the meter's.
+	for (float& Level : Out) Level = FMath::Clamp(Level, 0.f, 1.f);
+	return true;
 }
 
 #undef LOCTEXT_NAMESPACE

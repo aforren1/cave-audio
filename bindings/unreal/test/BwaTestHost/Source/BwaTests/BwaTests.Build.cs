@@ -7,7 +7,8 @@ public class BwaTests : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 		PrivateDependencyModuleNames.AddRange(new string[] {
-			"Core", "CoreUObject", "Engine", "UnrealEd", "DeveloperToolSettings", "BwAudio", "BwAudioEditor", "BwAudioLibrary"
+			"Core", "CoreUObject", "Engine", "UnrealEd", "DeveloperToolSettings", "BwAudio", "BwAudioEditor", "BwAudioLibrary",
+			"Slate", "SlateCore", "PropertyEditor"
 		});
 
 		// run_unreal_tests.cmake writes this marker when it stages the nDisplay configuration (the
