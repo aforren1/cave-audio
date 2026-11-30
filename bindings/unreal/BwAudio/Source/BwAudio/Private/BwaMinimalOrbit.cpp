@@ -57,6 +57,7 @@ void ABwaMinimalOrbit::BeginPlay()
 		if (Engine)
 		{
 			Engine->Profile = EBwaProfile::Binaural;
+			Engine->Sink = SpawnedEngineSink;
 			Engine->LayoutFile.Reset();
 			Engine->SetListenerComponent(Head);
 			Engine->FinishSpawning(FTransform::Identity);

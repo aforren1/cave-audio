@@ -117,22 +117,25 @@ UBwaAcousticGeometryComponent::UBwaAcousticGeometryComponent()
 	PrimaryComponentTick.bCanEverTick = false;
 }
 
-void UBwaAcousticGeometryComponent::BeginPlay()
+// Registration, not BeginPlay: a level's components are registered before the world begins play,
+// so a piece that is in the level is in the engine's load-time bake, which runs before any
+// BeginPlay. The editor world has no subsystem, so nothing joins there.
+void UBwaAcousticGeometryComponent::OnRegister()
 {
-	Super::BeginPlay();
+	Super::OnRegister();
 	if (bOccluding) Join();
 }
 
-void UBwaAcousticGeometryComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+void UBwaAcousticGeometryComponent::OnUnregister()
 {
 	Leave();
-	Super::EndPlay(EndPlayReason);
+	Super::OnUnregister();
 }
 
 void UBwaAcousticGeometryComponent::SetOccluding(bool bInOccluding)
 {
 	bOccluding = bInOccluding;
-	if (!HasBegunPlay()) return;
+	if (!IsRegistered()) return;
 	if (bOccluding) Join(); else Leave();
 }
 

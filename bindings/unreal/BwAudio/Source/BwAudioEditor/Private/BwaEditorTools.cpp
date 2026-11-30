@@ -26,6 +26,14 @@ namespace
 		return FString();
 	}
 
+	// Only in the level the editor is showing: a script may build a rig in a world of its own.
+	void SelectInEditor(AActor* Actor)
+	{
+		if (!GEditor || Actor->GetWorld() != GEditor->GetEditorWorldContext().World()) return;
+		GEditor->SelectNone(false, true);
+		GEditor->SelectActor(Actor, true, true);
+	}
+
 	// A level can hold an nDisplay root actor while the companion plugin that understands it is
 	// not enabled. Found by class name, because this module links no nDisplay.
 	AActor* FindNDisplayRootByName(UWorld* World)
@@ -68,7 +76,7 @@ ABwaEngine* FBwaCaveRig::Create(UWorld* World, bool& bOutCreated)
 	{
 		UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] CAVE Rig: there is already a BwAudio Engine ('%s') in this level. One engine per world, "
 			"so nothing was created. The existing one is selected."), *It->GetActorLabel());
-		if (GEditor) GEditor->SelectNone(false, true), GEditor->SelectActor(*It, true, true);
+		SelectInEditor(*It);
 		return *It;
 	}
 
@@ -126,7 +134,7 @@ ABwaEngine* FBwaCaveRig::Create(UWorld* World, bool& bOutCreated)
 		Room->RegisterComponent();
 	}
 
-	if (GEditor) GEditor->SelectNone(false, true), GEditor->SelectActor(Engine, true, true);
+	SelectInEditor(Engine);
 	bOutCreated = true;
 	UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] CAVE Rig created. Next: move 'Room Origin' to the CAVE floor center, on the floor. Its red "
 		"arrow (+X) is the layout's front (+z). If the layout's front is the CAVE's back wall, turn it 180 degrees about Z. The speaker "

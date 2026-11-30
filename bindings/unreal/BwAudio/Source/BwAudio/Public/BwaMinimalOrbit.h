@@ -14,6 +14,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "BwaTypes.h"
 #include "BwaMinimalOrbit.generated.h"
 
 class UBwaPushEmitterComponent;
@@ -39,6 +40,9 @@ public:
 	/** With no BwAudio Engine in the level, spawn one for the demo and be its listener. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio")
 	bool bSpawnEngineIfMissing = true;
+	/** The output policy of the engine the demo spawns. Auto opens the default stereo output. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio")
+	EBwaSink SpawnedEngineSink = EBwaSink::Auto;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "BwAudio")
 	TObjectPtr<UBwaPushEmitterComponent> Emitter;

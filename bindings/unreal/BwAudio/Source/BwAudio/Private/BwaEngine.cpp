@@ -12,7 +12,9 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
+#include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -294,6 +296,12 @@ void ABwaEngine::BringUp()
 		UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] dedicated server: no audio engine."));
 		return;
 	}
+	// An nDisplay node with nothing to tell it its role: every node would open the device.
+	if (!FBwaCluster::GetProvider() && !FBwaCluster::OwnsAudioPredicate && FParse::Param(FCommandLine::Get(), TEXT("dc_cluster")))
+	{
+		UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] this process is an nDisplay cluster node (-dc_cluster), but the BwAudioNDisplay plugin is not "
+			"enabled and no FBwaCluster::OwnsAudioPredicate is set, so EVERY node opens the audio device. Enable BwAudioNDisplay."));
+	}
 	bOwnsAudioDecision = bOwnsAudio && ShouldOwnAudio();
 	if (bOwnsAudioDecision && GActiveEngine.IsValid() && GActiveEngine.Get() != this)
 	{
@@ -455,7 +463,7 @@ void ABwaEngine::BringUp()
 
 	// Feeding the pose from Unreal with nothing to feed it FROM is a silent no-op: the listener
 	// stays at the array centroid and every source is panned for a head that never moves.
-	if (bFeedListener && !Listener && !ListenerOverride.IsValid() && !ListenerExpected() && !bListenerFromPlayerCamera)
+	if (bFeedListener && !IsValid(Listener) && !ListenerOverride.IsValid() && !ListenerExpected() && !bListenerFromPlayerCamera)
 	{
 		UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] Feed Listener is on but there is no listener: no Listener actor, no Listener Tag, and "
 			"Listener From Player Camera is off. The listener will never move from the array centroid. Assign the tracked head, or turn "
@@ -842,9 +850,8 @@ bool ABwaEngine::TryDspTimeFramesForHostTime(int64 SwapHostTimeNs, int64& OutSta
 	OutStartSample = 0;
 	uint64 Cs, Ct;
 	if (SwapHostTimeNs < 0 || !GetClock(Cs, Ct)) return false;
-	// The manual sink's stamps are synthesized from the sample position, so a host time means
-	// nothing against them. Refuse, instead of scheduling against a clock that is not one.
-	if (bwa_get_sink_type(Handle) == BWA_SINK_MANUAL && !FBwaTestSeams::OutputLatencyCheck) return false;
+	// The manual sink's stamps are SYNTHESIZED from the sample position, so once it is pumped this
+	// returns true and the mapping means nothing against a real host time: arithmetic tests only.
 	const uint32 Lat = FBwaTestSeams::OutputLatencyCheck ? FBwaTestSeams::OutputLatencyCheck() : bwa_get_output_latency_frames(Handle);
 	OutStartSample = (int64)UBwaStatics::DspTimeFramesForHostTime(Cs, Ct, (double)GetEngineSampleRate(), (uint64)SwapHostTimeNs, DisplayLatencySeconds, Lat);
 	return true;
@@ -898,7 +905,8 @@ const float* ABwaEngine::RenderBlock(int32 Blocks, uint32* OutChannels, uint32* 
 
 AActor* ABwaEngine::ResolveRoomOriginActor() const
 {
-	if (RoomOrigin) return RoomOrigin;
+	// IsValid, not a null test: a destroyed actor is still a non-null pointer until the next GC.
+	if (IsValid(RoomOrigin)) return RoomOrigin;
 	if (bUseClusterFrame)
 	{
 		if (const IBwaClusterProvider* Provider = FBwaCluster::GetProvider()) return Provider->FindRoomOriginActor(GetWorld());
@@ -1023,7 +1031,7 @@ void ABwaEngine::SetListenerComponent(USceneComponent* Component)
 // same search re-binds it after a toolkit rebuilds its rig.
 void ABwaEngine::ResolveListener(bool bForce)
 {
-	if (ListenerOverride.IsValid() || Listener || BoundListener.IsValid()) { ListenerSearchSince = -1.0; return; }
+	if (ListenerOverride.IsValid() || IsValid(Listener) || BoundListener.IsValid()) { ListenerSearchSince = -1.0; return; }
 	if (!ListenerExpected()) return;
 	const double Now = FPlatformTime::Seconds();
 	if (ListenerSearchSince < 0.0) { ListenerSearchSince = Now; bListenerSearchWarned = false; bForce = true; }
@@ -1075,7 +1083,7 @@ bool ABwaEngine::ReadListenerPose(FVector& OutPos, FQuat& OutRot, FString& OutNa
 		WorldPos = C->GetComponentLocation(); WorldRot = C->GetComponentQuat();
 		OutName = FString::Printf(TEXT("'%s'"), *GetNameSafe(C->GetOwner()));
 	}
-	else if (Listener)
+	else if (IsValid(Listener))
 	{
 		WorldPos = Listener->GetActorLocation(); WorldRot = Listener->GetActorQuat();
 		OutName = FString::Printf(TEXT("'%s'"), *Listener->GetName());
@@ -1155,7 +1163,7 @@ void ABwaEngine::PushExtraListeners()
 	for (int32 i = 0; Sub && i < ExtraListeners.Num() && N < BWA_EXTRA_LIS; ++i)
 	{
 		const AActor* A = ExtraListeners[i];
-		if (!A) continue;
+		if (!IsValid(A)) continue;
 		const FVector P = Sub->GetRoomFrame().Pos(A->GetActorLocation());
 		Buf[N * 3] = (float)P.X; Buf[N * 3 + 1] = (float)P.Y; Buf[N * 3 + 2] = (float)P.Z;
 		++N;

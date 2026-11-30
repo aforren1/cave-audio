@@ -99,7 +99,7 @@ public:
 	FTransform ResolveTransform() const;
 };
 
-/** STATIC acoustic geometry. The engine bakes every one that has begun play into a single mesh:
+/** STATIC acoustic geometry. The engine bakes every registered one into a single mesh:
  *  at start, and once per frame in which any of them appears or disappears. Moving one does
  *  nothing until the next rebuild, and a rebuild is a BVH rebuild: give anything that moves or
  *  toggles often the dynamic component instead. */
@@ -117,8 +117,8 @@ public:
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
 	bool IsOccluding() const { return bOccluding && bInScene; }
 
-	virtual void BeginPlay() override;
-	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void OnRegister() override;
+	virtual void OnUnregister() override;
 
 private:
 	void Join();
