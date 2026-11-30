@@ -46,8 +46,9 @@ struct BWAUDIOEDITOR_API FBwaProjectCheck
 	/** Every finding, one per line. With bFix, the packaging entry is added when missing. With
 	 *  bFixCpuAccess, Allow CPU Access is ticked on every acoustic mesh of World that lacks it and
 	 *  is the project's to change. World is the level to look through for those meshes: null means
-	 *  the level the editor has open. Levels that are not loaded are not looked at. Unreal has no
-	 *  project setting that turns its own audio off, so that one is advice: -nosound. */
+	 *  the level the editor has open. Levels that are not loaded are not looked at. Unreal's own
+	 *  audio is reported, not fixed: the plugin keeps it off in a game process unless the project
+	 *  turned that setting off (UBwaSettings::bTurnOffUnrealAudio). */
 	static TArray<FString> Run(bool bFix, bool bFixCpuAccess = false, UWorld* World = nullptr);
 };
 

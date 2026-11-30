@@ -1168,8 +1168,8 @@ jobs:
           nDisplay project only. Built and tested against **Unreal Engine 5.8**; the release build
           itself does not compile them. (Or take them from git, pinned to this release: add the
           ``unreal`` branch as a submodule under ``Plugins`` and check out ``unreal/$tag``. Like the
-          Unity tag above, that one is made by the last step of the release run.) Launch with
-          ``-nosound``: the engine owns the device. **Do not distribute an Unreal application that
+          Unity tag above, that one is made by the last step of the release run.) The plugin keeps
+          Unreal's own audio device closed in a game process. **Do not distribute an Unreal application that
           contains this DLL**: the GPLv3 and the Unreal Engine EULA cannot both be met for it. Use
           on your own rig is not affected. See the license note in ``BwAudio/README.md``.
 

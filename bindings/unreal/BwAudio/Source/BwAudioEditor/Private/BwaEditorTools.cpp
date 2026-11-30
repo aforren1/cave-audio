@@ -224,8 +224,16 @@ TArray<FString> FBwaProjectCheck::Run(bool bFix, bool bFixCpuAccess, UWorld* Wor
 		Out.Add(TEXT("Acoustic geometry: every static mesh the open level's BwAudio geometry reads has Allow CPU Access, or the level has "
 			"none. OK. Levels that are not loaded are not checked: each has the same check under Build > Map Check."));
 	}
-	Out.Add(TEXT("Unreal audio: Unreal has no project setting that turns its own audio off. Launch the game (and every nDisplay node) "
-		"with -nosound, so the bw_audio engine is the only thing that opens an audio device."));
+	if (GetDefault<UBwaSettings>()->bTurnOffUnrealAudio)
+	{
+		Out.Add(TEXT("Unreal audio: the plugin turns Unreal's own audio off in the game and on every nDisplay node when it loads, so the "
+			"bw_audio engine is the only thing that opens an audio device there. OK. The editor keeps its own audio."));
+	}
+	else
+	{
+		Out.Add(TEXT("Unreal audio: Turn Off Unreal Audio In Game is OFF (Project Settings > Plugins > BwAudio). Unreal then opens its own "
+			"audio device in the game and on every nDisplay node, unless each is launched with -nosound."));
+	}
 	if (!UBwaStatics::IsNativeLibraryReady()) Out.Add(TEXT("Engine library: NOT loaded. See the log for the reason. Nothing will start."));
 	return Out;
 }

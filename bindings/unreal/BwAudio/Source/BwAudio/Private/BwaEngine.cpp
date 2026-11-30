@@ -467,11 +467,16 @@ void ABwaEngine::BringUp()
 			"Feed Listener off to let the engine read NatNet itself."));
 	}
 
-	// Unreal has no project setting that turns its own audio off, only the -nosound switch.
+	// The plugin turns Unreal's audio off in a game process by itself (BwAudioModule.cpp). A
+	// device that is open all the same has one of three causes, and each has a different remedy.
 	if (!InEditor() && GEngine && GEngine->UseSound())
 	{
+		const TCHAR* Why = TEXT("Turn on Project Settings > Plugins > BwAudio > Turn Off Unreal Audio In Game, or launch with -nosound.");
+		if (FParse::Param(FCommandLine::Get(), TEXT("enablesound"))) Why = TEXT("The command line has -enablesound, which asks for it.");
+		else if (FBwaNative::TurnedUnrealAudioOff()) Why = TEXT("The plugin turned it off and something chose an audio module all the same: "
+			"on an editor executable that is Editor Preferences > Audio > Platform Audio API, or -DeterministicAudio. Launch with -nosound.");
 		UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] Unreal's own audio device is open too. It wastes CPU, can contend for the monitor's "
-			"output device, and plays any stray Unreal sound the wrong way. Launch with -nosound."));
+			"output device, and plays any stray Unreal sound the wrong way. %s"), Why);
 	}
 }
 

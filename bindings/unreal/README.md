@@ -37,7 +37,7 @@ can call any `bwa_*` function on `ABwaEngine::GetHandle()`, from the game thread
 | procedural sound waves | `UBwaPushEmitterComponent`: a positional source you feed mono PCM |
 | reverb volumes | the shared reverb bed: Steam Audio reflections, or the FDN reverb |
 | occlusion | `bOcclusion`, ray-traced against the acoustic geometry, or `SetOcclusionManual` |
-| the output device | the engine's own. Launch with `-nosound` so Unreal opens none |
+| the output device | the engine's own. The plugin keeps Unreal's device closed in a game process |
 
 ## Install
 
@@ -165,10 +165,43 @@ line.
 
 ## Turn Unreal's own audio off
 
-Unreal has no project setting for this. Launch the game, and every nDisplay node, with
-**`-nosound`**. Without it Unreal opens its own output device, which wastes CPU and can contend
-for the monitor's headphones. `ABwaEngine` logs a warning at start when Unreal's audio device is
-open in a game process. In the editor it cannot be turned off, and the warning is not logged there.
+The plugin does this for you in every game process: the packaged game, a `-game` launch and each
+nDisplay node. There is nothing to add to a command line.
+
+Unreal has no project setting that keeps its audio device closed, only the `-nosound` switch,
+and Unreal reads that switch before a plugin can load. So the plugin uses another lever: when it
+loads, it points Unreal at an audio backend module that does not exist. Unreal's audio start-up
+then fails, and Unreal continues with no audio device. The log has these lines, and the warning
+among them is expected:
+
+```
+[bw_audio] Unreal's own audio is turned off in this process, ...
+LogAudio: Display: Current AudioMixerModuleName hotfixed to be: TurnedOffByBwAudio
+LogAudio: Warning: Audio Device Manager Initialization Failed!
+```
+
+- **To keep Unreal's audio for one launch**, add `-enablesound` to the command line.
+- **To keep it always**, turn off **Project Settings > Plugins > BwAudio > Turn Off Unreal Audio
+  In Game**. Unreal then opens its own output device, which wastes CPU and can contend for the
+  monitor's headphones, and `ABwaEngine` logs a warning at start.
+- **The editor is not changed**, PIE included. Its audio cannot be turned off, and the warning is
+  not logged there.
+- **`-nosound` still works** and is the stronger switch. Use it if something goes wrong: the
+  plugin does nothing when the command line has it.
+
+Two limits:
+
+- A game started from the editor executable (`UnrealEditor.exe -game`, which is how nDisplay
+  nodes are often launched) obeys **Editor Preferences > Audio > Platform Audio API** before the
+  plugin's choice. If that preference is set on the machine, Unreal's audio stays on, and
+  `ABwaEngine` logs the warning with the cause. Launch that machine with `-nosound`.
+- It is not identical to `-nosound`. Unreal still reports that the application can render audio
+  (`FApp::CanEverRenderAudio`), and only the device is absent. Code that asks that question, and
+  not whether a device exists, can behave differently.
+
+With Unreal's audio off, nothing that plays through Unreal is heard: a `USoundWave`, a Media
+Framework soundtrack, Sequencer audio. Play it through the bw_audio engine, or keep Unreal's
+audio with one of the two ways above.
 
 ## Use
 
@@ -312,7 +345,9 @@ enables it (see [Install](#which-plugin-is-on)). There is nothing else to wire.
   game module's `StartupModule`. It wins over nDisplay. To follow the machine that has the audio
   interface, ask for the device: `UBwaStatics::IsDevicePresent(profile, sink, device)`. A
   Blueprint subclass of the engine can override **Should Own Audio** instead.
-- Launch every node with `-nosound`.
+- No node needs `-nosound`: the plugin turns Unreal's own audio off on each one. See
+  [Turn Unreal's own audio off](#turn-unreals-own-audio-off) for the one case in which a node
+  still needs the switch.
 
 Without the companion plugin a cluster node cannot know its role, and every node would open the
 device. `ABwaEngine` logs an error in that case (`-dc_cluster` on the command line and nothing to
@@ -465,13 +500,18 @@ Without `BWA_UNREAL_ROOT` the tests are not registered. Two entries:
   added, then a real two-node nDisplay cluster launched headless on this machine. The primary
   must own audio, and the secondary must be inert. Each node must log exactly one
   `registration:` line, with the nDisplay root actor as the Room Origin. The probe's level holds
-  no root actor, so nDisplay spawns it after `BeginPlay`: the late case.
+  no root actor, so nDisplay spawns it after `BeginPlay`: the late case. The two nodes are
+  launched without `-nosound`, and each log must show that the plugin turned Unreal's audio off
+  and that Unreal's audio start-up then failed. `-DPROBE_EXTRA_ARGS=-DeterministicAudio` is the
+  way to see that check fail: it makes Unreal take its offline renderer whatever the plugin set.
 
 `test/run_unreal_tests.cmake` stages the project, builds it, runs `UnrealEditor-Cmd` with
 `-NullRHI -nosound`, and judges the run from the automation report with a floor on the test
-count. `-DPACKAGE=ON` also cooks and stages the game and runs the staged executable, to check that
-the DLL, a loose layout and a loose clip are found there. `-DPLUGINS_FROM=<dir>` takes the two
-plugin folders from another place than this repository: see [Distribution](#distribution).
+count. The automation run is an editor process, where the plugin leaves Unreal's audio alone, so
+the runner passes the switch. `-DPACKAGE=ON` also cooks and stages the game and runs the staged
+executable without `-nosound`, to check that the DLL, a loose layout and a loose clip are found
+there and that Unreal's audio stays off. `-DPLUGINS_FROM=<dir>` takes the two plugin folders from
+another place than this repository: see [Distribution](#distribution).
 
 A launch that runs into its timeout fails the run, and it is stopped together with the editor
 behind it. CMake stops only the `cmd.exe` it started, so `test/stop_scratch_processes.ps1` stops
@@ -512,7 +552,7 @@ are the last configuration built and can be Debug. The script:
 To check that the zip is complete, run the suite against the staged tree and not the repository:
 
 ```
-cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo> -DPROJECT_DIR=<scratch> -DMIN_TESTS=69 -DPLUGINS_FROM=<repo>/build/unreal/plugins -P bindings/unreal/test/run_unreal_tests.cmake
+cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo> -DPROJECT_DIR=<scratch> -DMIN_TESTS=70 -DPLUGINS_FROM=<repo>/build/unreal/plugins -P bindings/unreal/test/run_unreal_tests.cmake
 ```
 
 CI packs the zip on every run and attaches it to the release on a tag. On a tag it also pushes the

@@ -24,6 +24,16 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Files")
 	FString ContentSubfolder = TEXT("BwAudio");
 
+	/** Keep Unreal's own audio device closed in game processes: the packaged game, a -game launch
+	 *  and every nDisplay node. Unreal has no setting for that, only the -nosound switch, so the
+	 *  plugin makes Unreal's audio start-up fail when it loads (the log then has the warning
+	 *  "Audio Device Manager Initialization Failed!"). The bw_audio engine is then the only thing
+	 *  that opens an audio device. Never in the editor, PIE included: the editor keeps its audio.
+	 *  To keep Unreal's audio for one launch, add -enablesound to the command line. The change
+	 *  takes effect at the next launch. */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Audio", meta = (DisplayName = "Turn Off Unreal Audio In Game", ConfigRestartRequired = true))
+	bool bTurnOffUnrealAudio = true;
+
 	virtual FName GetCategoryName() const override { return TEXT("Plugins"); }
 };
 

@@ -24,6 +24,32 @@ bool FBwaNativeLoads::RunTest(const FString&)
 	return true;
 }
 
+// The decision to turn Unreal's own audio off, asked for every case. The effect on a real process
+// is the runner's to check (the cluster probe and the packaged game are launched without
+// -nosound): this process is an editor, where the plugin must leave Unreal's audio alone.
+BWA_TEST(FBwaUnrealAudioDecision, "Native.UnrealAudioIsTurnedOffInGameProcessesOnly")
+bool FBwaUnrealAudioDecision::RunTest(const FString&)
+{
+	TestTrue(TEXT("a game process with a plain command line"), FBwaNative::WantsUnrealAudioOff(false, false, TEXT("Project.uproject -game -log"), true));
+	TestTrue(TEXT("an empty command line"), FBwaNative::WantsUnrealAudioOff(false, false, TEXT(""), true));
+	TestFalse(TEXT("never the editor"), FBwaNative::WantsUnrealAudioOff(true, false, TEXT("Project.uproject"), true));
+	TestFalse(TEXT("not a commandlet"), FBwaNative::WantsUnrealAudioOff(false, true, TEXT("Project.uproject -run=cook"), true));
+	TestFalse(TEXT("the setting turns it off"), FBwaNative::WantsUnrealAudioOff(false, false, TEXT("Project.uproject -game"), false));
+	TestFalse(TEXT("-nosound has done it already"), FBwaNative::WantsUnrealAudioOff(false, false, TEXT("Project.uproject -game -NoSound"), true));
+	TestFalse(TEXT("-enablesound wins"), FBwaNative::WantsUnrealAudioOff(false, false, TEXT("Project.uproject -game -enablesound"), true));
+	// A switch that only starts with the same letters is another switch.
+	TestTrue(TEXT("-nosoundcues is not -nosound"), FBwaNative::WantsUnrealAudioOff(false, false, TEXT("Project.uproject -game -nosoundcues"), true));
+	TestTrue(TEXT("the setting is on by default"), GetDefault<UBwaSettings>()->bTurnOffUnrealAudio);
+
+	// The lever itself. An engine version without this console variable cannot be turned off this
+	// way, and the plugin then only warns: find that out here and not on the rig.
+	IConsoleVariable* Module = IConsoleManager::Get().FindConsoleVariable(TEXT("au.AudioMixerModuleName"));
+	if (!TestNotNull(TEXT("Unreal has the console variable the plugin sets"), Module)) return false;
+	TestFalse(TEXT("this editor process was left alone"), FBwaNative::TurnedUnrealAudioOff());
+	TestTrue(TEXT("and its audio module is the configured one"), Module->GetString().IsEmpty());
+	return true;
+}
+
 // The level's own engine comes up before any actor's BeginPlay, so a component that was in the
 // level from the start finds it running, whatever order the actors begin in.
 BWA_TEST(FBwaLevelEngineFirst, "StartOrder.LevelEngineIsUpBeforeAnyBeginPlay")

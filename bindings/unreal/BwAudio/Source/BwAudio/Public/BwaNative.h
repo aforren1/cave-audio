@@ -32,6 +32,16 @@ struct BWAUDIO_API FBwaNative
 	/** bwa_last_error as text, "none given" when the engine has nothing to say. */
 	static FString LastError(bwa_engine* Engine);
 
+	/** Whether the plugin should turn Unreal's own audio off in a process with this command line.
+	 *  Not in the editor or a commandlet, not when the project turned the setting off, not when
+	 *  -nosound has done it already, and not against -enablesound, which asks for Unreal's audio.
+	 *  Pure, so a test can ask every case. */
+	static bool WantsUnrealAudioOff(bool bIsEditor, bool bIsCommandlet, const TCHAR* CommandLine, bool bSettingOn);
+
+	/** The plugin turned Unreal's own audio off in this process when it loaded
+	 *  (UBwaSettings::bTurnOffUnrealAudio, BwAudioModule.cpp). */
+	static bool TurnedUnrealAudioOff();
+
 	static FString VersionString(uint32 Version)
 	{
 		return FString::Printf(TEXT("%u.%u.%u"), (Version >> 16) & 0xff, (Version >> 8) & 0xff, Version & 0xff);

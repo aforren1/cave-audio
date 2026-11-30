@@ -711,7 +711,26 @@ bindings/
                        behind (matched by image name AND the scratch folder on the command line, so no
                        other Unreal process can match) (the suite pumps the MANUAL sink itself, so it is
                        lockstep, not wall-clock; -DNDISPLAY=ON adds a real two-node cluster probe). Raw audio files live
-                       in Content/BwAudio and must be staged NonUFS for a packaged build.
+                       in Content/BwAudio and must be staged NonUFS for a packaged build. UNREAL'S OWN
+                       AUDIO: there is no project setting for "no audio device", only -nosound, and a
+                       plugin CANNOT add that switch. Unreal reads it when it pre-initializes the
+                       audio device manager at EDelayedRegisterRunPhase::IniSystemReady
+                       (AudioDeviceManager.cpp), one step BEFORE the EarliestPossible plugin modules
+                       load. Appending -nosound from StartupModule was tried (2026-11-30): the plugin
+                       logged it and Unreal opened its device anyway. What works: the BwAudio module
+                       (PreDefault, ahead of UEngine::Init) sets the console variable
+                       au.AudioMixerModuleName to a name that is no module, in a game process only
+                       (never the editor or a commandlet; -enablesound or
+                       UBwaSettings::bTurnOffUnrealAudio=false keeps Unreal's audio). Unreal's audio
+                       init then FAILS on purpose ("Audio Device Manager Initialization Failed!", a
+                       warning on every launch) and it runs with no device manager. Not identical to
+                       -nosound: FApp::CanEverRenderAudio() stays true. On an editor executable with
+                       -game, the Platform Audio API editor preference overrides the variable. The
+                       cluster probe and the packaged game are launched WITHOUT -nosound and must
+                       log both lines; -DPROBE_EXTRA_ARGS=-DeterministicAudio turns that check red.
+                       Do not move the module to a later loading phase. The ini route (a blank
+                       [Audio] AudioMixerModuleName) also silences the editor and can be SAVED from
+                       memory, and UE4's AudioDeviceModuleName is not read in 5.8.
                        DISTRIBUTION: tools/unreal/pack.ps1 stages both plugins as SOURCE plus the
                        Windows engine into build/unreal/plugins and zips them (bw_audio-unreal-<ver>.zip,
                        unzip into Plugins/); a tag also publishes that stage to the `unreal` branch,

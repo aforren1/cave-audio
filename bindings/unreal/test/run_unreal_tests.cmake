@@ -2,7 +2,7 @@
 #
 #   cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo root> -DPROJECT_DIR=<scratch> -DMIN_TESTS=<n>
 #         [-DNDISPLAY=ON] [-DCLUSTER_PROBE=OFF] [-DPACKAGE=ON] [-DPLUGINS_FROM=<dir>]
-#         [-DAUTOMATION_TIMEOUT=<s>] [-DCLUSTER_TIMEOUT=<s>]
+#         [-DAUTOMATION_TIMEOUT=<s>] [-DCLUSTER_TIMEOUT=<s>] [-DPROBE_EXTRA_ARGS=<switch>]
 #         -P run_unreal_tests.cmake
 #
 # A launch that runs into its timeout is stopped WITH the editor behind it: see
@@ -342,6 +342,35 @@ function(bwa_check_registration who log tail)
   endif()
 endfunction()
 
+# A game process is launched here WITHOUT -nosound, as a user launches one. The plugin must have
+# turned Unreal's own audio off itself (UBwaSettings::bTurnOffUnrealAudio, BwAudioModule.cpp),
+# and in time. Both lines are required: the plugin's own says it acted, and Unreal's says its audio
+# start-up then failed, which is the intended outcome. Unreal's "Initialized" line, or the
+# plugin's own warning that a device is open, is the opposite one. This check is what notices an
+# Unreal version that reads the audio module name earlier, or no longer has the console variable.
+#
+# PROBE_EXTRA_ARGS adds switches to the probe launches. It exists to see this check fail:
+# -DPROBE_EXTRA_ARGS=-DeterministicAudio makes Unreal take its offline renderer whatever the
+# plugin set, so its audio comes up (with no hardware device) and the run must go red.
+function(bwa_check_unreal_audio_off who log)
+  set(acted "")
+  set(off "")
+  set(on "")
+  if(EXISTS "${log}")
+    file(STRINGS "${log}" acted REGEX "\\[bw_audio\\] Unreal's own audio is turned off in this process")
+    file(STRINGS "${log}" off REGEX "Audio Device Manager Initialization Failed!")
+    file(STRINGS "${log}" on REGEX "Audio Device Manager Initialized|Unreal's own audio device is open too")
+  endif()
+  if(acted STREQUAL "" OR off STREQUAL "" OR NOT on STREQUAL "")
+    string(REPLACE ";" "\n  " shown "${acted};${off};${on}")
+    message(FATAL_ERROR "run_unreal_tests: ${who} was launched without -nosound, and the plugin did not keep Unreal's own audio "
+                        "off. See ${log}\n  ${shown}")
+  endif()
+endfunction()
+if(NOT DEFINED PROBE_EXTRA_ARGS)
+  set(PROBE_EXTRA_ARGS "")
+endif()
+
 # ---- 5. a real nDisplay cluster, two nodes on this machine --------------------------------------
 if(NDISPLAY AND CLUSTER_PROBE)
   # The configuration is the engine's own single-node example with a second node added. Nothing
@@ -367,7 +396,7 @@ if(NDISPLAY AND CLUSTER_PROBE)
   foreach(n ${primary} BwaSecondary)
     file(REMOVE "${PROJECT_DIR}/cluster-${n}.log")
     file(TO_NATIVE_PATH "${PROJECT_DIR}/cluster-${n}.log" nlog)
-    file(WRITE "${PROJECT_DIR}/cluster-${n}.cmd" "@echo off\r\n\"${exe}\" \"${UPROJECT_NATIVE}\" /Engine/Maps/Entry -game -dc_cluster -dc_cfg=\"${CFG_NATIVE}\" -dc_node=${n} -BwaProbe -BwaProbeLinger=25 -nosound -RenderOffscreen -unattended -nosplash -nopause -abslog=\"${nlog}\" ${engine_ini}\r\n")
+    file(WRITE "${PROJECT_DIR}/cluster-${n}.cmd" "@echo off\r\n\"${exe}\" \"${UPROJECT_NATIVE}\" /Engine/Maps/Entry -game -dc_cluster -dc_cfg=\"${CFG_NATIVE}\" -dc_node=${n} -BwaProbe -BwaProbeLinger=25 ${PROBE_EXTRA_ARGS} -RenderOffscreen -unattended -nosplash -nopause -abslog=\"${nlog}\" ${engine_ini}\r\n")
     file(TO_NATIVE_PATH "${PROJECT_DIR}/cluster-${n}.cmd" nbat)
     list(APPEND cmds COMMAND cmd /c "${nbat}")
   endforeach()
@@ -393,7 +422,10 @@ if(NDISPLAY AND CLUSTER_PROBE)
   # line that corrects the first, is a registration made from a guess.
   bwa_check_registration("the PRIMARY node" "${PROJECT_DIR}/cluster-${primary}.log" "; listener 'DisplayClusterRootActor")
   bwa_check_registration("the SECONDARY node" "${PROJECT_DIR}/cluster-BwaSecondary.log" "; no listener is fed on this node")
-  message(STATUS "run_unreal_tests: the cluster probe passed: one owner, one inert node, both on the stage's frame, one registration line each")
+  bwa_check_unreal_audio_off("the PRIMARY node" "${PROJECT_DIR}/cluster-${primary}.log")
+  bwa_check_unreal_audio_off("the SECONDARY node" "${PROJECT_DIR}/cluster-BwaSecondary.log")
+  message(STATUS "run_unreal_tests: the cluster probe passed: one owner, one inert node, both on the stage's frame, one registration "
+                 "line each, and no Unreal audio device although neither was launched with -nosound")
 endif()
 
 # ---- 6. a packaged build -----------------------------------------------------------------------
@@ -424,10 +456,12 @@ if(PACKAGE)
   endforeach()
   file(REMOVE "${PROJECT_DIR}/packaged.log")
   file(TO_NATIVE_PATH "${PROJECT_DIR}/packaged.log" plog)
-  execute_process(COMMAND "${GAME}" -BwaProbe -nosound -NullRHI -unattended -nosplash "-abslog=${plog}"
+  # No -nosound here either: the plugin turns Unreal's audio off, and the check below requires it.
+  execute_process(COMMAND "${GAME}" -BwaProbe ${PROBE_EXTRA_ARGS} -NullRHI -unattended -nosplash "-abslog=${plog}"
                   RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET TIMEOUT 300)
   # The staged executable is a bootstrap that starts the game under Binaries/Win64.
   bwa_after_launch("the packaged game" 300 "${rc}" "${PROJECT_DIR}/packaged.log")
+  bwa_check_unreal_audio_off("the packaged game" "${PROJECT_DIR}/packaged.log")
   bwa_probe_line("${PROJECT_DIR}/packaged.log" g)
   message(STATUS "run_unreal_tests: packaged: ${g}")
   if(NOT g MATCHES "decided=1 owns=1 ready=1 fallback=0 backend=null channels=4 playing=1")
