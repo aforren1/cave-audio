@@ -270,7 +270,7 @@ bool FBwaFallbackSilentEndings::RunTest(const FString&)
 BWA_TEST(FBwaFallbackPrimaryPresent, "Fallback.PresentPrimaryIsNeverReplaced")
 bool FBwaFallbackPrimaryPresent::RunTest(const FString&)
 {
-	AddExpectedError(TEXT("did not load"), EAutomationExpectedErrorFlags::Contains, 2);
+	AddExpectedError(TEXT("cannot run this session"), EAutomationExpectedErrorFlags::Contains, 2);
 	AddExpectedError(TEXT("bwa_start failed"), EAutomationExpectedErrorFlags::Contains, 2);
 	FLogCapture Log;
 	{
@@ -288,7 +288,34 @@ bool FBwaFallbackPrimaryPresent::RunTest(const FString&)
 		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { RigPrimary(X); X.Machine.LayoutFile = NoLayout; Fallback(X, EBwaFallbackProfile::CaveSim); });
 		TestTrue(TEXT("a failed fallback is not in use"), E->IsDecided() && !E->IsReady() && !E->IsUsingFallback() && E->GetActiveProfile() == EBwaProfile::Cave);
 	}
-	TestEqual(TEXT("the layout error names the file"), Log.Count(TEXT("bwa_test_no_such_layout.json' did not load")), 2);
+	TestEqual(TEXT("the layout error names the file"), Log.Count(TEXT("bwa_test_no_such_layout.json' cannot run this session")), 2);
+	return true;
+}
+
+// bwa_start refuses a session for a second layout reason: Bed Decoder = Layout on a layout that
+// has no bed_decode block. The file loaded then, or there is no file, so the message must not
+// say that it did not load, and it must offer the fix that applies.
+BWA_TEST(FBwaLayoutErrorCause, "Lifecycle.LayoutErrorNamesTheRealCause")
+bool FBwaLayoutErrorCause::RunTest(const FString&)
+{
+	AddExpectedError(TEXT("cannot run this session"), EAutomationExpectedErrorFlags::Contains, 2);
+	AddExpectedError(TEXT("bwa_start failed"), EAutomationExpectedErrorFlags::Contains, 2);
+	FLogCapture Log;
+	{
+		FWorld W;       // a file that loads, without the block the decoder needs
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.Machine.LayoutFile = Layout4; X.BedDecoder = EBwaBedDecoder::Layout; });
+		TestTrue(TEXT("refused"), E->IsDecided() && !E->IsReady());
+		TestEqual(TEXT("the message names the file"), Log.Count(TEXT("bwa_test_layout4.json' cannot run this session")), 1);
+		TestEqual(TEXT("and offers the other decoder"), Log.Count(TEXT("Fix the file, or clear Layout File to run the built-in default speaker grid deliberately, or pick another Bed Decoder.")), 1);
+	}
+	{
+		FWorld W;       // no file: the default grid has no such block either
+		ABwaEngine* E = W.SpawnEngine([](ABwaEngine& X) { X.BedDecoder = EBwaBedDecoder::Layout; });
+		TestTrue(TEXT("refused"), E->IsDecided() && !E->IsReady());
+		TestEqual(TEXT("the message names the default grid, and not a file"), Log.Count(TEXT("the built-in default speaker grid cannot run this session")), 1);
+		TestEqual(TEXT("and what to set"), Log.Count(TEXT("Set a Layout File that has a bed_decode block, or pick another Bed Decoder.")), 1);
+	}
+	TestEqual(TEXT("neither says that a file did not load"), Log.Count(TEXT("' did not load")), 0);
 	return true;
 }
 
@@ -717,6 +744,51 @@ bool FBwaRoomBoxAndMaterials::RunTest(const FString&)
 	E->MasterGain = 0.5f; E->Panner = EBwaPanner::Vbap;
 	E->ApplyLiveSettings();
 	TestTrue(TEXT("ApplyLiveSettings pushes edited properties"), E->GetEngineTuning(T) && T.panner == BWA_PAN_VBAP);
+	return true;
+}
+
+// The room box and the Acoustic Geometry are two parts of the engine's scene. The binding pushes
+// each by itself: the box once at start, the geometry whenever it changes. Neither takes the
+// other out, and the box's walls are not in the geometry mesh a second time.
+BWA_TEST(FBwaRoomBoxWithGeometry, "Geometry.RoomBoxAndStaticGeometryShareTheScene")
+bool FBwaRoomBoxWithGeometry::RunTest(const FString&)
+{
+	FLogCapture Log;
+	FWorld W(false);
+	AActor* Head = W.SpawnActor(FVector(0, 0, 150));
+	ABwaEngine* E = W.SpawnEngine([&](ABwaEngine& X) { X.Listener = Head; X.bEnableRoomBox = true; X.RoomSizeMeters = FVector(10.0, 3.0, 10.0); });
+	W.BeginPlay();
+	W.Run(2);
+	TestTrue(TEXT("a box by itself starts"), E->IsReady());
+	TestEqual(TEXT("the box is not Acoustic Geometry: no mesh is pushed for it"), Log.Count(TEXT("[bw_audio] acoustic scene: ")), 0);
+
+	// A source 3 m ahead, both inside the box.
+	UBwaEmitterComponent* Em = W.AddComponent<UBwaEmitterComponent>(W.SpawnActor(FVector(300, 0, 150)), [](UBwaEmitterComponent& C) { C.Clip = Long; C.bOcclusion = true; C.bEarlyReflections = true; });
+	W.Run(5);
+	TestTrue(TEXT("inside the box the path is clear: its walls do not stand between the two"), W.WaitUntil([&]() { return Em->GetOcclusion() > 0.9f; }, 2.0));
+	AStaticMeshActor* Wall = SpawnCube(W, FVector(150, 0, 150), FVector(0.2, 4, 4));
+	UBwaAcousticGeometryComponent* WallGeo = W.AddComponent<UBwaAcousticGeometryComponent>(Wall);
+	W.Run(2);
+	// One cube is 48 triangles. With the box's 12 in the same mesh this would read 60.
+	TestEqual(TEXT("the mesh is the geometry alone"), Log.Count(TEXT("[bw_audio] acoustic scene: 54 verts, 48 tris of Acoustic Geometry, beside the room box")), 1);
+	const bool bOccluded = W.WaitUntil([&]() { return Em->GetOcclusion() < 0.5f; }, 4.0);
+	if (!bOccluded) AddWarning(TEXT("occlusion never dropped: this engine build has no Steam Audio, or its sim did not run. The asserts below are skipped."));
+	else
+	{
+		// The last piece goes: the binding clears the geometry mesh. The box must outlive that.
+		WallGeo->SetOccluding(false);
+		TestTrue(TEXT("with the wall out, the path is clear"), W.WaitUntil([&]() { return Em->GetOcclusion() > 0.9f; }, 4.0));
+		bwa_source_desc D;
+		TestTrue(TEXT("and the early reflections still have their room"), Em->GetEngineDesc(D) && D.early_reflections);
+		// And the other way: the room goes, the geometry stays.
+		WallGeo->SetOccluding(true);
+		TestTrue(TEXT("the wall is back"), W.WaitUntil([&]() { return Em->GetOcclusion() < 0.5f; }, 4.0));
+		E->SceneClearRoom();
+		W.Run(5);
+		FPlatformProcess::Sleep(0.3f);
+		W.Run(2);
+		TestTrue(TEXT("clearing the room leaves the geometry in the scene"), E->IsReady() && Em->GetOcclusion() < 0.5f);
+	}
 	return true;
 }
 

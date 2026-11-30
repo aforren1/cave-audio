@@ -364,7 +364,7 @@ void UBwaSourceComponent::PostEditChangeProperty(FPropertyChangedEvent& Property
 
 uint32 UBwaEmitterComponent::CreateSource(bwa_engine* InEng) { return bwa_source_create(InEng); }
 
-void UBwaEmitterComponent::ResetPlaybackState() { bWasPlaying = false; bEndFired = false; Pending = 0; }
+void UBwaEmitterComponent::ResetPlaybackState() { Pending = 0; }
 
 void UBwaEmitterComponent::WriteDesc(bwa_source_desc& D) const { Super::WriteDesc(D); D.pitch = Pitch; }
 void UBwaEmitterComponent::ReadDesc(const bwa_source_desc& D) { Super::ReadDesc(D); Pitch = D.pitch; }
@@ -377,13 +377,6 @@ void UBwaEmitterComponent::OnSourceReady()
 	if (bWasPaused) SetPaused(true);
 }
 
-void UBwaEmitterComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
-{
-	bWasPlaying = false;
-	bEndFired = false;
-	Super::EndPlay(EndPlayReason);
-}
-
 void UBwaEmitterComponent::FrameSync()
 {
 	if (!Exists()) return;
@@ -393,13 +386,7 @@ void UBwaEmitterComponent::FrameSync()
 	if (Pending != 0)
 	{
 		FString Error;
-		if (Owner->IsSoundReady(Pending, Error))
-		{
-			// This probe is a pump point: it adopted the decode and released the held play into
-			// the engine, so this is the moment the play BINDS.
-			Pending = 0;
-			bEndFired = false;
-		}
+		if (Owner->IsSoundReady(Pending, Error)) Pending = 0;
 		else if (!Error.IsEmpty())
 		{
 			UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] async load failed on %s, the source stays silent: %s"), *GetNameSafe(GetOwner()), *Error);
@@ -408,31 +395,11 @@ void UBwaEmitterComponent::FrameSync()
 	}
 }
 
-void UBwaEmitterComponent::NotifyEnded()
-{
-	// The halt fallback runs a hair earlier in the frame than the event describing the same end
-	// can be drained, so ONE end can reach both feeds. Whichever reports first wins; this latch
-	// eats the straggler.
-	if (bEndFired) { bEndFired = false; return; }
-	bWasPlaying = false;
-	OnFinished.Broadcast();
-}
+// The engine reported this source's voice as ended, whether it ran out or a stop landed. Once per
+// play, so there is nothing here to de-duplicate.
+void UBwaEmitterComponent::NotifyEnded() { OnFinished.Broadcast(); }
 
-void UBwaEmitterComponent::NotifyLooped()
-{
-	// No latch: a wrap is not an end, and the voice is still playing.
-	OnLoop.Broadcast();
-}
-
-void UBwaEmitterComponent::PostCommit()
-{
-	if (!Exists()) return;
-	// The explicit-halt fallback. Reading AFTER the drain keeps a natural end from being reported
-	// twice: NotifyEnded has already cleared bWasPlaying by the time this runs.
-	const bool bNow = bwa_source_is_playing(Eng(), Src);
-	if (bNow) bWasPlaying = true;
-	else if (bWasPlaying) { bWasPlaying = false; bEndFired = true; OnFinished.Broadcast(); }
-}
+void UBwaEmitterComponent::NotifyLooped() { OnLoop.Broadcast(); }
 
 // The clip handle for a play: async when opted in. bOutHeld is true when the handle is not
 // playable YET, which is fine for the play calls (the engine holds them) and refused by Queue
@@ -455,7 +422,6 @@ uint32 UBwaEmitterComponent::Resolve(const FString& ClipOverride, bool& bOutHeld
 void UBwaEmitterComponent::AfterPlay(uint32 Snd, bool bHeld)
 {
 	bPaused = false;                    // a play restarts un-paused
-	if (!bHeld) bEndFired = false;      // only a play that BINDS voids the previous end's suppression
 	Pending = bHeld ? Snd : 0;          // a READY play supersedes a still-pending earlier one
 }
 
@@ -603,17 +569,4 @@ int32 UBwaPushEmitterComponent::GetPushSpace() const { return Exists() ? (int32)
 
 void UBwaPushEmitterComponent::PushEnd() { if (Exists()) bwa_source_push_end(Eng(), Src); }
 
-void UBwaPushEmitterComponent::NotifyEnded()
-{
-	if (bEndFired) { bEndFired = false; return; }
-	bWasPlaying = false;
-	OnFinished.Broadcast();
-}
-
-void UBwaPushEmitterComponent::PostCommit()
-{
-	if (!Exists()) return;
-	const bool bNow = bwa_source_is_playing(Eng(), Src);
-	if (bNow) bWasPlaying = true;
-	else if (bWasPlaying) { bWasPlaying = false; bEndFired = true; OnFinished.Broadcast(); }
-}
+void UBwaPushEmitterComponent::NotifyEnded() { OnFinished.Broadcast(); }

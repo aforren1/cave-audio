@@ -50,7 +50,9 @@ bool FBwaSubFrameFinished::RunTest(const FString&)
 	return true;
 }
 
-BWA_TEST(FBwaNaturalEnd, "Completion.NaturalEndFiresOnceWithBothFeedsArmed")
+// The voice is SEEN playing for two frames first, where an is-playing edge detector would arm if
+// one came back. Then the clip ends with the pump off. One frame, exactly one callback.
+BWA_TEST(FBwaNaturalEnd, "Completion.NaturalEndSeenPlayingFiresOnce")
 bool FBwaNaturalEnd::RunTest(const FString&)
 {
 	FWorld W;
@@ -60,18 +62,59 @@ bool FBwaNaturalEnd::RunTest(const FString&)
 	Bind(Em->OnFinished, Finished);
 	Em->Play();
 	TestTrue(TEXT("an enqueued play reads as playing at once"), Em->IsPlaying());
-	W.Run(2);                           // the halt fallback has now seen it playing
+	W.Run(2);
 	W.Render(60);                       // 48 blocks of clip: it ends with the pump off
 	TestEqual(TEXT("not yet"), Finished, 0);
 	W.Tick(1);
-	TestEqual(TEXT("the event and the edge describe one end"), Finished, 1);
+	TestEqual(TEXT("one end, one event"), Finished, 1);
 	W.Run(20);
 	TestEqual(TEXT("once"), Finished, 1);
 	return true;
 }
 
-BWA_TEST(FBwaExplicitStop, "Completion.ExplicitStopFiresFinishedAndTheLatchDoesNotEatTheNextEnd")
+// The engine reports an explicit stop through the same event as a natural end, once its fade
+// lands. A stop's report must not cost the next play its own.
+BWA_TEST(FBwaExplicitStop, "Completion.ExplicitStopFiresFinishedOnceAndTheNextEndArrives")
 bool FBwaExplicitStop::RunTest(const FString&)
+{
+	FWorld W;
+	ABwaEngine* E = W.SpawnEngine();
+	UBwaEmitterComponent* Em = W.Emitter(Long, false);
+	int32 Finished = 0;
+	Bind(Em->OnFinished, Finished);
+	Em->Play();
+	W.Run(2);
+	TestEqual(TEXT("still playing"), Finished, 0);
+	Em->Stop();
+	W.Run(10);
+	TestEqual(TEXT("the stop is reported"), Finished, 1);
+	W.Run(20);
+	TestEqual(TEXT("once"), Finished, 1);
+	Em->Clip = SubFrame;
+	Em->Play();
+	W.Render(8);
+	W.Tick(1);
+	TestEqual(TEXT("the next end still arrives"), Finished, 2);
+
+	// A looping voice ends only when it is stopped, and then it reports too. A group stop is a stop.
+	UBwaEmitterComponent* Loop = W.Emitter(Short, true);
+	int32 LoopFinished = 0;
+	Bind(Loop->OnFinished, LoopFinished);
+	Loop->Play();
+	W.Run(3);
+	TestTrue(TEXT("the loop plays"), Loop->IsPlaying() && LoopFinished == 0);
+	E->StopAll();
+	W.Run(10);
+	TestEqual(TEXT("a stopped loop reports"), LoopFinished, 1);
+	W.Run(20);
+	TestTrue(TEXT("once, and the stopped emitter is not reported again"), LoopFinished == 1 && Finished == 2);
+	return true;
+}
+
+// The stop's report is the ENGINE's event and not an is-playing read. The stop lands with the pump
+// off, so no frame ever sees the voice go quiet, and one frame must still deliver it, once.
+BWA_TEST(FBwaStopWithPumpOff, "Completion.StopWithThePumpOffFiresOnceFromTheEvent")
+bool FBwaStopWithPumpOff::RunTest(const FString&)
 {
 	FWorld W;
 	W.SpawnEngine();
@@ -80,49 +123,27 @@ bool FBwaExplicitStop::RunTest(const FString&)
 	Bind(Em->OnFinished, Finished);
 	Em->Play();
 	W.Run(2);
-	TestEqual(TEXT("still playing"), Finished, 0);
-	Em->Stop();                         // a halt posts no event: the is-playing edge reports it
-	W.Run(10);
-	TestEqual(TEXT("the stop is reported"), Finished, 1);
+	TestTrue(TEXT("mid-clip"), Em->IsPlaying() && Finished == 0);
+	Em->Stop();
+	W.Render(8);                        // far past the one-block fade, and nobody reading
+	TestEqual(TEXT("nothing fires without a frame"), Finished, 0);
+	TestFalse(TEXT("and the voice is already quiet"), Em->IsPlaying());
+	W.Tick(1);
+	TestEqual(TEXT("the one frame reports it"), Finished, 1);
 	W.Run(20);
 	TestEqual(TEXT("once"), Finished, 1);
-	// The latch that kept that end from reporting twice must not swallow the next one.
-	Em->Clip = SubFrame;
-	Em->Play();
-	W.Render(8);
-	W.Tick(1);
-	TestEqual(TEXT("the next end still arrives"), Finished, 2);
-	return true;
-}
 
-// The race the duplicate-end latch exists for, staged on purpose. With a real audio thread a voice
-// can end AFTER the frame's event drain and BEFORE the same frame's is-playing read. The edge
-// then reports the end first, and the engine's event for that same end arrives one frame later.
-// The latch must swallow it, and must not swallow the end after that.
-BWA_TEST(FBwaEndInTheRaceWindow, "Completion.EndBetweenTheDrainAndTheEdgeFiresOnce")
-bool FBwaEndInTheRaceWindow::RunTest(const FString&)
-{
-	FWorld W;
-	ABwaEngine* E = W.SpawnEngine();
-	UBwaEmitterComponent* Em = W.Emitter(Short, false);
-	int32 Finished = 0;
-	Bind(Em->OnFinished, Finished);
+	// A play issued before the stopped play's report is drained drops that report: the source is
+	// playing again, so "finished" would be false. Only the new play's own end is reported.
 	Em->Play();
-	W.Run(2);                           // 12 of its 48 blocks, and the edge has seen it playing
-	TestTrue(TEXT("mid-clip"), Em->IsPlaying() && Finished == 0);
-	bool bArmed = true;
-	FBwaTestSeams::AfterDrain = [&]() { if (bArmed) { bArmed = false; E->RenderBlock(60); } };
-	W.Tick(1);                          // the clip runs out inside the pump, after the drain
-	TestEqual(TEXT("the edge reports the end in that frame"), Finished, 1);
-	W.Tick(1);                          // and here the engine's event for the same end is drained
-	TestEqual(TEXT("the straggling event is swallowed"), Finished, 1);
+	W.Run(2);
+	Em->Stop();
+	Em->Play();                         // the same frame, before any commit
 	W.Run(10);
-	TestEqual(TEXT("once"), Finished, 1);
-	Em->Clip = SubFrame;
-	Em->Play();
-	W.Render(8);
-	W.Tick(1);
-	TestEqual(TEXT("and the next end is not swallowed with it"), Finished, 2);
+	TestTrue(TEXT("the replaced play's stop is not reported"), Em->IsPlaying() && Finished == 1);
+	Em->Stop();
+	W.Run(10);
+	TestEqual(TEXT("the new play's stop is"), Finished, 2);
 	return true;
 }
 BWA_TEST(FBwaStopOnFinalBlock, "Completion.StopOnTheFinalBlockFiresOnce")
@@ -134,8 +155,8 @@ bool FBwaStopOnFinalBlock::RunTest(const FString&)
 	int32 Finished = 0;
 	Bind(Em->OnFinished, Finished);
 	W.Run(3);
-	// A stop that lands on the block the clip runs out in: the engine posts a completion for the
-	// stopped voice too, and both feeds describe the same end.
+	// A stop that lands on the block the clip runs out in: a stop whose fade meets the natural end
+	// is ONE end, whichever path reaches it.
 	const int64 T0 = W.Engine->GetDspTimeFrames() + 2400;
 	Em->PlayAt(T0);
 	Em->StopAt(T0 + ShortFrames - 1);
@@ -146,7 +167,9 @@ bool FBwaStopOnFinalBlock::RunTest(const FString&)
 	return true;
 }
 
-BWA_TEST(FBwaHeldPlayBinds, "Completion.HeldAsyncPlayVoidsSuppressionOnceItBinds")
+// A stop, then a play HELD on an async decode whose clip comes and goes unseen: two ends, and
+// each fires once.
+BWA_TEST(FBwaHeldPlayBinds, "Completion.StopThenHeldAsyncPlayBothFire")
 bool FBwaHeldPlayBinds::RunTest(const FString&)
 {
 	FWorld W;
@@ -171,7 +194,7 @@ bool FBwaHeldPlayBinds::RunTest(const FString&)
 	W.Render(8);
 	TestEqual(TEXT("its end waits for a frame"), Finished, 1);
 	W.Tick(1);
-	TestEqual(TEXT("and is not suppressed by the earlier stop's latch"), Finished, 2);
+	TestEqual(TEXT("and is not swallowed with the earlier stop"), Finished, 2);
 	W.Run(20);
 	TestEqual(TEXT("once"), Finished, 2);
 	return true;

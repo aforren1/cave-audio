@@ -167,6 +167,10 @@ it before you press Play. To run the default grid on purpose, leave **Layout Fil
 one of the [machine settings](#machine-settings)). The Binaural profile drives no speakers, so a
 missing file there runs the default grid with one log line.
 
+`bwa_start` refuses for one more layout reason: **Bed Decoder** is `Layout`, and the layout has
+no `bed_decode` block. The same log line reports it, with the engine's reason, and tells you to
+pick another Bed Decoder.
+
 ## Turn Unreal's own audio off
 
 The plugin does this for you in every game process: the packaged game, a `-game` launch and each
@@ -300,9 +304,16 @@ not a numeric IPv4 address fails the connect, and the log gives the reason.
 ### Events
 
 `OnFinished` and `OnLoop` are events the engine reports, drained once per frame after the commit.
-They cannot miss a sound shorter than a frame. An explicit halt (`Stop`, `StopAt`, `FadeOut`, a
-group stop) posts no engine event, so the component reports it from a narrow is-playing edge, and
-one end is never reported twice. `GetEndedEventsDropped` on the engine should stay 0.
+They cannot miss a sound shorter than a frame. `GetEndedEventsDropped` on the engine should
+stay 0.
+
+- `OnFinished` fires once for each play: when the sound runs out, or when an explicit stop
+  (`Stop`, `StopAt`, `FadeOut`, `StopGroup`, `StopAll`) lands. A stop is reported when its fade
+  ends, not when you call it.
+- A looping sound fires `OnFinished` only when you stop it. `OnLoop` fires at each wrap.
+- If you call `Play` again before the stop is reported, the stopped play is not reported. The
+  source is playing, so "finished" would be false.
+- A source that the engine takes for a new one (a full voice pool) also fires `OnFinished`.
 
 Every frame-valued argument is an `int64` in Blueprint. A negative is refused with a warning: it
 would reach the C ABI as an enormous unsigned number.
@@ -682,8 +693,9 @@ LogAudio: Warning: Audio Device Manager Initialization Failed!
 - The `Audio Device Manager Initialization Failed!` warning is expected: it is Unreal's own
   audio staying off. `Unreal's own audio device is open too` is the opposite, and the line gives
   the cause.
-- `channels=` must be the speaker count of your layout. `layout '<path>' did not load` means that
-  the content folder was not staged as loose files, or that the file is not in it.
+- `channels=` must be the speaker count of your layout. `layout '<path>' cannot run this session`
+  with a reason that the file is missing means that the content folder was not staged as loose
+  files, or that the file is not in it.
 - `load failed: <clip>` means that an audio file is not in the staged folder.
 - `Acoustic Geometry on <actor> has no readable mesh` means that the mesh does not have **Allow
   CPU Access**.
@@ -698,7 +710,10 @@ LogAudio: Warning: Audio Device Manager Initialization Failed!
 - **`UBwaDynamicAcousticGeometryComponent`**: the movable counterpart. Its pose is pushed as it
   moves, which is a refit and not a rebuild.
 - The engine's **Room Box** is a floor-based shoebox in room meters, for the image-source early
-  reflections and as walls.
+  reflections and as walls. The engine keeps the walls apart from the Acoustic Geometry, so the
+  two work together and the box is not baked into the geometry mesh. `SceneSetGround` replaces
+  the box with one ground plane. `SceneClearRoom` removes the box or the ground. The Acoustic
+  Geometry stays in both cases.
 
 Keep acoustic meshes simple. A component reads the mesh's last LOD by default. Occlusion, the
 reflection bed and pathing need an engine build with Steam Audio. The FDN reverb, early
@@ -841,7 +856,7 @@ are the last configuration built and can be Debug. The script:
 To check that the zip is complete, run the suite against the staged tree and not the repository:
 
 ```
-cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo> -DPROJECT_DIR=<scratch> -DMIN_TESTS=78 -DPLUGINS_FROM=<repo>/build/unreal/plugins -P bindings/unreal/test/run_unreal_tests.cmake
+cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo> -DPROJECT_DIR=<scratch> -DMIN_TESTS=80 -DPLUGINS_FROM=<repo>/build/unreal/plugins -P bindings/unreal/test/run_unreal_tests.cmake
 ```
 
 CI packs the zip on every run and attaches it to the release on a tag. On a tag it also pushes the

@@ -41,8 +41,6 @@ void UBwaAmbisonicBedComponent::DestroyVoice(bool bCallAbi)
 	Bed = 0;
 	Owner.Reset();
 	Pending = 0;
-	bWasPlaying = false;
-	bEndFired = false;
 	bAutoPlayDone = false;
 }
 
@@ -55,8 +53,6 @@ bool UBwaAmbisonicBedComponent::TryInit()
 	Owner = Engine;
 	Bed = bwa_bed_create(Engine->GetHandle());
 	bCreated = true;
-	bWasPlaying = false;
-	bEndFired = false;
 	if (Bed == 0)
 	{
 		UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] bed create failed on %s: %s"), *GetNameSafe(GetOwner()), *FBwaNative::LastError(Engine->GetHandle()));
@@ -95,12 +91,8 @@ bool UBwaAmbisonicBedComponent::Defer(TFunction<void()> Call, bool bIsPlay)
 	});
 }
 
-void UBwaAmbisonicBedComponent::NotifyEnded()
-{
-	if (bEndFired) { bEndFired = false; return; }
-	bWasPlaying = false;
-	OnFinished.Broadcast();
-}
+// The one feed of OnFinished (see UBwaEmitterComponent::NotifyEnded).
+void UBwaAmbisonicBedComponent::NotifyEnded() { OnFinished.Broadcast(); }
 
 void UBwaAmbisonicBedComponent::NotifyLooped() { OnLoop.Broadcast(); }
 
@@ -118,18 +110,13 @@ void UBwaAmbisonicBedComponent::PostCommit()
 	if (Pending != 0)
 	{
 		FString Error;
-		if (Owner->IsSoundReady(Pending, Error)) { Pending = 0; bEndFired = false; }   // the play binds here
+		if (Owner->IsSoundReady(Pending, Error)) Pending = 0;
 		else if (!Error.IsEmpty())
 		{
 			UE_LOG(LogBwAudio, Warning, TEXT("[bw_audio] async load failed on %s, the bed stays silent: %s"), *GetNameSafe(GetOwner()), *Error);
 			Pending = 0;
 		}
 	}
-
-	// The explicit-halt fallback, read after both drains (see UBwaEmitterComponent).
-	const bool bNow = bwa_bed_is_playing(Eng(), Bed);
-	if (bNow) bWasPlaying = true;
-	else if (bWasPlaying) { bWasPlaying = false; bEndFired = true; OnFinished.Broadcast(); }
 }
 
 // Unreal degrees -> the engine's room-frame radians. Yaw goes through FBwaRoomFrame::YawRad: the
@@ -165,7 +152,6 @@ bool UBwaAmbisonicBedComponent::Resolve(const FString& ClipOverride, uint32& Out
 	else OutSnd = Owner->Acquire(Path, Flags);
 	if (OutSnd == 0) return false;
 	bPaused = false;                    // a play restarts un-paused
-	if (!bHeld) bEndFired = false;      // only a play that BINDS voids the previous end's suppression
 	Pending = bHeld ? OutSnd : 0;
 	return true;
 }

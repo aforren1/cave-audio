@@ -275,7 +275,7 @@ void ABwaEngine::TearDown()
 	Sources.Reset(); Beds.Reset(); SourcesByHandle.Reset(); BedsByHandle.Reset();
 	Deferred.Reset(); LoadFailed.Reset(); MaterialCache.Reset(); PresetCache.Reset();
 	BakedGeometry.Reset(); SpeakerCache.Reset();
-	bHasStaticMesh = bStaticHasGeometry = bRebakeStatic = bGroundSet = false;
+	bHasStaticMesh = bStaticHasGeometry = bRebakeStatic = bGroundSet = bSceneSizeLogged = false;
 	if (GActiveEngine.Get() == this) GActiveEngine.Reset();
 	if (bMine) Sub->ReleaseEngine(this);
 }
@@ -439,15 +439,19 @@ void ABwaEngine::BringUp()
 
 	// The layout resolves inside bwa_create, so the channel count is known here, and it is the
 	// LAYOUT's speaker count. A failed EXPLICIT load leaves bwa_create usable on the default grid,
-	// and bwa_start then REFUSES the session. bwa_last_error carries the load failure (bwa_create
-	// sets it for nothing else), so report it HERE, where the message can name the file.
+	// and bwa_start then REFUSES the session. Report it HERE, where the message can name the file.
+	// bwa_get_layout_error and not bwa_last_error: the same refusal covers Bed Decoder = Layout on
+	// a layout with no bed_decode block, where the file DID load (or there is no file), and "did
+	// not load" would send the user to the wrong fix.
 	Channels = bwa_get_channel_count(Handle);
 	EngineRate = bwa_get_sample_rate(Handle);
-	if (const char* LoadErr = bwa_last_error(Handle))
+	if (const char* LayoutErr = bwa_get_layout_error(Handle))
 	{
-		UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] layout '%s' did not load, so bwa_start will REFUSE to run this session "
-			"(BWA_ERR_LAYOUT). Fix the file, or clear Layout File to run the built-in default %u-speaker grid deliberately. Reason: %s"),
-			*LayoutFull, Channels, UTF8_TO_TCHAR(LoadErr));
+		UE_LOG(LogBwAudio, Error, TEXT("[bw_audio] %s cannot run this session, so bwa_start will REFUSE it (BWA_ERR_LAYOUT). %s%s. Reason: %s"),
+			LayoutFull.IsEmpty() ? TEXT("the built-in default speaker grid") : *FString::Printf(TEXT("layout '%s'"), *LayoutFull),
+			LayoutFull.IsEmpty() ? TEXT("Set a Layout File that has a bed_decode block")
+				: TEXT("Fix the file, or clear Layout File to run the built-in default speaker grid deliberately"),
+			BedDecoder == EBwaBedDecoder::Layout ? TEXT(", or pick another Bed Decoder") : TEXT(""), UTF8_TO_TCHAR(LayoutErr));
 	}
 
 	ApplyLoadTimeSettings();
@@ -1352,18 +1356,12 @@ void ABwaEngine::Pump()
 	bwa_commit(Handle);                                                     // ...then ONE atomic snapshot.
 
 	// Only THEN the event drains: bwa_commit runs the pass that fills both rings, so polling
-	// before it reads a frame-old picture. The post-commit pass comes after BOTH: it is where a
-	// component's halt fallback reads is-playing, and that read must not race the event that
-	// describes the same end.
+	// before it reads a frame-old picture. The drains are the only feed of OnFinished and OnLoop.
 	DrainEvents(false);
 	DrainEvents(true);
-	if (FBwaTestSeams::AfterDrain) FBwaTestSeams::AfterDrain();
 	if (!IsReady()) return;                                                 // a handler destroyed the engine
-	for (const TWeakObjectPtr<UBwaSourceComponent>& S : SourceSnapshot)
-	{
-		if (UBwaSourceComponent* Src = S.Get()) Src->PostCommit();
-		if (!IsReady()) return;
-	}
+	// The beds' post-commit pass: a bed has no per-frame push, so its async watch and its turn
+	// with a moved Room Origin ride here.
 	BedSnapshot = Beds;
 	for (const TWeakObjectPtr<UBwaAmbisonicBedComponent>& B : BedSnapshot)
 	{
@@ -1459,6 +1457,13 @@ void ABwaEngine::SceneSetGround(float WorldZ, UBwaMaterial* Material, bool bPres
 	bwa_scene_set_ground(Handle, (float)Sub->GetRoomFrame().Height(WorldZ), ResolveMaterial(Material), bPressureRelease);
 }
 
+void ABwaEngine::SceneClearRoom()
+{
+	if (!ReadyFor(TEXT("SceneClearRoom"))) return;
+	bGroundSet = false;                 // a moved Room Origin must not push the plane back
+	bwa_scene_clear_room(Handle);
+}
+
 void ABwaEngine::SceneSetPressureRelease(int32 FaceMask)
 {
 	if (ReadyFor(TEXT("SceneSetPressureRelease"))) bwa_scene_set_pressure_release(Handle, (uint32)FaceMask);
@@ -1471,33 +1476,25 @@ void ABwaEngine::StaticGeometryChanged(UBwaAcousticGeometryComponent* Geometry, 
 	if (BakedGeometry.Contains(TWeakObjectPtr<UBwaAcousticGeometryComponent>(Geometry)) != bEnabled) bRebakeStatic = true;
 }
 
-// The load-time scene. The box-ONLY case uses the engine's own box helper, which also seeds the
-// image-source early-reflection room. With geometry too, the box is captured for the image
-// sources by itself and its triangles join the one static mesh (bw_audio.h's recipe).
+// The load-time scene. bwa_scene_set_box is the whole room in one call: the image-source
+// early-reflection shoebox AND its walls in the ray-traced scene. The engine holds those walls
+// apart from the static mesh RebuildSceneMesh pushes, so neither call touches the other, in
+// either order. The box is authored in room meters, so a moved Room Origin leaves it alone.
 void ABwaEngine::SetupScene()
 {
-	const UBwaSubsystem* Sub = UBwaSubsystem::Get(this);
-	bool bAnyGeometry = false;
-	if (Sub) for (const TWeakObjectPtr<UBwaAcousticGeometryComponent>& G : Sub->GetStaticGeometry()) bAnyGeometry |= G.IsValid();
 	if (bEnableRoomBox)
 	{
 		const bwa_material M = ResolvePreset(RoomMaterial);
 		const bwa_material Faces[6] = { M, M, M, M, M, M };
-		if (!bAnyGeometry)
-		{
-			bwa_scene_set_box(Handle, (float)RoomSizeMeters.X, (float)RoomSizeMeters.Y, (float)RoomSizeMeters.Z, Faces);
-			bHasStaticMesh = true;
-			bRebakeStatic = false;
-			return;
-		}
-		bwa_scene_set_ism_room(Handle, (float)RoomSizeMeters.X, (float)RoomSizeMeters.Y, (float)RoomSizeMeters.Z, Faces);
+		bwa_scene_set_box(Handle, (float)RoomSizeMeters.X, (float)RoomSizeMeters.Y, (float)RoomSizeMeters.Z, Faces);
 	}
 	RebuildSceneMesh();
 }
 
-// Collect the static geometry (and the box, as triangles) into ONE mesh and push it. Rare by
-// design: at load, when a piece appears or disappears, and on a moved Room Origin. The BVH
-// rebuild runs on the engine's sim thread; the copy here is the game-thread cost.
+// Collect the static Acoustic Geometry into ONE mesh and push it. The room box is NOT in it: its
+// walls are a separate part of the engine's scene, and adding them here would put them in twice.
+// Rare by design: at load, when a piece appears or disappears, and on a moved Room Origin. The
+// BVH rebuild runs on the engine's sim thread; the copy here is the game-thread cost.
 void ABwaEngine::RebuildSceneMesh()
 {
 	bRebakeStatic = false;
@@ -1507,18 +1504,6 @@ void ABwaEngine::RebuildSceneMesh()
 	TArray<float> Verts;
 	TArray<int32> Tris;
 	TArray<bwa_material> TriMat;
-	if (bEnableRoomBox)
-	{
-		const bwa_material M = ResolvePreset(RoomMaterial);
-		const bwa_material Faces[6] = { M, M, M, M, M, M };
-		float BoxVerts[24]; int BoxTris[36]; bwa_material BoxMat[12];
-		if (bwa_box_mesh((float)RoomSizeMeters.X, (float)RoomSizeMeters.Y, (float)RoomSizeMeters.Z, Faces, BoxVerts, BoxTris, BoxMat))
-		{
-			Verts.Append(BoxVerts, 24);                 // already room space
-			for (int i = 0; i < 36; ++i) Tris.Add(BoxTris[i]);
-			TriMat.Append(BoxMat, 12);
-		}
-	}
 	int32 Pieces = 0;
 	FBwaMeshData Data;
 	for (const TWeakObjectPtr<UBwaAcousticGeometryComponent>& W : Sub->GetStaticGeometry())
@@ -1540,10 +1525,17 @@ void ABwaEngine::RebuildSceneMesh()
 	if (Tris.Num() == 0) { ClearStaticMesh(); return; }
 	bwa_scene_set_mesh_mat(Handle, Verts.GetData(), Verts.Num() / 3, Tris.GetData(), Tris.Num() / 3, TriMat.GetData());
 	bHasStaticMesh = true;
-	if (StaticRebuilds == 1) UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] acoustic scene: %d verts, %d tris"), Verts.Num() / 3, Tris.Num() / 3);
+	// Once, for the first mesh that holds anything: a level that starts with the room box alone
+	// and streams its geometry in later still gets the line.
+	if (!bSceneSizeLogged)
+	{
+		bSceneSizeLogged = true;
+		UE_LOG(LogBwAudio, Log, TEXT("[bw_audio] acoustic scene: %d verts, %d tris of Acoustic Geometry%s"), Verts.Num() / 3, Tris.Num() / 3,
+			bEnableRoomBox ? TEXT(", beside the room box") : TEXT(""));
+	}
 }
 
-// NULL arrays with zero counts are the ABI's documented clear.
+// NULL arrays with zero counts are the ABI's documented clear. It leaves the room box's walls.
 void ABwaEngine::ClearStaticMesh()
 {
 	if (!bHasStaticMesh) return;

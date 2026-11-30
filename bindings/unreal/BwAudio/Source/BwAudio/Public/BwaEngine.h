@@ -531,10 +531,14 @@ public:
 
 	// ---- acoustic scene ------------------------------------------------------------------------
 
-	/** One horizontal mirror plane at an Unreal world height (cm): the ground bounce. Replaces the
-	 *  room box. Live-safe. */
+	/** One horizontal mirror plane at an Unreal world height (cm): the ground bounce. It is the
+	 *  room, so it replaces the room box, walls included. The Acoustic Geometry stays. Live-safe. */
 	UFUNCTION(BlueprintCallable, Category = "BwAudio|Scene")
 	void SceneSetGround(float WorldZ, UBwaMaterial* Material = nullptr, bool bPressureRelease = false);
+	/** Remove the room: the room box or the ground plane, for the early reflections and for the
+	 *  ray-traced scene. The Acoustic Geometry stays. Live-safe: early reflections fade out. */
+	UFUNCTION(BlueprintCallable, Category = "BwAudio|Scene")
+	void SceneClearRoom();
 	/** Flag room-box faces whose image-source reflection inverts. Bit f = face -x,+x,-y,+y,-z,+z. */
 	UFUNCTION(BlueprintCallable, Category = "BwAudio|Scene")
 	void SceneSetPressureRelease(int32 FaceMask);
@@ -639,6 +643,7 @@ private:
 	bool bRebakeStatic = false;
 	bool bStaticHasGeometry = false;
 	bool bHasStaticMesh = false;
+	bool bSceneSizeLogged = false;
 	int32 StaticRebuilds = 0;
 	TSet<TWeakObjectPtr<UBwaAcousticGeometryComponent>> BakedGeometry;
 	bool bGroundSet = false, bGroundPressureRelease = false;

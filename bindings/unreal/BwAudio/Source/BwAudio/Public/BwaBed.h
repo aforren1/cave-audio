@@ -123,8 +123,6 @@ private:
 	bool bCreated = false;
 	bool bPaused = false;
 	bool bAutoPlayDone = false;
-	bool bWasPlaying = false;
-	bool bEndFired = false;
 	uint32 Pending = 0;
 	int32 RoomRevision = -1;
 	TWeakObjectPtr<ABwaEngine> Owner;

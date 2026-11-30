@@ -158,8 +158,7 @@ public:
 
 	// ---- driven by ABwaEngine ----
 	virtual void FrameSync();          // before the commit
-	virtual void PostCommit() {}       // after the commit and both event drains
-	virtual void NotifyEnded() {}
+	virtual void NotifyEnded() {}      // from the drains, after the commit
 	virtual void NotifyLooped() {}
 
 	virtual void BwaEngineDecided(ABwaEngine* Engine) override;
@@ -283,10 +282,8 @@ public:
 	bool PlayOneShot(const FString& ClipOverride = TEXT(""));
 
 	virtual void FrameSync() override;
-	virtual void PostCommit() override;
 	virtual void NotifyEnded() override;
 	virtual void NotifyLooped() override;
-	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 protected:
 	virtual uint32 CreateSource(bwa_engine* Eng) override;
@@ -299,14 +296,11 @@ private:
 	uint32 Resolve(const FString& ClipOverride, bool& bOutHeld);
 	void AfterPlay(uint32 Snd, bool bHeld);
 
-	// OnFinished has two feeds, because the engine reports only one of the two ways a voice goes
-	// quiet. A voice that RAN OUT posts an ended event, which ABwaEngine drains after the commit
-	// and routes to NotifyEnded: that path cannot miss a clip shorter than a frame. An explicit
-	// HALT (Stop, StopAt, FadeOut, a group stop, a steal) posts no event, so PostCommit keeps a
-	// narrow is-playing edge for exactly that case. bEndFired keeps one end from reporting twice.
-	// It is cleared by the next play that BINDS: a play held on an async decode has not bound.
-	bool bWasPlaying = false;
-	bool bEndFired = false;
+	// OnFinished has ONE feed: the engine's ended event, which ABwaEngine drains after the commit
+	// and routes to NotifyEnded. The engine posts it for both ways a voice goes quiet, running out
+	// and an explicit stop landing, once per play. Do not add an is-playing edge for stops on top
+	// of it: the event covers them, and a second feed needs a latch to keep one end from firing
+	// twice.
 	uint32 Pending = 0;        // an async handle bound to this source, not yet decoded
 };
 
@@ -337,13 +331,7 @@ public:
 	void PushEnd();
 
 	virtual void NotifyEnded() override;
-	virtual void PostCommit() override;
 
 protected:
 	virtual uint32 CreateSource(bwa_engine* Eng) override;
-	virtual void ResetPlaybackState() override { bWasPlaying = false; bEndFired = false; }
-
-private:
-	bool bWasPlaying = false;
-	bool bEndFired = false;
 };
