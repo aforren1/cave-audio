@@ -26,7 +26,7 @@
 # -NoHotReloadFromIDE: UnrealBuildTool refuses to build an editor target while ANY editor on the
 # same engine has Live Coding active, because it keys the check on the engine's editor binary. The
 # scratch project's modules are not loaded by that editor, so the guard does not apply to it.
-cmake_minimum_required(VERSION 3.19)
+cmake_minimum_required(VERSION 3.21)
 
 foreach(var UNREAL_ROOT REPO PROJECT_DIR MIN_TESTS)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
@@ -62,20 +62,41 @@ foreach(f "Binaries/ThirdParty/BwAudioLibrary/Win64/bw_audio.dll"
 endforeach()
 
 # ---- 1. stage ----------------------------------------------------------------------------------
-# Sources are replaced wholesale so a deleted file does not linger. file(COPY) keeps timestamps,
-# so an unchanged source is not recompiled.
+# The scratch copy is made to match the repo BY CONTENT, one file at a time. A file that differs is
+# copied and gets a NEW timestamp. A file that does not is left alone. A file the repo no longer
+# has is deleted. UnrealBuildTool decides what to rebuild from timestamps alone, so a copy that
+# preserved them (file(COPY) does) leaves a stale module behind whenever the scratch copy is
+# NEWER than the repo: after an in-place edit there, or after the repo went back to an older
+# file. This suite was caught by exactly that once, running a mutated build it had "restored".
+function(bwa_mirror src dst)
+  file(GLOB_RECURSE want RELATIVE "${src}" "${src}/*")
+  foreach(rel IN LISTS want)
+    # UnrealBuildTool's own output, should a repo copy ever be built in place.
+    if(rel MATCHES "(^|/)Intermediate/" OR rel MATCHES "^Binaries/Win64/")
+      continue()
+    endif()
+    get_filename_component(dir "${dst}/${rel}" DIRECTORY)
+    file(MAKE_DIRECTORY "${dir}")
+    file(COPY_FILE "${src}/${rel}" "${dst}/${rel}" ONLY_IF_DIFFERENT)
+  endforeach()
+  # Sources only: the build output and the suite's own files under the copy stay.
+  if(EXISTS "${dst}/Source")
+    file(GLOB_RECURSE have RELATIVE "${dst}" "${dst}/Source/*")
+    foreach(rel IN LISTS have)
+      if(NOT EXISTS "${src}/${rel}")
+        file(REMOVE "${dst}/${rel}")
+      endif()
+    endforeach()
+  endif()
+endfunction()
+
 file(MAKE_DIRECTORY "${PROJECT_DIR}/Plugins")
-file(REMOVE_RECURSE "${PROJECT_DIR}/Source" "${PROJECT_DIR}/Config"
-                    "${PROJECT_DIR}/Plugins/BwAudio/Source" "${PROJECT_DIR}/Plugins/BwAudioNDisplay/Source")
-file(COPY "${REPO}/bindings/unreal/test/BwaTestHost/Source" "${REPO}/bindings/unreal/test/BwaTestHost/Config"
-     DESTINATION "${PROJECT_DIR}")
-file(COPY "${PLUGIN}/" DESTINATION "${PROJECT_DIR}/Plugins/BwAudio"
-     REGEX "/Intermediate$" EXCLUDE REGEX "/BwAudio/Binaries/Win64$" EXCLUDE)
+bwa_mirror("${REPO}/bindings/unreal/test/BwaTestHost" "${PROJECT_DIR}")
+bwa_mirror("${PLUGIN}" "${PROJECT_DIR}/Plugins/BwAudio")
 
 set(plugins "{ \"Name\": \"BwAudio\", \"Enabled\": true }")
 if(NDISPLAY)
-  file(COPY "${REPO}/bindings/unreal/BwAudioNDisplay/" DESTINATION "${PROJECT_DIR}/Plugins/BwAudioNDisplay"
-       REGEX "/Intermediate$" EXCLUDE REGEX "/BwAudioNDisplay/Binaries$" EXCLUDE)
+  bwa_mirror("${REPO}/bindings/unreal/BwAudioNDisplay" "${PROJECT_DIR}/Plugins/BwAudioNDisplay")
   string(APPEND plugins ", { \"Name\": \"nDisplay\", \"Enabled\": true }, { \"Name\": \"BwAudioNDisplay\", \"Enabled\": true }")
   # BwaTests.Build.cs reads this marker and links the nDisplay tests.
   file(WRITE "${PROJECT_DIR}/ndisplay.enabled" "1")
