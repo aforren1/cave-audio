@@ -685,7 +685,26 @@ bindings/
                        none of its Web Audio). example/ is a one-button page + serve.mjs, the tiny
                        COOP/COEP node server a local try needs. tests/ runs under node against the
                        SHIPPED module (-sENVIRONMENT includes node for that). [web]
-  unreal/              module + component — planned, not yet implemented (docs/integration.md has the notes).
+  unreal/              two UE 5 plugins and their test host (Win64; built and tested against UE 5.8).
+                       BwAudio/ is the binding: Source/ThirdParty/BwAudioLibrary is the engine as an
+                       External module (header + import lib + DLL, all STAGED build output; the DLL is
+                       delay-loaded by full path and its major.minor checked against the header in
+                       BwAudioModule.cpp), Source/BwAudio the runtime (no 1:1 shim, like Godot: each call
+                       lives on the class owning its handle), Source/BwAudioEditor the CAVE Rig item, the
+                       file picker and the Details status. FBwaRoomFrame (BwaRoom.h) is the ONE seam:
+                       Unreal LH/Z-up/cm -> room is (x,y,z) = (-Y, Z, X)/100 and q = (Y, -Z, -X, W), and a
+                       mesh KEEPS its index order (Unreal's front normal is the reverse cross product).
+                       ABwaEngine (a level actor) owns the handle; UBwaSubsystem (a world subsystem) is
+                       the per-world locator and the frame hook. Bring-up runs in OnWorldBeginPlay, before
+                       any actor's BeginPlay; the pump runs on FWorldDelegates::OnWorldPostActorTick (after
+                       every tick group AND the camera manager), with OnWorldTickEnd covering a paused
+                       world. Ownership: FBwaCluster::OwnsAudioPredicate, else the IBwaClusterProvider,
+                       else yes. BwAudioNDisplay/ is that provider for nDisplay, a SEPARATE plugin so
+                       BwAudio links no nDisplay: the primary node owns audio, the root actor is the room
+                       origin, failover is NOT followed. test/ is run_unreal_tests.cmake plus the host
+                       project it stages (the suite pumps the MANUAL sink itself, so it is lockstep, not
+                       wall-clock; -DNDISPLAY=ON adds a real two-node cluster probe). Raw audio files live
+                       in Content/BwAudio and must be staged NonUFS for a packaged build.
 cmake/                 bw_audioConfig.cmake.in + bwa_bindings.cmake. The first is the package config
                        the ENGINE SDK installs (`cmake --install <build> --prefix <sdk> --component
                        bwa_sdk`), which is how a binding links a PREBUILT engine instead of
@@ -1449,7 +1468,7 @@ freely. It still follows the US English rule above.
 - `docs/api.md` — C ABI reference and per-call threading semantics.
 - `docs/spatialization.md` — DBAP, moving observer, binaural decode (3rd-order), speaker alignment.
 - `docs/materials.md` — material/geometry model → Steam Audio occlusion + reflections → the bus.
-- `docs/integration.md` — Unity + Godot bindings + the per-engine coordinate seams; Unreal notes.
+- `docs/integration.md` — Unity + Godot + Unreal bindings + the per-engine coordinate seams.
 - `docs/build.md` — platform, dependencies, licensing, Dante config.
 - `docs/web.md` — the browser target: the settled two-thread decision, the measured toolchain
   verdicts (wasi-sdk, Emscripten, zig), the OS shim under wasm, the AudioWorklet sink and the JS

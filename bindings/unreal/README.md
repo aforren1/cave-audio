@@ -1,0 +1,371 @@
+# BwAudio - Unreal Engine plugin
+
+Unreal **control client** for the bw_audio spatial audio engine. Unreal is a *thin* client: it sends
+control (source positions, triggers, the listener pose) over the engine's C ABI. **No rendered audio
+crosses the boundary.** The engine renders the CAVE's speaker array over ASIO/Dante and a binaural
+monitor. Nothing goes through Unreal's audio mixer.
+
+Two plugins and a test host:
+
+- **`BwAudio/`**: the binding. The native engine as an external module, a runtime module (C++
+  components with Blueprint exposure) and an editor module.
+- **`BwAudioNDisplay/`**: the nDisplay integration. Enable it in every nDisplay project. `BwAudio`
+  itself links no nDisplay, so it builds and runs in a project without it.
+- **`test/`**: the automation suite and the script that runs it.
+
+Built and tested against **Unreal Engine 5.8** on **Windows x64**. No other engine version and no
+other platform has been tried. The code calls the C ABI directly from the class that owns each
+handle. There is no generated wrapper layer, and `bw_audio.h` stays the reference: C++ game code
+can call any `bwa_*` function on `ABwaEngine::GetHandle()`, from the game thread.
+
+## Replacing Unreal audio (mental model)
+
+| Unreal audio | This plugin |
+|---|---|
+| the audio listener (the player camera) | `ABwaEngine`'s listener: an actor, a tagged actor, the nDisplay view origin, or the player camera |
+| `UAudioComponent` | `UBwaEmitterComponent` (**BwAudio Emitter**) |
+| `USoundWave` (imported asset) | a **raw file** under `Content/BwAudio`. The engine decodes `.wav`, `.flac` and `.mp3` itself and resamples at load |
+| `Play` / `Stop` / `FadeOut` | `Play` / `Stop` / `FadeTo` / `FadeOut`. The engine runs the fade |
+| `PlaySoundAtLocation` | `PlayOneShot` |
+| `OnAudioFinished` | `OnFinished` and `OnLoop`, both events from the engine |
+| sound classes and mixes | mix groups: the component's `Group`, and `SetGroupGain` / `SetGroupPaused` / `StopGroup` on the engine |
+| attenuation spread | `Spread` (angular) or `SizeMeters` (a physical radius) |
+| ambient beds | `UBwaAmbisonicBedComponent`: a world-locked AmbiX soundfield |
+| procedural sound waves | `UBwaPushEmitterComponent`: a positional source you feed mono PCM |
+| reverb volumes | the shared reverb bed: Steam Audio reflections, or the FDN reverb |
+| occlusion | `bOcclusion`, ray-traced against the acoustic geometry, or `SetOcclusionManual` |
+| the output device | the engine's own. Launch with `-nosound` so Unreal opens none |
+
+## Install
+
+1. Copy `BwAudio` (and `BwAudioNDisplay` for an nDisplay project) into your project's `Plugins`
+   folder. The project needs a C++ target: the plugins ship as source.
+2. Stage the native engine into `BwAudio`. It is build output and is not in the repository.
+   - From a build of this repository: build the `bw_audio` CMake target. Its post-build step
+     copies the DLL, the import library and the header into the plugin.
+   - From a release download: `powershell -ExecutionPolicy Bypass -File tools\unreal\stage.ps1
+     -From <the unpacked release>`.
+3. Enable the plugin and build the project.
+
+The three staged files:
+
+```
+BwAudio/Binaries/ThirdParty/BwAudioLibrary/Win64/bw_audio.dll
+BwAudio/Source/ThirdParty/BwAudioLibrary/Win64/bw_audio.lib
+BwAudio/Source/ThirdParty/BwAudioLibrary/include/bw_audio.h
+```
+
+They must come from one build. At module load the plugin compares the DLL's version with the
+header it was compiled against, and the sizes of two structs. On a mismatch it logs
+`NO AUDIO ENGINE` with the reason and no engine starts. A patch difference passes: the ABI is
+stable within a major.minor.
+
+The build fails early, with a message that names these paths, when a file is missing.
+
+> **License:** the engine is **GPLv3** (`bw_audio.dll` links the ASIO SDK under its GPLv3 option).
+> Internal use never triggers copyleft. Shipping an Unreal application that contains this DLL to
+> third parties places that application under GPLv3. See [`docs/build.md`](../../docs/build.md).
+
+## Files under Content/BwAudio
+
+The engine opens files itself, so do not import audio as `USoundWave`. Everything it reads lives in
+one folder: **`Content/BwAudio`** (Project Settings > Plugins > BwAudio changes the name). Every file
+property on a component is a path **relative to that folder**. An **absolute** path is used as it
+is, so a clip your code generates can be written anywhere and played by its full path.
+
+```
+Content/
+  BwAudio/
+    cave_layout.json        <- surveyed speaker geometry
+    constraints.json        <- optional: the surveyed room
+    sfx/footsteps.wav       <- your audio (.wav / .flac / .mp3)
+```
+
+**A packaged build must stage that folder as loose files.** The engine cannot open a file inside a
+`.pak`. Add the folder to **Project Settings > Packaging > Additional Non-Asset Directories To
+Copy**, or run **Tools > BwAudio > Check Project**, which adds it. In `DefaultGame.ini` that is:
+
+```
+[/Script/UnrealEd.ProjectPackagingSettings]
++DirectoriesToAlwaysStageAsNonUFS=(Path="BwAudio")
+```
+
+The editor may offer to import a `.wav` it sees appear under `Content`. Decline, or exclude the
+folder in Editor Preferences > Loading and Saving > Auto Reimport. The plugin does not change that
+setting for you.
+
+`cave_layout.json` is the one to watch. If it is missing or does not parse, `bwa_create` does not
+fail: it falls back to the built-in 26-speaker grid and records why, and `bwa_start` then refuses
+with `BWA_ERR_LAYOUT`. So a bad layout stops the session instead of rendering over the wrong
+geometry. `ABwaEngine` logs the reason with the file's absolute path, and the Details panel says
+it before you press Play. To run the default grid on purpose, leave **Layout File** empty. The
+Binaural profile drives no speakers, so a missing file there runs the default grid with one log
+line.
+
+## Turn Unreal's own audio off
+
+Unreal has no project setting for this. Launch the game, and every nDisplay node, with
+**`-nosound`**. Without it Unreal opens its own output device, which wastes CPU and can contend
+for the monitor's headphones. `ABwaEngine` logs a warning at start when Unreal's audio device is
+open in a game process. In the editor it cannot be turned off, and the warning is not logged there.
+
+## Use
+
+Hear it first: place a **BwAudio Minimal Orbit** actor in an empty level and press Play. A click
+orbits your head for six seconds, in the binaural profile, on the default output device. It is the
+same demo every binding of this engine ships (see [docs/integration.md](../../docs/integration.md),
+"The minimal example"), so the bindings can be compared by ear. It needs no audio file.
+
+Then set up a level: **Tools > BwAudio > Create CAVE Rig**. It creates:
+
+- **`BwAudio`**, an `ABwaEngine`. Layout File is `trims.json` if the top of `Content/BwAudio` has
+  one, else `cave_layout.json`, else empty with a warning. With `constraints.json` present it also
+  gets a Room Constraints component.
+- **`Room Origin`**, an `ABwaRoomOrigin`, assigned to the engine's Room Origin. Move it to the CAVE
+  floor center. Its red arrow (+X) is the layout's front (+z).
+
+The listener is not assigned. With nothing set, the engine follows the first local player's camera,
+which exists only at run time. A level that already has a BwAudio Engine gets nothing new. The item
+refuses while the game runs. One undo removes the rig.
+
+The parts:
+
+1. **`ABwaEngine`**, one per world. Set the profile, the layout, the sink and the device.
+   `UBwaStatics::GetDevices` lists the exact strings Device accepts. To let the engine read NatNet
+   itself, turn **Feed Listener** off and set the NatNet server and rigid body.
+2. **`UBwaEmitterComponent`** on each sound source. Its world transform drives the source position
+   every frame. `ApplyPreset` fills every property from one of the engine's source presets.
+3. The engine runs the **centralized per-frame push**: every source, then the listener, then one
+   `bwa_commit`. Components never push or commit by themselves.
+
+### Why an actor and a world subsystem
+
+- The settings are per level: they name actors in it (the Room Origin, the listener). So they live
+  on a level-placed actor, show in the Details panel, and can be edited while playing.
+- The actor owns the native engine from its bring-up to its `EndPlay`. PIE end, a level unload and
+  editor exit all take that path: components are told the engine is gone, then `bwa_stop` and
+  `bwa_destroy`. A component never uses a handle after that.
+- `UBwaSubsystem` is the per-world locator, the room registration and the frame hook. It exists in
+  game and PIE worlds only, so opening a level in the editor never opens an audio device.
+- One native engine per process. A second PIE client's engine declines and logs why.
+
+### When things run
+
+- **Bring-up** runs when the world begins play, before any actor's `BeginPlay`. A component that
+  is in the level from the start finds the engine running in its own `BeginPlay`, in whatever
+  order Unreal begins the actors.
+- An engine that arrives later (spawned, or in a streamed level) comes up in its own `BeginPlay`.
+  A component that began play before it is told when it has decided, and auto-plays then.
+- `Play`, `PlayAt`, `PlayLoop` and `Stop` made while an engine is claimed and about to start are
+  held and run at the end of its bring-up. With **Auto Start** off nothing is held: call
+  `StartNow` when you are ready.
+- **The push** runs on `FWorldDelegates::OnWorldPostActorTick`: after every tick group and after
+  the player camera manager's update. A paused world broadcasts no such event, so the same pump
+  runs at the end of the world tick then. Either way there is one commit per frame.
+- Create a component at run time the usual way: `NewObject`, set its properties, then
+  `RegisterComponent`. The first play uses those values.
+
+### Events
+
+`OnFinished` and `OnLoop` are events the engine reports, drained once per frame after the commit.
+They cannot miss a sound shorter than a frame. An explicit halt (`Stop`, `StopAt`, `FadeOut`, a
+group stop) posts no engine event, so the component reports it from a narrow is-playing edge, and
+one end is never reported twice. `GetEndedEventsDropped` on the engine should stay 0.
+
+Every frame-valued argument is an `int64` in Blueprint. A negative is refused with a warning: it
+would reach the C ABI as an enormous unsigned number.
+
+## Coordinates
+
+The engine works in **room space**: right-handed, meters, +z ahead, +y up, origin on the floor.
+The listener's right ear is at -x. Unreal is left-handed, centimeters, +X forward, +Y right, +Z up.
+`FBwaRoomFrame` (`BwaRoom.h`) is the only place that converts:
+
+| Unreal, in the Room Origin's frame | room |
+|---|---|
+| forward, +X, 100 cm | +z, 1 m |
+| right, +Y, 100 cm | -x, 1 m |
+| up, +Z, 100 cm | +y, 1 m |
+| quaternion (X, Y, Z, W) | (Y, -Z, -X, W) |
+
+An unrotated actor faces room +z. A yaw to the right in Unreal is a turn toward room -x. A static
+mesh keeps its triangle order: Unreal's front-face rule in a left-handed frame is the engine's
+counter-clockwise rule in a right-handed one. Only a mirrored transform swaps it.
+
+**Room Origin** says where the room sits in the level. Put it at the room-frame origin with its
+forward along the layout's +z. It must match the tracker's frame, because the layout was measured
+there. If the layout's +z points at the CAVE's back wall, turn the origin 180 degrees about Z. Do
+not move the camera. The engine reads the origin every frame. Its scale is ignored, and a tilt
+past 1 degree is reported. With no origin the room frame is the Unreal world frame.
+
+The engine logs one line at start that makes a wrong origin visible:
+`registration: Room Origin '<name>' at world (x, y, z) cm, yaw N deg; listener '<name>' at room
+(x, y, z).` The debug view draws the speaker array through the same registration, so an array
+that lands in the wrong place means the origin is wrong.
+
+`UBwaAmbisonicBedComponent` yaw is in scene terms: 0 puts the field's front along world +X, and
+positive turns it right, like `FRotator::Yaw`. The bed is world-locked, so a moved origin turns it
+with the scene.
+
+## nDisplay
+
+In Unreal a CAVE is an nDisplay cluster: several nodes run the same level, and exactly one may
+open the audio device. Enable **`BwAudioNDisplay`** beside `BwAudio`. There is nothing to wire.
+
+- **The primary node owns audio.** It creates the native engine and opens the device. Every other
+  node keeps the rig in the level and does nothing with it: no native engine, no device, no desk
+  fallback, and every component is a silent no-op that logs nothing. The engine logs the decision
+  on each node: `audio ownership: this process (nDisplay: node 'x' is PRIMARY, ...)`.
+- **The role is known in time.** nDisplay assigns it while the engine initializes, before any
+  world exists, and `ABwaEngine` asks at its bring-up.
+- **Failover is not followed.** nDisplay can promote another node when the primary dies. Audio
+  ownership was decided once and does not move: the new primary starts no engine. The plugin logs
+  an error on every node when the primary changes. Restart the cluster.
+- **In the editor, in PIE and in a standalone run** nDisplay is not a cluster, and the process
+  owns audio. The desk fallback may run there. On a cluster node it never runs, in any build: a
+  node is the rig, and a missing device there is a fault to see.
+- **The owner does not have to be the primary.** Set `FBwaCluster::OwnsAudioPredicate` from your
+  game module's `StartupModule`. It wins over nDisplay. To follow the machine that has the audio
+  interface, ask for the device: `UBwaStatics::IsDevicePresent(profile, sink, device)`. A
+  Blueprint subclass of the engine can override **Should Own Audio** instead.
+- Launch every node with `-nosound`.
+
+Without the companion plugin a cluster node cannot know its role, and every node would open the
+device. `ABwaEngine` logs an error in that case (`-dc_cluster` on the command line and nothing to
+ask).
+
+**The frame.** The nDisplay root actor is the physical-space origin, and its view origin is the
+tracked head.
+
+- With **Room Origin** empty and **Use Cluster Frame** on, the root actor is the room origin: its
+  location is room (0, 0, 0), its forward (+X) is room +z, its right is room right, its up is room
+  up. So author the nDisplay configuration with its origin on the floor at the tracking origin,
+  facing the layout's +z.
+- Where that is not so, use a Room Origin attached to the root actor and turn it. **Create CAVE
+  Rig** does this in a level that has an nDisplay root actor: the Room Origin is a child of the
+  root with a zero relative transform, so it is the stage's frame until you turn it, and it
+  travels with the stage when the stage moves through the level.
+- With **Feed Listener** on and no listener assigned, a cluster node follows the root actor's
+  common view point. In PIE and standalone it follows the player camera, because that is where
+  the picture comes from there.
+- The CAVE's normal profile reads the head inside the engine from NatNet (**Feed Listener** off).
+  Then nDisplay's view origin is not used for audio at all. Both must describe the same head in
+  the same frame: the Room Origin is what ties the engine's tracker frame to the stage.
+
+Audio state exists on the owner only. `IsPlaying`, the playheads, the dsp clock and both events are
+zero, false or silent on every other node. Never drive visuals or trial flow from them on a
+cluster: read them on the owner and send them through an nDisplay cluster event.
+
+What has been run: the automation suite with nDisplay enabled, and a two-node cluster on one
+machine, headless, on the offline sink (see Tests). What has not: a real multi-machine cluster,
+failover, and a cluster whose primary holds an audio interface.
+
+## Test a rig level at your desk
+
+`ABwaEngine` has an opt-in **desk fallback**: a second profile, sink and device used when the
+primary device is not listed on the machine. Set **Fallback Profile** to CaveSim or Binaural and
+keep the rig settings as they are. At a desk the engine logs one `DESK FALLBACK` line and opens
+the default stereo output. On the rig nothing changes.
+
+- It is decided before the engine is created, from the device lists (`bwa_device_present`). A
+  listed device that fails to open is not a fallback: the start fails, or under Auto the engine
+  runs silent and logs an error saying the fallback did not trigger.
+- **Fallback Only In Dev Builds** (on by default) allows it in the editor, PIE included, and in
+  non-Shipping builds. Outside the editor it is logged as an error, because a development build
+  may be standing on the rig.
+- It is never taken on a node of a running cluster, and never on a node that does not own audio.
+- With **Feed Listener** off, the fallback does not connect the tracker. It follows the listener
+  as if Feed Listener were on.
+
+[docs/integration.md](../../docs/integration.md#test-a-rig-scene-at-your-desk) lists what the
+device check can and cannot see.
+
+## Acoustic geometry and materials
+
+- **`UBwaMaterial`** (a data asset): an engine preset, or custom 3-band absorption and
+  transmission plus scattering.
+- **`UBwaAcousticGeometryComponent`**: marks the owner's static mesh as static occluding and
+  reflecting geometry. The engine bakes every registered one into a single mesh at start, and
+  rebuilds once per frame in which any of them appears or disappears.
+- **`UBwaDynamicAcousticGeometryComponent`**: the movable counterpart. Its pose is pushed as it
+  moves, which is a refit and not a rebuild.
+- The engine's **Room Box** is a floor-based shoebox in room meters, for the image-source early
+  reflections and as walls.
+
+Keep acoustic meshes simple. A component reads the mesh's last LOD by default. **In a packaged
+build the mesh needs Allow CPU Access**: Unreal otherwise frees the CPU copy of its buffers, and
+the piece is skipped with a warning. Occlusion, the reflection bed and pathing need an engine
+build with Steam Audio. The FDN reverb, early reflections and manual occlusion do not.
+
+## Seeing the room
+
+All of it is drawn with Unreal debug lines, in room meters through the registration. Debug lines
+show in editor viewports, in PIE and in Development builds. **They do not exist in a Shipping
+build**, so there is no in-headset view there.
+
+- `ABwaEngine` draws the speaker array, the room box and the room axes in the editor. Stopped,
+  the speakers come from the layout file. Playing, they come from the engine and light up with
+  each channel's level. Tick **Draw In Game** to see them while playing.
+- `UBwaRoomConstraintsComponent` draws `constraints.json`: the truss, the keep-out volumes and the
+  obstacles. It is the same file `bwa_layout_tool` and `bwa_playground` read.
+- `UBwaSpeakerViewComponent` draws one marker per speaker with a peak hold, while playing.
+
+## Threading and lifecycle notes
+
+- **Every `bwa_*` call comes from the game thread.** The engine's command ring has one producer.
+  That includes `UBwaPushEmitterComponent::Push`: generate PCM on a worker if you must, and push
+  it from the game thread.
+- `bwa_set_output_capture` is not wrapped. Its callback runs on the engine's audio thread, where
+  a `UObject`, an allocation or a lock is a dropout. To read rendered blocks, run the manual sink
+  and call `ABwaEngine::RenderBlock`.
+- The DLL stays loaded for the life of the process. The engine is created and destroyed per play
+  session.
+
+## Tests
+
+`test/BwaTestHost` is a throwaway host project. Its automation tests spawn the real components in
+a game world and run them against the real `bw_audio.dll`, with no audio device. Run them with
+the rest of the suite:
+
+```
+cmake -S . -B build -A x64 -DBWA_UNREAL_ROOT="C:/Program Files/Epic Games/UE_5.8"
+cmake --build build --config RelWithDebInfo
+ctest --test-dir build -C RelWithDebInfo -R unreal_automation
+```
+
+Without `BWA_UNREAL_ROOT` the tests are not registered. Two entries:
+
+- **`unreal_automation`**: `BwAudio` alone. This is the proof that it needs no nDisplay.
+- **`unreal_automation_ndisplay`**: nDisplay and `BwAudioNDisplay` enabled, the nDisplay tests
+  added, then a real two-node nDisplay cluster launched headless on this machine. The primary
+  must own audio, and the secondary must be inert.
+
+`test/run_unreal_tests.cmake` stages the project, builds it, runs `UnrealEditor-Cmd` with
+`-NullRHI -nosound`, and judges the run from the automation report with a floor on the test
+count. `-DPACKAGE=ON` also cooks and stages the game and runs the staged executable, to check that
+the DLL, a loose layout and a loose clip are found there.
+
+The suite uses the **manual sink** and pumps blocks itself (`bwa_render_block`). Audio time moves
+only when a test renders, and world time only when a test ticks, so "a clip shorter than a frame
+fires `OnFinished` exactly once" is decided by construction, and a scheduled onset is checked on
+the sample in the rendered output. Two tests run the **null sink** instead, for the real audio
+thread, and wait in wall time. The occlusion test waits in wall time too: the acoustics sim is the
+engine's own thread.
+
+## API surface
+
+- `ABwaEngine`: lifecycle (`StartNow`, `IsReady`, `IsDecided`, `OwnsAudio`), the mix (`SetMasterGain`,
+  `SetPaused`, groups, `StopAll`), assets (`Preload`, `GetClipFrames`), readback (`GetBusLevels`,
+  `GetSpeakerPositionsWorld`, `GetHealth`, `GetTrackerStatus`), the clock (`GetDspTimeFrames`,
+  `TryDspTimeFramesForHostTime`, `DspTimeFramesAtPlatformSeconds`), the scene (`SceneSetGround`,
+  materials, dynamic meshes), and `ApplyLiveSettings` / `ApplySituation` for the rendering knobs.
+- `UBwaSourceComponent`: everything common to a voice. `UBwaEmitterComponent` adds `Play`,
+  `PlayAt`, `PlayAtHostTime`, `PlayLoop`, `StopAt`, `Queue`, seek, the play region and pitch.
+  `UBwaPushEmitterComponent` adds `Push`, `GetPushSpace` and `PushEnd`.
+- `UBwaAmbisonicBedComponent`: the bed's play forms, region, pause, gain and orientation.
+- `UBwaStatics`: device lists, `IsDevicePresent`, the host clock, path resolution.
+- `FBwaCluster` and `IBwaClusterProvider`: ownership and the cluster's frame.
+
+The live rendering knobs (panner, spread mode, max-rE and the rest) are properties. Edit them in
+the Details panel while playing, or set them from code and call `ApplyLiveSettings`. There is not
+one setter per knob.

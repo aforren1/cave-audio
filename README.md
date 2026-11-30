@@ -37,7 +37,8 @@ speaker array. These parts need the hardware:
 - the by-ear checks: HRTF quality, the A/B/X knob bake-off, room EQ on the array.
 
 [`docs/hardware-validation.md`](./docs/hardware-validation.md) is the ordered runbook for
-that day. The Unreal binding is planned and not written.
+that day. The Unreal binding is written and tested on the offline sinks and on a two-node
+nDisplay cluster run on one machine. It has not been on the rig.
 
 ## Shape
 
@@ -100,7 +101,7 @@ and tracking at the boundary. See [`docs/integration.md`](./docs/integration.md)
 | [Python](./bindings/python/) | nanobind wheel, a raw 1:1 layer plus a Pythonic one | PsychoPy experiments |
 | [MATLAB and Octave](./bindings/matlab/) | classic C MEX toolbox, one gateway on subcommand strings | Psychtoolbox experiments |
 | [Web](./bindings/web/) | ES module over the WebAssembly build: a raw 1:1 layer plus an `Engine` layer, the control thread on a Worker, output through a Wasm Audio Worklet | browser demos and headphone experiments |
-| Unreal | planned, notes only | games |
+| [Unreal](./bindings/unreal/) | UE 5 plugin `BwAudio`: C++ components with Blueprint exposure, calling the C ABI directly; the `BwAudioNDisplay` companion makes the nDisplay primary node the audio owner | games, the CAVE show on nDisplay |
 
 ## Recommended settings per setup
 
