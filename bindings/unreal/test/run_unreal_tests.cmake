@@ -1,7 +1,12 @@
 # run_unreal_tests.cmake - the Unreal binding's automation suite, headless, under ctest.
 #
 #   cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo root> -DPROJECT_DIR=<scratch> -DMIN_TESTS=<n>
-#         [-DNDISPLAY=ON] [-DCLUSTER_PROBE=OFF] [-DPACKAGE=ON] -P run_unreal_tests.cmake
+#         [-DNDISPLAY=ON] [-DCLUSTER_PROBE=OFF] [-DPACKAGE=ON] [-DPLUGINS_FROM=<dir>]
+#         -P run_unreal_tests.cmake
+#
+# PLUGINS_FROM is the folder that holds BwAudio/ and BwAudioNDisplay/. It defaults to the repo's
+# bindings/unreal. Point it at build/unreal/plugins, the tree tools/unreal/pack.ps1 stages, to run
+# the suite against exactly what a release ships: that is the check that the zip is complete.
 #
 # The Unreal counterpart of bindings/unity/test~/run_unity_tests.cmake. It stages a throwaway
 # host project, builds it, runs the editor headless, and judges the run from the automation
@@ -20,6 +25,8 @@
 #   5. NDISPLAY=ON also enables nDisplay and the BwAudioNDisplay companion, which adds the
 #      nDisplay tests, and then (CLUSTER_PROBE, on by default) launches a real two-node nDisplay
 #      cluster on this machine, headless, and checks that exactly the primary node owns audio.
+#      Without it the companion is still IN the project's Plugins folder, as a release unzips it,
+#      and the run fails if Unreal mounted it or nDisplay: it must stay off until a project asks.
 #   6. PACKAGE=ON also cooks and stages the game, runs the staged executable, and checks that the
 #      native engine loads there and finds a loose layout and a loose audio file.
 #
@@ -51,7 +58,11 @@ endforeach()
 
 # The engine is build output. Without it the plugin does not compile, and the message UBT gives
 # for that is three screens down a build log.
-set(PLUGIN "${REPO}/bindings/unreal/BwAudio")
+if(NOT DEFINED PLUGINS_FROM OR "${PLUGINS_FROM}" STREQUAL "")
+  set(PLUGINS_FROM "${REPO}/bindings/unreal")
+endif()
+file(TO_CMAKE_PATH "${PLUGINS_FROM}" PLUGINS_FROM)
+set(PLUGIN "${PLUGINS_FROM}/BwAudio")
 foreach(f "Binaries/ThirdParty/BwAudioLibrary/Win64/bw_audio.dll"
           "Source/ThirdParty/BwAudioLibrary/Win64/bw_audio.lib"
           "Source/ThirdParty/BwAudioLibrary/include/bw_audio.h")
@@ -94,14 +105,18 @@ file(MAKE_DIRECTORY "${PROJECT_DIR}/Plugins")
 bwa_mirror("${REPO}/bindings/unreal/test/BwaTestHost" "${PROJECT_DIR}")
 bwa_mirror("${PLUGIN}" "${PROJECT_DIR}/Plugins/BwAudio")
 
+# The companion is ALWAYS in the Plugins folder, because that is what installing a release gives
+# every project: one zip, both folders. Only the project file differs. Unreal enables a plugin it
+# finds there unless the descriptor says "EnabledByDefault": false, and the companion depends on
+# nDisplay, so a descriptor that lost that line would turn nDisplay on in a project that never
+# asked. Step 4 checks the plain run's log for exactly that.
+bwa_mirror("${PLUGINS_FROM}/BwAudioNDisplay" "${PROJECT_DIR}/Plugins/BwAudioNDisplay")
 set(plugins "{ \"Name\": \"BwAudio\", \"Enabled\": true }")
 if(NDISPLAY)
-  bwa_mirror("${REPO}/bindings/unreal/BwAudioNDisplay" "${PROJECT_DIR}/Plugins/BwAudioNDisplay")
   string(APPEND plugins ", { \"Name\": \"nDisplay\", \"Enabled\": true }, { \"Name\": \"BwAudioNDisplay\", \"Enabled\": true }")
   # BwaTests.Build.cs reads this marker and links the nDisplay tests.
   file(WRITE "${PROJECT_DIR}/ndisplay.enabled" "1")
 else()
-  file(REMOVE_RECURSE "${PROJECT_DIR}/Plugins/BwAudioNDisplay")
   file(REMOVE "${PROJECT_DIR}/ndisplay.enabled")
 endif()
 set(UPROJECT "${PROJECT_DIR}/BwaTestHost.uproject")
@@ -207,6 +222,25 @@ if(n_tests LESS MIN_TESTS)
   message(FATAL_ERROR "run_unreal_tests: only ${n_tests} tests ran, and the floor is ${MIN_TESTS}. A run that "
                       "discovers fewer tests than exist is a failure, whatever the ones it found did.")
 endif()
+
+# Which plugins Unreal mounted, from its own log. BwAudio always. The companion and nDisplay only
+# when the project file named them: they sit in the Plugins folder either way.
+file(STRINGS "${LOG}" mounted REGEX "LogPluginManager: Mounting (Project|Engine) plugin (BwAudio|BwAudioNDisplay|nDisplay)$")
+list(JOIN mounted "\n  " mounted_lines)
+if(NOT mounted MATCHES "Mounting Project plugin BwAudio(;|$)")
+  message(FATAL_ERROR "run_unreal_tests: the log does not show BwAudio being mounted, so the plugin check below has "
+                      "nothing to read. See ${LOG}\n  ${mounted_lines}")
+endif()
+if(NDISPLAY)
+  if(NOT mounted MATCHES "plugin BwAudioNDisplay" OR NOT mounted MATCHES "plugin nDisplay")
+    message(FATAL_ERROR "run_unreal_tests: the project enabled the nDisplay companion and Unreal did not mount it. See ${LOG}\n  ${mounted_lines}")
+  endif()
+elseif(mounted MATCHES "plugin BwAudioNDisplay" OR mounted MATCHES "plugin nDisplay")
+  message(FATAL_ERROR "run_unreal_tests: the project did not ask for the nDisplay companion, and Unreal mounted it:\n  ${mounted_lines}\n"
+                      "  BwAudioNDisplay.uplugin must say \"EnabledByDefault\": false. Without it, installing a release "
+                      "turns nDisplay on in every project.")
+endif()
+message(STATUS "run_unreal_tests: plugins mounted as the project asked")
 
 # The probe reads these two as a level's rig would: loose files in the content folder. The
 # automation run above wrote the audio fixtures.

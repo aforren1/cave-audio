@@ -1327,8 +1327,10 @@ if(BWA_BUILD_TESTS)
   #
   # The engine reaches the host project through the plugin's staged ThirdParty folders, which the
   # bw_audio POST_BUILD above fills on every build, so `cmake --build` then `ctest` exercises the
-  # DLL that build produced. Two entries: the plugin alone, and the plugin with nDisplay and the
-  # BwAudioNDisplay companion enabled. The first is the proof that BwAudio needs no nDisplay.
+  # DLL that build produced. Two entries: the plugin with the BwAudioNDisplay companion in the
+  # Plugins folder but not enabled (what installing a release gives a project), and the plugin with
+  # nDisplay and the companion enabled. The first is the proof that BwAudio needs no nDisplay, and
+  # it fails if Unreal mounted the companion or nDisplay unasked.
   set(BWA_UNREAL_ROOT "" CACHE PATH
       "Unreal Engine install (the folder holding Engine/); set it to run the Unreal automation suite under ctest")
   set(BWA_UNREAL_TEST_DIR "${CMAKE_SOURCE_DIR}/build-unreal" CACHE PATH
