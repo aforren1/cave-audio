@@ -43,10 +43,10 @@ capture. The other two GUI tools, `bwa_layout_tool` and `bwa_playground`, are no
 They are raylib plus Dear ImGui, so `-DBWA_BUILD_PLAYGROUND=ON` builds them on Linux as well, and
 their `--tests` suites pass there against a display or under `xvfb-run`.
 
-Build system: CMake, with MSVC (Visual Studio 2022 toolset) on Windows and gcc or clang
-elsewhere. The core is C (C11 with `stdatomic.h`); Steam Audio and ASIO glue are C/C++. Off
-Windows the library builds with `-fvisibility=hidden`, so the public ABI is what `BWA_API` marks
-and nothing else.
+Build system: CMake, with MSVC 19.38 or later (Visual Studio 2022 version 17.8 or later) on
+Windows and gcc or clang elsewhere. The core is C (C11 with `stdatomic.h`); Steam Audio and ASIO
+glue are C/C++. Off Windows the library builds with `-fvisibility=hidden`, so the public ABI is
+what `BWA_API` marks and nothing else.
 
 MSVC gates C11 atomics behind `/experimental:c11atomics`. CMake applies that flag per source
 file, and source properties are directory-scoped so one entry covers every target that compiles
@@ -54,6 +54,29 @@ the file. The list is `rt.c`, `stream.c`, `assets.c`, `fdn.c`, `natnet.c`, `engi
 `null_sink.c`, `profile_self.c`, `steam_scene.c`, `steam_path.c` and `steam_reflect.c`, plus the
 test sources that reach the atomics directly (`test/os_test.c`, `test/natnet_test.c`,
 `test/audio_sink_test.c`, `test/rt_feature_test.c`).
+
+**The minimum compiler on Windows is MSVC 19.38**, which is toolset 14.38 from Visual Studio 2022
+version 17.8. CMake stops at configure time when the compiler is older. MSVC 19.35 to 19.37 have a
+defective `/experimental:c11atomics`. They reject an atomic pointer written as `_Atomic(T*)` with
+error C7706, which is the form of the tracker slot in `rt.c`. They accept `T* _Atomic`, but they
+generate wrong code for each load and store of it, and they give only warnings C4047 and C4024.
+Do not change the declaration in `rt.c` to make an old compiler accept it: the engine then
+builds, and `rt_set_tracker` does not store the pointer.
+
+One Visual Studio 2022 installation can hold more than one v143 toolset, and its default can be
+an old one. In that condition the "Visual Studio 17 2022" generator selects the old toolset
+although a good one is installed. The CMake output shows the selected compiler in the line
+`The C compiler identification is MSVC ...`. The installed toolsets are the directory names in
+`VC\Tools\MSVC` of the Visual Studio installation. To select one, use a new build directory and
+give its full name to MSBuild:
+
+```
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_VS_GLOBALS=VCToolsVersion=14.44.35207
+```
+
+Do not use `-T version=14.44` for this. In that condition CMake reads the newest toolset as the
+default and changes nothing, so the old toolset stays selected and CMake does not say so.
+`-T version=` selects only a toolset that has its own directory in `VC\Auxiliary\Build`.
 
 `src/tracking/pose.h` is the one HEADER that carries `stdatomic.h`, so `rt.h` and `natnet.h` forward-declare
 `PoseSlot` instead of including it. Include `pose.h` only where the seqlock is actually used, or

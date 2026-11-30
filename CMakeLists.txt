@@ -115,6 +115,28 @@ if(BWA_ENGINE_SDK)
   return()
 endif()
 
+# MSVC before 19.38 (toolset 14.38, Visual Studio 2022 version 17.8) cannot build the engine, and
+# the failure it shows invites a wrong fix. Its /experimental:c11atomics rejects _Atomic(T*) with
+# C7706 (rt.c's tracker slot). The spelling it does accept, `T* _Atomic`, compiles with no error
+# to wrong code: measured on 19.36, the engine builds and rt_set_tracker stores nothing.
+# Stop here instead, before anything is fetched. A Visual Studio 2022 install can default
+# to an old side-by-side v143 toolset while it also carries a good one, so the message says how to
+# select one. It names CMAKE_VS_GLOBALS and not `-T version=`: in that install state CMake takes
+# `-T version=<newest>` for the default and changes nothing, so the old toolset still compiles.
+# Below the SDK-mode return on purpose: that mode compiles nothing from src/.
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 19.38)
+  message(FATAL_ERROR
+    "bw_audio: MSVC ${CMAKE_C_COMPILER_VERSION} is too old to build the engine. "
+    "The minimum is MSVC 19.38 (toolset 14.38, Visual Studio 2022 version 17.8). "
+    "Older compilers reject or miscompile C11 atomic pointers under /experimental:c11atomics.\n"
+    "Update Visual Studio, or select a newer toolset that is already installed. The installed "
+    "toolsets are the directory names in VC/Tools/MSVC of the Visual Studio installation. Use a "
+    "new build directory and give one of those names to MSBuild, for example:\n"
+    "  cmake -S . -B build -G \"Visual Studio 17 2022\" -A x64 "
+    "-DCMAKE_VS_GLOBALS=VCToolsVersion=14.44.35207\n"
+    "See docs/build.md, \"Platform\".")
+endif()
+
 # The gcc/clang counterpart of the /W4 the MSVC targets carry. Applied per target below, not
 # globally, so the fetched third-party sources keep their own warning levels.
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
