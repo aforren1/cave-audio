@@ -336,8 +336,17 @@ The catch is copyleft. Pick the case that matches how you ship:
   distribution condition). Use freely.
 - **Shipping closed** → take the proprietary ASIO license (the other half of the dual).
 
+**Unreal is a special case.** The Unreal Engine EULA does not let the engine be combined with
+code whose license puts other terms on the engine, and it names the GPL. GPLv3 requires the
+complete application to be offered under GPLv3. So "distributed under GPLv3" is not available
+for an Unreal application that contains the GPL build of `bw_audio.dll`: only the internal and
+the closed cases are. The closed case needs more than the proprietary ASIO license, because
+`bw_audio` and the Unreal plugins are GPLv3 too. Their copyright holder can ship them under other
+terms; a third party cannot. Distributing the plugins as source, as the release does, combines
+nothing and is not affected.
+
 This is the shape of the issue, not legal advice. Confirm against the current SDK
-license text.
+license text and the current Unreal Engine EULA.
 
 ### imgui_test_engine licensing
 
@@ -371,7 +380,8 @@ so:
 
 - **The tag** (`v0.3.0`) names the release. `tools/upm/pack.ps1` stamps it into the packaged
   `package.json` and `tools/godot/pack.ps1` into the Godot manifest at build time, so the committed manifests are a permanent
-  `0.0.0-dev` placeholder.
+  `0.0.0-dev` placeholder. `tools/unreal/pack.ps1` does the same for `VersionName` in the two
+  `.uplugin` files, and stops when the tag is not the version the engine DLL reports.
 - **`BWA_VERSION_*` in `include/bw_audio.h`** is what `bwa_get_version()` returns and what the
   Python wheels, the MEX gateways and the CMake package report. `tools/release.ps1` sets it to the
   tag it cuts, and CI fails a `v*` tag whose header says something else, first thing in the
@@ -479,6 +489,9 @@ the fixed-name handoff the `package` job downloads.
   Session tab runs the first three from beside itself.
 - **The Godot binding is built AND tested.** Unlike the imgui tools, Godot's `--headless` needs
   no display, so its scene tests run on the runner (against a cached editor download).
+- **The Unreal binding is neither built nor tested here.** A hosted runner has no Unreal Engine,
+  and Epic publishes no Windows container image that can compile. The `package` job packs the
+  plugins as source, and the automation suite runs on a developer machine (`-DBWA_UNREAL_ROOT`).
 - **`bw_audio.dll` stands alone.** Steam Audio is linked statically, so a with-SDK build and a
   no-SDK build ship the same one file and there is nothing to keep beside it. The DLL never looks
   for a `phonon.dll`, so delete any copy you find next to an engine build.
@@ -687,9 +700,9 @@ on `windows-latest`, `ubuntu-latest` and `macos-latest`, and every release wheel
 
 `package` compiles nothing. It waits for all five build jobs
 (`needs: [windows, android, linux, macos, wheels]`), downloads the four pack inputs and the
-release wheels, packs the Godot addon, the Unity package and the MATLAB toolbox, and on a tag
-creates the release. Each package carries every platform's engine library, which is why one job
-has to see them all. Keeping it apart from the build jobs lets the longest job in the matrix start
+release wheels, packs the Godot addon, the Unity package, the Unreal plugins and the MATLAB
+toolbox, and on a tag creates the release. Each package carries every platform's engine library
+(the Unreal plugins carry the Windows one only), which is why one job has to see them all. Keeping it apart from the build jobs lets the longest job in the matrix start
 at once instead of behind the cross-builds, and it keeps the per-platform engine artifacts
 available when packing fails, because the job that built each one uploads it.
 
@@ -709,6 +722,13 @@ available when packing fails, because the job that built each one uploads it.
   release after 0.23.2. Re-running the failed jobs of a release leaves an existing tag alone. A
   full rebuild makes different binaries and so a different commit, and the publish step then
   fails before it pushes: a published tag is never moved.
+- **The Unreal plugins pack every run** as `unreal-plugins-<ver>-r<N>` and, on a tag, as their
+  own release asset. `tools/unreal/pack.ps1` stages both plugins as source with the Windows engine
+  inside `BwAudio`, and stops when the DLL and the header are not one version. A tag also updates
+  the `unreal` distribution branch and tags the commit `unreal/v<version>`, which a project takes
+  as a git submodule under `Plugins/`. CI does not compile the plugins, because a hosted runner
+  has no Unreal Engine. The compile check is the automation suite run against the staged tree on
+  a machine that has one: see `bindings/unreal/README.md`, "Distribution".
 - **The MATLAB toolbox** is assembled as `bw_audio-matlab/`: `+bwa`, the examples, the README,
   the licenses, and `bin/win64`, `bin/glnxa64` and `bin/maca64`, each holding that platform's two
   MEX files plus the one engine library both of them load. The job asserts all six MEX files are
@@ -719,11 +739,14 @@ available when packing fails, because the job that built each one uploads it.
 
 #### Release assets
 
-A release carries EIGHTEEN assets, because workflow artifacts expire (30 days) and a release
+A release carries NINETEEN assets, because workflow artifacts expire (30 days) and a release
 doesn't:
 
 - `com.brainworks.bw_audio-<ver>.tgz`: the Unity package.
 - `bw_audio-godot-<ver>.zip`: the installable Godot addon.
+- `bw_audio-unreal-<ver>.zip`: the two Unreal plugins as source, with the Windows engine (the
+  DLL, the import library and the header) inside `BwAudio`. Unzip it into a project's `Plugins`
+  folder and build the project.
 - `bw_audio-win64-<tag>.zip`: the engine itself (`bw_audio.dll`/`.lib`/`.pdb`, `bw_audio.h`, and
   the tools). This is the durable download for a C/C++ consumer or the CAVE machine.
 - `bw_audio-android-<tag>.zip`: the Android engine, `libbw_audio.so` for `arm64-v8a` and `x86_64`
@@ -763,7 +786,9 @@ doesn't:
 All ship under GPLv3. The `.zip` carries `LICENSE`, `THIRD_PARTY-NOTICES.md`, and `DIST.txt`,
 which names the commit and links the complete source; the `.tgz` carries the same inside it, and
 both point at the two source assets for the third-party code the repo fetches rather than
-vendors. An app that ships this DLL to third parties inherits GPLv3; see the ASIO section.
+vendors. An app that ships this DLL to third parties inherits GPLv3; see the ASIO section. An
+Unreal application cannot take GPLv3 on, so it must not be shipped with this DLL at all; the same
+section says why.
 
 Two constraints to know before you change any of this:
 

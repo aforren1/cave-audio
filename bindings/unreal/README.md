@@ -5,13 +5,16 @@ control (source positions, triggers, the listener pose) over the engine's C ABI.
 crosses the boundary.** The engine renders the CAVE's speaker array over ASIO/Dante and a binaural
 monitor. Nothing goes through Unreal's audio mixer.
 
-Two plugins and a test host:
+Two plugins:
 
 - **`BwAudio/`**: the binding. The native engine as an external module, a runtime module (C++
   components with Blueprint exposure) and an editor module.
 - **`BwAudioNDisplay/`**: the nDisplay integration. Enable it in every nDisplay project. `BwAudio`
   itself links no nDisplay, so it builds and runs in a project without it.
-- **`test/`**: the automation suite and the script that runs it.
+
+<!-- dev -->
+In the repository, **`test/`** beside them holds the automation suite and the script that runs it.
+<!-- /dev -->
 
 Built and tested against **Unreal Engine 5.8** on **Windows x64**. No other engine version and no
 other platform has been tried. The code calls the C ABI directly from the class that owns each
@@ -38,16 +41,61 @@ can call any `bwa_*` function on `ABwaEngine::GetHandle()`, from the game thread
 
 ## Install
 
-1. Copy `BwAudio` (and `BwAudioNDisplay` for an nDisplay project) into your project's `Plugins`
-   folder. The project needs a C++ target: the plugins ship as source.
-2. Stage the native engine into `BwAudio`. It is build output and is not in the repository.
-   - From a build of this repository: build the `bw_audio` CMake target. Its post-build step
-     copies the DLL, the import library and the header into the plugin.
-   - From a release download: `powershell -ExecutionPolicy Bypass -File tools\unreal\stage.ps1
-     -From <the unpacked release>`.
-3. Enable the plugin and build the project.
+Both plugins ship as source, and Unreal compiles them with the project. The project needs a C++
+target and Visual Studio. The native engine is the one prebuilt file. A release carries it inside
+`BwAudio`.
 
-The three staged files:
+### From a release
+
+1. Download `bw_audio-unreal-<version>.zip` from the
+   [Releases](https://github.com/aforren1/cave-audio/releases) page.
+2. Unzip it into the project's `Plugins` folder. You get `Plugins/BwAudio` and
+   `Plugins/BwAudioNDisplay`.
+3. Build the project.
+
+### From git
+
+The `unreal` branch holds the same two folders at its root, with the engine inside. Add it as a
+submodule under `Plugins`, then pin it to a release:
+
+```
+git submodule add -b unreal https://github.com/aforren1/cave-audio.git Plugins/cave-audio
+git -C Plugins/cave-audio checkout unreal/v<version>
+```
+
+Unreal finds a plugin in any subfolder of `Plugins`. The `v<version>` tags point at `main`, where
+the engine is not committed, so a release of the plugins is `unreal/v<version>`.
+
+### Which plugin is on
+
+- `BwAudio` is on as soon as it is in the `Plugins` folder.
+- `BwAudioNDisplay` is off until you enable it: tick it in **Edit > Plugins**, or add
+  `{ "Name": "BwAudioNDisplay", "Enabled": true }` to the `Plugins` list of the `.uproject`. Enable
+  it in an nDisplay project only, because it turns nDisplay on.
+
+### A project in git
+
+A stock Unreal `.gitignore` ignores `Binaries/`, and many ignore `*.dll` and `*.lib` too. Each
+plugin folder of a release has its own `.gitignore`, which keeps the engine's files and ignores
+the build output beside them. Commit the plugin folders as they are. A plugin that lost the engine
+on the way fails the build with a message that names the missing file.
+
+<!-- dev -->
+### From a checkout of this repository
+
+The engine is build output and is not in the repository. Stage it into `BwAudio`, then copy or
+link the two plugin folders into a project's `Plugins` folder.
+
+- From a build of this repository: build the `bw_audio` CMake target. Its post-build step copies
+  the DLL, the import library and the header into the plugin.
+- From a release download of the engine: `powershell -ExecutionPolicy Bypass -File
+  tools\unreal\stage.ps1 -From <the unpacked release>`.
+
+`powershell -File tools\unreal\pack.ps1` builds the release zip from a checkout. See
+[Distribution](#distribution).
+<!-- /dev -->
+
+### The engine's three files
 
 ```
 BwAudio/Binaries/ThirdParty/BwAudioLibrary/Win64/bw_audio.dll
@@ -62,9 +110,22 @@ stable within a major.minor.
 
 The build fails early, with a message that names these paths, when a file is missing.
 
-> **License:** the engine is **GPLv3** (`bw_audio.dll` links the ASIO SDK under its GPLv3 option).
-> Internal use never triggers copyleft. Shipping an Unreal application that contains this DLL to
-> third parties places that application under GPLv3. See [`docs/build.md`](../../docs/build.md).
+> **License:** the engine and these plugins are **GPLv3**, and `bw_audio.dll` links the ASIO SDK
+> under its GPLv3 option.
+>
+> - **Internal use is not affected.** Copyleft is a condition on distribution. A lab that runs
+>   its own build on its own rig distributes nothing.
+> - **Do not distribute an Unreal application that contains this DLL.** GPLv3 requires the
+>   complete application to be offered under GPLv3. The Unreal Engine EULA does not let the
+>   engine be combined with code whose license puts other terms on the engine, and it names the
+>   GPL. The two conditions cannot both be met, so there is no compliant way to ship that
+>   application to third parties.
+> - **To ship**, the application needs an engine that is not under GPLv3: a build with the ASIO
+>   SDK under Steinberg's proprietary license, and `bw_audio` and these plugins under other terms
+>   from their copyright holder. See [`docs/build.md`](../../docs/build.md).
+>
+> This is a summary and not legal advice. Read the current
+> [Unreal Engine EULA](https://www.unrealengine.com/eula/unreal) before you distribute anything.
 
 ## Files under Content/BwAudio
 
@@ -210,7 +271,8 @@ with the scene.
 ## nDisplay
 
 In Unreal a CAVE is an nDisplay cluster: several nodes run the same level, and exactly one may
-open the audio device. Enable **`BwAudioNDisplay`** beside `BwAudio`. There is nothing to wire.
+open the audio device. Enable **`BwAudioNDisplay`** beside `BwAudio`: it is off until the project
+enables it (see [Install](#which-plugin-is-on)). There is nothing else to wire.
 
 - **The primary node owns audio.** It creates the native engine and opens the device. Every other
   node keeps the rig in the level and does nothing with it: no native engine, no device, no desk
@@ -257,8 +319,8 @@ zero, false or silent on every other node. Never drive visuals or trial flow fro
 cluster: read them on the owner and send them through an nDisplay cluster event.
 
 What has been run: the automation suite with nDisplay enabled, and a two-node cluster on one
-machine, headless, on the offline sink (see Tests). What has not: a real multi-machine cluster,
-failover, and a cluster whose primary holds an audio interface.
+machine, headless, on the offline sink. What has not: a real multi-machine cluster, failover, and
+a cluster whose primary holds an audio interface.
 
 ## Test a rig level at your desk
 
@@ -321,6 +383,7 @@ build**, so there is no in-headset view there.
 - The DLL stays loaded for the life of the process. The engine is created and destroyed per play
   session.
 
+<!-- dev -->
 ## Tests
 
 `test/BwaTestHost` is a throwaway host project. Its automation tests spawn the real components in
@@ -335,7 +398,9 @@ ctest --test-dir build -C RelWithDebInfo -R unreal_automation
 
 Without `BWA_UNREAL_ROOT` the tests are not registered. Two entries:
 
-- **`unreal_automation`**: `BwAudio` alone. This is the proof that it needs no nDisplay.
+- **`unreal_automation`**: `BwAudio` enabled, with `BwAudioNDisplay` in the `Plugins` folder and
+  not enabled, as a release unzips. This is the proof that `BwAudio` needs no nDisplay. The run
+  fails if Unreal mounted the companion or nDisplay.
 - **`unreal_automation_ndisplay`**: nDisplay and `BwAudioNDisplay` enabled, the nDisplay tests
   added, then a real two-node nDisplay cluster launched headless on this machine. The primary
   must own audio, and the secondary must be inert.
@@ -343,7 +408,8 @@ Without `BWA_UNREAL_ROOT` the tests are not registered. Two entries:
 `test/run_unreal_tests.cmake` stages the project, builds it, runs `UnrealEditor-Cmd` with
 `-NullRHI -nosound`, and judges the run from the automation report with a floor on the test
 count. `-DPACKAGE=ON` also cooks and stages the game and runs the staged executable, to check that
-the DLL, a loose layout and a loose clip are found there.
+the DLL, a loose layout and a loose clip are found there. `-DPLUGINS_FROM=<dir>` takes the two
+plugin folders from another place than this repository: see [Distribution](#distribution).
 
 The suite uses the **manual sink** and pumps blocks itself (`bwa_render_block`). Audio time moves
 only when a test renders, and world time only when a test ticks, so "a clip shorter than a frame
@@ -351,6 +417,39 @@ fires `OnFinished` exactly once" is decided by construction, and a scheduled ons
 the sample in the rendered output. Two tests run the **null sink** instead, for the real audio
 thread, and wait in wall time. The occlusion test waits in wall time too: the acoustics sim is the
 engine's own thread.
+
+## Distribution
+
+The release zip is the distribution. `tools/unreal/pack.ps1` builds it:
+
+```
+powershell -File tools\unreal\pack.ps1 -WindowsFrom build
+```
+
+`-WindowsFrom` is a folder that holds a built engine: a build tree, a Windows release zip, or the
+CI pack input. Without it the script packs the three files already staged into the plugin, which
+are the last configuration built and can be Debug. The script:
+
+- stages both plugin folders into `build/unreal/plugins`, without build output;
+- loads the DLL, reads its version, and stops when the header does not have the same one;
+- stamps the version into both staged `.uplugin` files. The committed `VersionName` is a
+  placeholder for a checkout;
+- writes the `.gitignore` files a consumer's repository needs, the licenses and `DIST.txt`;
+- removes the regions of this README that the `<!-- dev -->` markers enclose, and rewrites every
+  reference to a repository doc into a permalink;
+- writes `dist/unreal/bw_audio-unreal-<version>.zip` and checks the archive's contents.
+
+To check that the zip is complete, run the suite against the staged tree and not the repository:
+
+```
+cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo> -DPROJECT_DIR=<scratch> -DMIN_TESTS=63 -DPLUGINS_FROM=<repo>/build/unreal/plugins -P bindings/unreal/test/run_unreal_tests.cmake
+```
+
+CI packs the zip on every run and attaches it to the release on a tag. On a tag it also pushes the
+staged tree to the `unreal` branch and tags that commit `unreal/v<version>`. **CI does not compile
+the plugins**: a hosted runner has no Unreal Engine. The suite above, on a machine that has one, is
+the only compile check, so run it before a release tag.
+<!-- /dev -->
 
 ## API surface
 

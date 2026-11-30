@@ -1,7 +1,8 @@
 // BwAudioLibrary - the native bw_audio engine as an external module: the header, the import
 // library and the DLL. None of the three is committed. The CMake build stages them after every
 // build of the bw_audio target (root CMakeLists.txt, "stage the engine into the Unreal plugin"),
-// and tools/unreal/stage.ps1 stages a release download the same way.
+// and tools/unreal/stage.ps1 stages a release download the same way. A release of the plugins
+// (tools/unreal/pack.ps1) carries all three in place.
 //
 //   Source/ThirdParty/BwAudioLibrary/include/bw_audio.h        the ABI the binding compiles against
 //   Source/ThirdParty/BwAudioLibrary/<Platform>/bw_audio.lib   the import library
@@ -23,8 +24,9 @@ public class BwAudioLibrary : ModuleRules
 		if (!File.Exists(Path.Combine(IncludeDir, "bw_audio.h")))
 		{
 			throw new BuildException("BwAudio: " + Path.Combine(IncludeDir, "bw_audio.h") + " is missing. " +
-				"The engine header and binaries are build output: build the bw_audio CMake target, " +
-				"or run tools/unreal/stage.ps1 against a release download.");
+				"A release of the plugin carries the engine header and binaries: install it again from the release zip, " +
+				"and check that version control did not ignore them. In a checkout of the repository they are build " +
+				"output: build the bw_audio CMake target, or run tools/unreal/stage.ps1 against a release download.");
 		}
 		PublicSystemIncludePaths.Add(IncludeDir);
 
@@ -37,8 +39,10 @@ public class BwAudioLibrary : ModuleRules
 			string Dll = Path.Combine(PluginDirectory, "Binaries", "ThirdParty", "BwAudioLibrary", "Win64", "bw_audio.dll");
 			if (!File.Exists(Lib) || !File.Exists(Dll))
 			{
-				throw new BuildException("BwAudio: the staged engine is incomplete. Expected " + Lib +
-					" and " + Dll + ". Build the bw_audio CMake target, or run tools/unreal/stage.ps1.");
+				throw new BuildException("BwAudio: the engine is incomplete. Expected " + Lib +
+					" and " + Dll + ". A release of the plugin carries both: install it again from the release zip, " +
+					"and check that version control did not ignore them (a stock Unreal .gitignore ignores Binaries/). " +
+					"In a checkout of the repository, build the bw_audio CMake target or run tools/unreal/stage.ps1.");
 			}
 			PublicAdditionalLibraries.Add(Lib);
 			PublicDelayLoadDLLs.Add("bw_audio.dll");

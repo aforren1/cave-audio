@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
 	"Version": 1,
-	"VersionName": "0.23.3",
+	"VersionName": "0.0.0-dev",
 	"FriendlyName": "BwAudio",
 	"Description": "Control client for the bw_audio spatial audio engine: a speaker array over ASIO/Dante and a binaural monitor. Unreal sends control only (triggers, source positions, the listener pose); no rendered audio crosses the boundary.",
 	"Category": "Audio",

@@ -705,6 +705,16 @@ bindings/
                        project it stages (the suite pumps the MANUAL sink itself, so it is lockstep, not
                        wall-clock; -DNDISPLAY=ON adds a real two-node cluster probe). Raw audio files live
                        in Content/BwAudio and must be staged NonUFS for a packaged build.
+                       DISTRIBUTION: tools/unreal/pack.ps1 stages both plugins as SOURCE plus the
+                       Windows engine into build/unreal/plugins and zips them (bw_audio-unreal-<ver>.zip,
+                       unzip into Plugins/); a tag also publishes that stage to the `unreal` branch,
+                       tagged unreal/v<ver>, for a submodule under Plugins/. The pack loads the DLL and
+                       refuses a header of another version. BwAudioNDisplay.uplugin says
+                       "EnabledByDefault": false, because Unreal enables anything it finds in a
+                       project's Plugins folder and this one drags nDisplay in; the plain suite keeps
+                       the companion in Plugins/ unlisted and fails if Unreal mounted it. CI packs but
+                       CANNOT COMPILE the plugins (no Unreal on a hosted runner): the compile check is
+                       the suite run with -DPLUGINS_FROM=build/unreal/plugins on a machine with UE.
 cmake/                 bw_audioConfig.cmake.in + bwa_bindings.cmake. The first is the package config
                        the ENGINE SDK installs (`cmake --install <build> --prefix <sdk> --component
                        bwa_sdk`), which is how a binding links a PREBUILT engine instead of
@@ -770,15 +780,16 @@ The `linux` and `macos` jobs SHIP the same way since 2026-09-15: each builds its
 GDExtension (both flavours) and uploads a standalone engine artifact (`bw_audio-linux-x64-<ver>`,
 `bw_audio-macos-universal-<ver>`, the latter a UNIVERSAL x86_64+arm64 build) plus a fixed-name
 `linux-pack-input` / `macos-pack-input` the `package` job downloads. So both bindings now carry FOUR
-platforms' engine libraries and a tagged release has EIGHTEEN assets (nine of them Python wheels,
-see below).
+platforms' engine libraries and a tagged release has NINETEEN assets (nine of them Python wheels,
+see below; the nineteenth is the Unreal plugins zip, added on the unreal-dev branch and not yet
+through a tagged run).
 
 BUILDING AND PACKING ARE TWO JOBS since 2026-09-16. `windows` builds and tests the Windows engine
 and every binding that links it, waits for NOTHING, and ends by uploading its own fixed-name
 `windows-pack-input` the way the other three jobs do. `package` is the one that waits (`needs:
 [windows, android, linux, macos, wheels]`): it compiles nothing, downloads the four pack inputs plus
-the release wheels, packs the Godot addon, the Unity package and the MATLAB toolbox, and on a tag
-cuts the release. The per-platform engine artifacts are uploaded by the jobs that built them, so
+the release wheels, packs the Godot addon, the Unity package, the Unreal plugins and the MATLAB
+toolbox, and on a tag cuts the release. The per-platform engine artifacts are uploaded by the jobs that built them, so
 they survive a packing failure. Two consequences in the scripts: the windows job now builds the
 `template_release` Godot flavour itself (the pack used to), and `tools/godot/pack.ps1` has a
 `-WindowsFrom` switch beside its three cross-platform ones. Two wrinkles worth knowing: the Godot addon keeps the Linux engine
@@ -1398,7 +1409,7 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
   and otherwise says UNDETERMINED: a 3-speaker "OK" from positions alone would be a guess. And the
   room frame's right is -x (right-handed, +y up, +z ahead): the runbook said "step right, +x grows"
   until 2026-09-29, which would have sent someone to mirror a correct Motive setup.
-- **A shipped artifact must not cite a doc it does not ship.** Both packs run
+- **A shipped artifact must not cite a doc it does not ship.** All three packs (Unity, Godot, Unreal) run
   `tools/dist/doc-pointers.ps1`, which rewrites repo-doc references in the staged tree to
   permalinks at the packed commit and then fails the pack on any relative `.md` reference the
   stage cannot satisfy. The 0.4.0 Godot zip shipped three dangling ones.

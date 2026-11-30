@@ -22,8 +22,10 @@
 # than after them, which is where most of this workflow's wall time used to go. It ends by handing
 # over a fixed-name `windows-pack-input`, the same way the other three jobs do. `package` is the
 # one that waits (`needs: [windows, android, linux, macos, wheels]`): it downloads the four pack
-# inputs plus the release wheels, packs the Godot addon, the Unity package and the MATLAB toolbox,
-# and on a tag creates the release. It compiles nothing. The per-platform engine artifacts are
+# inputs plus the release wheels, packs the Godot addon, the Unity package, the Unreal plugins and
+# the MATLAB toolbox, and on a tag creates the release. It compiles nothing, which for the Unreal
+# plugins means NOTHING IN THIS WORKFLOW COMPILES THEM: they ship as source and no runner has an
+# Unreal Engine. The per-platform engine artifacts are
 # uploaded by the jobs that built them, so they exist even when packing fails.
 #
 # Scope (deliberate, see third_party/README.md):
@@ -706,7 +708,8 @@ jobs:
   #
   # It COMPILES NOTHING. Every binary it ships was built and tested by the job that owns that
   # platform and arrived in that job's fixed-name pack input; this one downloads the four, packs
-  # the Godot addon, the Unity package and the MATLAB toolbox, and on a tag creates the release.
+  # the Godot addon, the Unity package, the Unreal plugins (source plus the Windows engine) and the
+  # MATLAB toolbox, and on a tag creates the release.
   # Splitting it out of the windows job is what lets the Windows engine build start at t=0.
   #
   # The wheels job is in `needs` for the release: it builds the manylinux and universal2 wheels,
@@ -863,6 +866,29 @@ jobs:
           if ($env:TAG) { $a.Version = $env:TAG }           # the tag is the version; pack stamps it into the manifest
           ./tools/upm/pack.ps1 @a
 
+      # The Unreal plugins. Packed on EVERY run for the same reason as the Unity package: a zip that
+      # lost the engine, or a README citing a doc it does not ship, fails the build rather than the
+      # release. Both plugins are SOURCE, so the only binary in the zip is the Windows engine the
+      # windows job built and tested, taken from its pack input like every other pack here.
+      #
+      # What this does NOT do is compile the plugins: that needs an Unreal Engine install, and a
+      # hosted runner has none. The pack checks what can be checked without one (the DLL and the
+      # header are one version, the archive holds every file Build.cs refuses to build without,
+      # the companion plugin is off by default). The compile check is the automation suite on a
+      # machine with Unreal, run against the staged tree: bindings/unreal/README.md, "Distribution".
+      - name: Pack Unreal plugins
+        id: packue
+        shell: pwsh
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+        run: |
+          # pack-windows/dist is the engine bundle the windows job staged: RelWithDebInfo/ holds
+          # the DLL and the import library, and bw_audio.h is at its top. pack.ps1 looks in
+          # RelWithDebInfo before anything else, so the Debug pair beside it is never taken.
+          $a = @{ WindowsFrom = (Resolve-Path 'pack-windows/dist').Path; OutDir = 'dist/unreal' }
+          if ($env:TAG) { $a.Version = $env:TAG }
+          ./tools/unreal/pack.ps1 @a
+
       # ---- the MATLAB and Octave toolbox ---------------------------------------------------------
       # ONE folder a MATLAB or Octave user unzips and adds to their path, carrying every platform's
       # MEX files. A MEX is per platform AND per interpreter (.mexw64/.mexa64/.mexmaca64 against
@@ -946,8 +972,16 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      - name: Upload artifact (Unreal plugins)
+        uses: actions/upload-artifact@v7
+        with:
+          name: unreal-plugins-${{ steps.packue.outputs.version }}-r${{ github.run_number }}
+          path: dist/unreal/
+          retention-days: 30
+          if-no-files-found: error
+
       # ---- release (tags only) -------------------------------------------------------------------
-      # The Release IS the distribution - there is no registry. EIGHTEEN assets: seven audiences
+      # The Release IS the distribution - there is no registry. NINETEEN assets: eight audiences
       # want different bytes, nine of them are the Python wheels (three interpreters on each of the
       # three desktops), and the last two are the GPLv3 corresponding source that must accompany
       # all of it:
@@ -959,6 +993,10 @@ jobs:
       #                                      every platform, in both the editor and template_release
       #                                      flavours). Unzip into a project; a GDExtension loads on
       #                                      open, nothing to enable.
+      #   bw_audio-unreal-<ver>.zip           the two Unreal plugins as SOURCE, with the Windows engine
+      #                                      (dll + import lib + header) inside BwAudio. Unzip into a
+      #                                      project's Plugins folder and build the project. Nothing
+      #                                      in CI has compiled them: there is no Unreal on a runner.
       #   bw_audio-win64-<tag>.zip            the engine itself: dll/lib/pdb + bw_audio.h + the tools.
       #                                      The durable home for the native side - workflow artifacts
       #                                      expire, a release does not.
@@ -994,7 +1032,7 @@ jobs:
       # Keep the engine bundle a .zip, and the package the only .tgz on the release. Every UPM registry
       # speaks the npm protocol and keys on a single publishable tarball, so should this ever be listed
       # on one, that stays a config change rather than a rebuild. It costs nothing to preserve.
-      - name: Release (four engine zips + Godot addon + Unity package tarball + MATLAB toolbox + nine Python wheels + the two source zips)
+      - name: Release (four engine zips + Godot addon + Unity package tarball + Unreal plugins + MATLAB toolbox + nine Python wheels + the two source zips)
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
@@ -1006,6 +1044,8 @@ jobs:
           # rather than anything registry-shaped, because Godot's Asset Library wants a public
           # repo laid out as an installable project, which this is not.
           $gd  = (Get-Item dist/godot/*.zip).FullName
+          # The Unreal plugins: unzip into a project's Plugins folder. Source plus the engine.
+          $ue  = (Get-Item dist/unreal/*.zip).FullName
 
           # The engine bundle: what the windows job staged in its dist/ and handed over. GPLv3
           # travels with it - LICENSE, THIRD_PARTY-NOTICES.md and DIST.txt (which names the commit
@@ -1089,10 +1129,11 @@ jobs:
           $whl | ForEach-Object { Write-Host "release wheel: $(Split-Path $_ -Leaf)" }
 
           $notes = @"
-          Windows x64, plus Android, Linux and macOS cross-builds. Seven downloads to use - the
-          **Unity package**, the **Godot addon**, the **MATLAB and Octave toolbox**, or the engine
-          itself for **Windows**, **Android**, **Linux** or **macOS** - plus the **ASIO SDK source**
-          and the **Steam Audio source** (corresponding source; see License below).
+          Windows x64, plus Android, Linux and macOS cross-builds. Eight downloads to use - the
+          **Unity package**, the **Godot addon**, the **Unreal plugins**, the **MATLAB and Octave
+          toolbox**, or the engine itself for **Windows**, **Android**, **Linux** or **macOS** -
+          plus the **ASIO SDK source** and the **Steam Audio source** (corresponding source; see
+          License below).
 
           ## Unity
 
@@ -1116,6 +1157,21 @@ jobs:
           no plugin to enable. Requires **Godot 4.4+** (built against 4.7). The addon carries the
           editor and export libraries for **Windows x64**, **Linux x86_64** and **macOS universal**,
           plus the **Android arm64-v8a** export library.
+
+          ## Unreal
+
+          Download ``bw_audio-unreal-*.zip`` below and unzip it into your project's ``Plugins``
+          folder, so you end up with ``Plugins/BwAudio`` and ``Plugins/BwAudioNDisplay``, then build
+          the project. Both plugins are **source**: Unreal compiles them with the project, so it
+          needs a C++ target and Visual Studio. The engine (``bw_audio.dll``, **Windows x64**) is
+          inside ``BwAudio``. ``BwAudioNDisplay`` is off until you enable it, and belongs in an
+          nDisplay project only. Built and tested against **Unreal Engine 5.8**; the release build
+          itself does not compile them. (Or take them from git, pinned to this release: add the
+          ``unreal`` branch as a submodule under ``Plugins`` and check out ``unreal/$tag``. Like the
+          Unity tag above, that one is made by the last step of the release run.) Launch with
+          ``-nosound``: the engine owns the device. **Do not distribute an Unreal application that
+          contains this DLL**: the GPLv3 and the Unreal Engine EULA cannot both be met for it. Use
+          on your own rig is not affected. See the license note in ``BwAudio/README.md``.
 
           ## Engine (C ABI, tools)
 
@@ -1206,10 +1262,11 @@ jobs:
           ``bw_audio-asio-sdk-src-$tag.zip`` and ``bw_audio-steam-audio-src-$tag.zip`` below (the two
           third-party sources compiled into the DLL).
           "@
-          # One .tgz (the Unity package) + the Godot addon .zip + the four engine .zips (Windows,
-          # Android, Linux, macOS) + the MATLAB toolbox .zip + the two corresponding-source .zips
-          # + the nine Python wheels. Keep the .tgz as the only package tarball - see the note above.
-          gh release create $tag $tgz $gd $zip $and $lnx $mac $mtb $src $sasrc @whl --title "bw_audio $tag" --notes $notes
+          # One .tgz (the Unity package) + the Godot addon .zip + the Unreal plugins .zip + the four
+          # engine .zips (Windows, Android, Linux, macOS) + the MATLAB toolbox .zip + the two
+          # corresponding-source .zips + the nine Python wheels. Keep the .tgz as the only package
+          # tarball - see the note above.
+          gh release create $tag $tgz $gd $ue $zip $and $lnx $mac $mtb $src $sasrc @whl --title "bw_audio $tag" --notes $notes
 
       # ---- distribution branches (tags only) ------------------------------------------------------
       # The gh-pages idea applied to the bindings. `main` stays source-only; each binding also gets a
@@ -1224,6 +1281,11 @@ jobs:
       #   godot  ->  addons/bw_audio/ at the root, for the Asset Library — which downloads a repo
       #              ARCHIVE at a specific commit, so the binaries must be IN the tree. A release
       #              asset cannot serve that entry, which is why this branch exists at all.
+      #   unreal ->  BwAudio/ and BwAudioNDisplay/ at the root, with the engine inside the first.
+      #              Unreal has no installer that takes a git ref, but a project in git takes the
+      #              branch as a SUBMODULE under Plugins/ (Unreal looks for .uplugin files in every
+      #              subfolder), pinned to unreal/v<version>. On main the engine is not committed,
+      #              so a submodule of main would be a plugin that does not build.
       #
       # Normal commits, never a force-push: an Asset Library entry pins a commit hash, and rewriting
       # history would eventually orphan a published one. The branches therefore grow by roughly the
@@ -1250,6 +1312,7 @@ jobs:
           $remote = "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           ./tools/dist/publish-branch.ps1 -Branch unity -Source build/upm/package -Version $v -RemoteUrl $remote -Tag "unity/v$v"
           ./tools/dist/publish-branch.ps1 -Branch godot -Source build/godot/addon -Version $v -RemoteUrl $remote -Tag "godot/v$v"
+          ./tools/dist/publish-branch.ps1 -Branch unreal -Source build/unreal/plugins -Version $v -RemoteUrl $remote -Tag "unreal/v$v"
 
       # ---- prune the handoff artifacts ------------------------------------------------------------
       # The four `*-pack-input` and three `*-engine-sdk` artifacts exist only to move files between

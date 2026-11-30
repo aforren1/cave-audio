@@ -1393,8 +1393,8 @@ one message that the control side applies as one commit.
 ## Unreal
 
 **Implemented as two UE 5 plugins: [`bindings/unreal/`](../bindings/unreal/).** Its
-[README](../bindings/unreal/README.md) is the manual: install, staging, the components, nDisplay,
-the tests. This section carries only what belongs in the cross-engine comparison. Start with the
+[README](../bindings/unreal/README.md) is the manual: install (a release zip or the `unreal`
+branch, both source plus the engine DLL), the components, nDisplay, the tests, distribution. This section carries only what belongs in the cross-engine comparison. Start with the
 **BwAudio Minimal Orbit** actor, the orbiting click on an `ABwaEngine` plus a
 `UBwaPushEmitterComponent`.
 
@@ -1474,6 +1474,10 @@ exists for in Unity. The `BwAudioNDisplay` companion plugin registers an `IBwaCl
 - **Failover is not followed.** The decision is made once.
 - It is a separate plugin, not a module of `BwAudio`, because every module of an enabled plugin is
   built: one that named nDisplay would pull it into every project that wants audio.
+- It is **off until the project enables it**. Unreal enables any plugin it finds in a project's
+  `Plugins` folder, and a release puts both plugins there, so the companion's descriptor says
+  `"EnabledByDefault": false`. An nDisplay project adds it to the `Plugins` list of its
+  `.uproject`.
 
 An explicit `FBwaCluster::OwnsAudioPredicate` wins over it. The README's nDisplay section has the
 frame relationship and what has been run.
