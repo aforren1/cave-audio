@@ -1,0 +1,98 @@
+// BwaStatics.h - the engine-free calls (no ABwaEngine needed), project settings, and the test
+// seams. Everything here is game-thread only, like every other bw_audio call.
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Engine/DeveloperSettings.h"
+#include "Kismet/BlueprintFunctionLibrary.h"
+#include "BwaTypes.h"
+#include "BwaStatics.generated.h"
+
+/** Project Settings > Plugins > BwAudio. */
+UCLASS(config = Game, defaultconfig, meta = (DisplayName = "BwAudio"))
+class BWAUDIO_API UBwaSettings : public UDeveloperSettings
+{
+	GENERATED_BODY()
+
+public:
+	/** The folder under the project's Content directory that holds everything the native engine
+	 *  opens by itself: speaker layouts, constraints.json and the audio files. The engine decodes
+	 *  .wav/.flac/.mp3 with its own decoder, so these are raw files, not imported assets. Every
+	 *  relative path on a BwAudio component is relative to this folder. A packaged build must
+	 *  stage it as loose files: add it to Project Settings > Packaging > "Additional Non-Asset
+	 *  Directories To Copy" (Tools > BwAudio > Check Project does that). */
+	UPROPERTY(config, EditAnywhere, Category = "Files")
+	FString ContentSubfolder = TEXT("BwAudio");
+
+	virtual FName GetCategoryName() const override { return TEXT("Plugins"); }
+};
+
+UCLASS()
+class BWAUDIO_API UBwaStatics : public UBlueprintFunctionLibrary
+{
+	GENERATED_BODY()
+
+public:
+	/** The absolute folder relative paths resolve against: <Project>/Content/<ContentSubfolder>. */
+	UFUNCTION(BlueprintPure, Category = "BwAudio|Files")
+	static FString GetContentDir();
+
+	/** Where the engine reads a clip or layout path from. A relative path is relative to
+	 *  GetContentDir(). An ABSOLUTE path is used as it is: write a generated clip anywhere and
+	 *  pass its full path. That is a contract. Empty stays empty. */
+	UFUNCTION(BlueprintPure, Category = "BwAudio|Files")
+	static FString ResolveAssetPath(const FString& Path);
+
+	/** Whether the device a (profile, sink, device) request would open is LISTED on this machine:
+	 *  bwa_device_present. It opens nothing. The desk fallback asks this before the engine is
+	 *  created. Listed is not attached: an installed ASIO driver with no hardware reads true. */
+	UFUNCTION(BlueprintPure, Category = "BwAudio|Devices")
+	static bool IsDevicePresent(EBwaProfile Profile, EBwaSink Sink, const FString& Device);
+
+	/** Every device a backend offers, in enumeration order: the exact strings Device accepts.
+	 *  Auto, Null and Manual list nothing. */
+	UFUNCTION(BlueprintCallable, Category = "BwAudio|Devices")
+	static TArray<FString> GetDevices(EBwaSink Backend);
+
+	/** The stable ids of the same devices. Prefer an id when you persist a choice. */
+	UFUNCTION(BlueprintCallable, Category = "BwAudio|Devices")
+	static TArray<FString> GetDeviceIds(EBwaSink Backend);
+
+	/** The engine's host clock, nanoseconds: QPC on Windows. Only differences mean anything. */
+	UFUNCTION(BlueprintPure, Category = "BwAudio|Clock")
+	static int64 GetHostTimeNs();
+
+	/** "0.23.3": the loaded engine library's version, or empty when it did not load. */
+	UFUNCTION(BlueprintPure, Category = "BwAudio")
+	static FString GetNativeVersion();
+
+	/** Whether bw_audio.dll loaded and matches the header this plugin was compiled against. When
+	 *  false no ABwaEngine starts, and the log says why. */
+	UFUNCTION(BlueprintPure, Category = "BwAudio")
+	static bool IsNativeLibraryReady();
+
+	/** The dsp sample to start a sound on so that it is HEARD when a video frame is SEEN, given
+	 *  the host time of that frame's buffer swap:
+	 *    pairDsp + (swapNs + displayLatency - pairNs) * rate - outputLatency
+	 *  rounded to the nearest sample and clamped at 0. (PairDspSample, PairHostTimeNs) is an
+	 *  ABwaEngine::GetClock pair. A display latency that is negative or not a number counts as 0,
+	 *  one above MaxDisplayLatencySeconds as that. A rate that is not positive and finite gives 0. */
+	static uint64 DspTimeFramesForHostTime(uint64 PairDspSample, uint64 PairHostTimeNs, double RateHz,
+	                                       uint64 SwapHostTimeNs, double DisplayLatencySeconds,
+	                                       uint32 OutputLatencyFrames);
+
+	/** A larger display latency is a unit error (milliseconds typed as seconds). */
+	static constexpr double MaxDisplayLatencySeconds = 10.0;
+};
+
+/** Test seams, all unset in use. They stand in for facts no test machine can stage: the build
+ *  kind, a primary device that is listed and does not open, a device with an output latency. */
+struct BWAUDIO_API FBwaTestSeams
+{
+	static TFunction<bool()> EditorCheck;        // stands in for GIsEditor
+	static TFunction<bool()> DevBuildCheck;      // stands in for !UE_BUILD_SHIPPING
+	static TFunction<bool()> PresentCheck;       // replaces the device-list answer at bring-up
+	static TFunction<uint32()> OutputLatencyCheck;
+	static double ListenerSearchWarnSeconds;     // 10 in use
+	static void Reset();
+};
