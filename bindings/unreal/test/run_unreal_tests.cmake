@@ -1,0 +1,293 @@
+# run_unreal_tests.cmake - the Unreal binding's automation suite, headless, under ctest.
+#
+#   cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo root> -DPROJECT_DIR=<scratch> -DMIN_TESTS=<n>
+#         [-DNDISPLAY=ON] [-DCLUSTER_PROBE=OFF] [-DPACKAGE=ON] -P run_unreal_tests.cmake
+#
+# The Unreal counterpart of bindings/unity/test~/run_unity_tests.cmake. It stages a throwaway
+# host project, builds it, runs the editor headless, and judges the run from the automation
+# REPORT, with a floor on the test count. The editor's exit code alone is not the verdict: a run
+# that discovered no tests exits 0.
+#
+#   1. STAGE. bindings/unreal/test/BwaTestHost (the tests and a probe) is copied into PROJECT_DIR,
+#      and the plugin is COPIED into its Plugins folder. Copied, not linked: UnrealBuildTool
+#      writes Binaries/ and Intermediate/ beside a plugin's sources, and two host projects
+#      building one linked plugin would overwrite each other's modules. The scratch copy keeps
+#      its build output between runs, so only changed sources recompile.
+#   2. BUILD the editor target with UnrealBuildTool.
+#   3. RUN "Automation RunTests BwAudio" in UnrealEditor-Cmd with -NullRHI and -nosound. Every
+#      test runs on the manual or the null sink: no audio device is opened.
+#   4. JUDGE index.json: no test failed or was skipped, and at least MIN_TESTS ran.
+#   5. NDISPLAY=ON also enables nDisplay and the BwAudioNDisplay companion, which adds the
+#      nDisplay tests, and then (CLUSTER_PROBE, on by default) launches a real two-node nDisplay
+#      cluster on this machine, headless, and checks that exactly the primary node owns audio.
+#   6. PACKAGE=ON also cooks and stages the game, runs the staged executable, and checks that the
+#      native engine loads there and finds a loose layout and a loose audio file.
+#
+# -NoHotReloadFromIDE: UnrealBuildTool refuses to build an editor target while ANY editor on the
+# same engine has Live Coding active, because it keys the check on the engine's editor binary. The
+# scratch project's modules are not loaded by that editor, so the guard does not apply to it.
+cmake_minimum_required(VERSION 3.19)
+
+foreach(var UNREAL_ROOT REPO PROJECT_DIR MIN_TESTS)
+  if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
+    message(FATAL_ERROR "run_unreal_tests: -D${var}= is required")
+  endif()
+endforeach()
+if(NOT DEFINED CLUSTER_PROBE)
+  set(CLUSTER_PROBE ON)
+endif()
+
+file(TO_CMAKE_PATH "${UNREAL_ROOT}" UNREAL_ROOT)
+file(TO_CMAKE_PATH "${REPO}" REPO)
+file(TO_CMAKE_PATH "${PROJECT_DIR}" PROJECT_DIR)
+set(BUILD_BAT "${UNREAL_ROOT}/Engine/Build/BatchFiles/Build.bat")
+set(RUN_UAT "${UNREAL_ROOT}/Engine/Build/BatchFiles/RunUAT.bat")
+set(EDITOR "${UNREAL_ROOT}/Engine/Binaries/Win64/UnrealEditor-Cmd.exe")
+foreach(f "${BUILD_BAT}" "${EDITOR}")
+  if(NOT EXISTS "${f}")
+    message(FATAL_ERROR "run_unreal_tests: '${f}' does not exist. UNREAL_ROOT must be the folder that holds Engine/.")
+  endif()
+endforeach()
+
+# The engine is build output. Without it the plugin does not compile, and the message UBT gives
+# for that is three screens down a build log.
+set(PLUGIN "${REPO}/bindings/unreal/BwAudio")
+foreach(f "Binaries/ThirdParty/BwAudioLibrary/Win64/bw_audio.dll"
+          "Source/ThirdParty/BwAudioLibrary/Win64/bw_audio.lib"
+          "Source/ThirdParty/BwAudioLibrary/include/bw_audio.h")
+  if(NOT EXISTS "${PLUGIN}/${f}")
+    message(FATAL_ERROR "run_unreal_tests: the engine is not staged into the plugin (missing ${PLUGIN}/${f}). "
+                        "Build the bw_audio target, which stages it, or run tools/unreal/stage.ps1.")
+  endif()
+endforeach()
+
+# ---- 1. stage ----------------------------------------------------------------------------------
+# Sources are replaced wholesale so a deleted file does not linger. file(COPY) keeps timestamps,
+# so an unchanged source is not recompiled.
+file(MAKE_DIRECTORY "${PROJECT_DIR}/Plugins")
+file(REMOVE_RECURSE "${PROJECT_DIR}/Source" "${PROJECT_DIR}/Config"
+                    "${PROJECT_DIR}/Plugins/BwAudio/Source" "${PROJECT_DIR}/Plugins/BwAudioNDisplay/Source")
+file(COPY "${REPO}/bindings/unreal/test/BwaTestHost/Source" "${REPO}/bindings/unreal/test/BwaTestHost/Config"
+     DESTINATION "${PROJECT_DIR}")
+file(COPY "${PLUGIN}/" DESTINATION "${PROJECT_DIR}/Plugins/BwAudio"
+     REGEX "/Intermediate$" EXCLUDE REGEX "/BwAudio/Binaries/Win64$" EXCLUDE)
+
+set(plugins "{ \"Name\": \"BwAudio\", \"Enabled\": true }")
+if(NDISPLAY)
+  file(COPY "${REPO}/bindings/unreal/BwAudioNDisplay/" DESTINATION "${PROJECT_DIR}/Plugins/BwAudioNDisplay"
+       REGEX "/Intermediate$" EXCLUDE REGEX "/BwAudioNDisplay/Binaries$" EXCLUDE)
+  string(APPEND plugins ", { \"Name\": \"nDisplay\", \"Enabled\": true }, { \"Name\": \"BwAudioNDisplay\", \"Enabled\": true }")
+  # BwaTests.Build.cs reads this marker and links the nDisplay tests.
+  file(WRITE "${PROJECT_DIR}/ndisplay.enabled" "1")
+else()
+  file(REMOVE_RECURSE "${PROJECT_DIR}/Plugins/BwAudioNDisplay")
+  file(REMOVE "${PROJECT_DIR}/ndisplay.enabled")
+endif()
+set(UPROJECT "${PROJECT_DIR}/BwaTestHost.uproject")
+file(WRITE "${UPROJECT}" "{
+	\"FileVersion\": 3,
+	\"EngineAssociation\": \"\",
+	\"Description\": \"Throwaway host project for the BwAudio automation suite. Staged by run_unreal_tests.cmake.\",
+	\"Modules\": [
+		{ \"Name\": \"BwaTestHost\", \"Type\": \"Runtime\", \"LoadingPhase\": \"Default\" },
+		{ \"Name\": \"BwaTests\", \"Type\": \"Editor\", \"LoadingPhase\": \"Default\" }
+	],
+	\"Plugins\": [ ${plugins} ]
+}
+")
+file(TO_NATIVE_PATH "${UPROJECT}" UPROJECT_NATIVE)
+
+# ---- 2. build ----------------------------------------------------------------------------------
+message(STATUS "run_unreal_tests: building BwaTestHostEditor (the log is ${PROJECT_DIR}/build.log)")
+execute_process(
+  COMMAND "${BUILD_BAT}" BwaTestHostEditor Win64 Development "-project=${UPROJECT_NATIVE}" -waitmutex -NoHotReloadFromIDE
+  RESULT_VARIABLE rc OUTPUT_FILE "${PROJECT_DIR}/build.log" ERROR_FILE "${PROJECT_DIR}/build.log" TIMEOUT 2400)
+if(NOT rc EQUAL 0)
+  file(STRINGS "${PROJECT_DIR}/build.log" errs REGEX "error|Error")
+  list(JOIN errs "\n  " errs)
+  message(FATAL_ERROR "run_unreal_tests: the build failed (${rc}). See ${PROJECT_DIR}/build.log\n  ${errs}")
+endif()
+
+# UnrealEditor-Cmd wants -ExecCmds="a b; c" with the quote AFTER the equals sign. execute_process
+# quotes a whole argument, which Unreal reads as the one word before the first space. So each
+# launch goes through a generated batch file that spells the command line out.
+function(bwa_launch name timeout out_rc)
+  set(bat "${PROJECT_DIR}/${name}.cmd")
+  file(TO_NATIVE_PATH "${EDITOR}" exe)
+  file(WRITE "${bat}" "@echo off\r\n\"${exe}\" \"${UPROJECT_NATIVE}\" ${ARGN}\r\nexit /b %ERRORLEVEL%\r\n")
+  file(TO_NATIVE_PATH "${bat}" bat_native)
+  execute_process(COMMAND cmd /c "${bat_native}" RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET TIMEOUT ${timeout})
+  set(${out_rc} "${rc}" PARENT_SCOPE)
+endfunction()
+
+# ---- 3. run ------------------------------------------------------------------------------------
+set(REPORT "${PROJECT_DIR}/report")
+set(LOG "${PROJECT_DIR}/automation.log")
+file(REMOVE_RECURSE "${REPORT}")
+file(REMOVE "${LOG}")
+file(TO_NATIVE_PATH "${REPORT}" REPORT_NATIVE)
+file(TO_NATIVE_PATH "${LOG}" LOG_NATIVE)
+message(STATUS "run_unreal_tests: running the automation suite (the log is ${LOG})")
+bwa_launch(run_automation 1500 rc
+  "-ExecCmds=\"Automation RunTests BwAudio; Quit\" -unattended -nopause -nosplash -NullRHI -nosound"
+  "-ReportExportPath=\"${REPORT_NATIVE}\" -abslog=\"${LOG_NATIVE}\"")
+
+# ---- 4. judge ----------------------------------------------------------------------------------
+if(NOT EXISTS "${REPORT}/index.json")
+  set(tail "")
+  if(EXISTS "${LOG}")
+    file(STRINGS "${LOG}" tail REGEX "Fatal|Critical error|Unhandled Exception|Assertion failed|RunTest\\(\\)")
+    list(JOIN tail "\n  " tail)
+  endif()
+  message(FATAL_ERROR "run_unreal_tests: no automation report at ${REPORT}/index.json (editor exit ${rc}). The editor "
+                      "crashed, or never reached the tests. See ${LOG}\n  ${tail}")
+endif()
+file(READ "${REPORT}/index.json" J)
+# The report is UTF-8 with a byte-order mark, which is not JSON.
+string(REGEX REPLACE "^[^{]*" "" J "${J}")
+string(JSON n_failed GET "${J}" failed)
+string(JSON n_notrun GET "${J}" notRun)
+string(JSON n_ok GET "${J}" succeeded)
+string(JSON n_warn GET "${J}" succeededWithWarnings)
+string(JSON n_tests LENGTH "${J}" tests)
+set(bad "")
+if(n_tests GREATER 0)
+  math(EXPR last "${n_tests} - 1")
+  foreach(i RANGE ${last})
+    string(JSON state GET "${J}" tests ${i} state)
+    if(NOT state STREQUAL "Success")
+      string(JSON path GET "${J}" tests ${i} fullTestPath)
+      string(APPEND bad "\n  ${state}: ${path}")
+      string(JSON n_entries LENGTH "${J}" tests ${i} entries)
+      if(n_entries GREATER 0)
+        math(EXPR last_entry "${n_entries} - 1")
+        foreach(k RANGE ${last_entry})
+          string(JSON type GET "${J}" tests ${i} entries ${k} event type)
+          if(type STREQUAL "Error")
+            string(JSON msg GET "${J}" tests ${i} entries ${k} event message)
+            string(APPEND bad "\n      ${msg}")
+          endif()
+        endforeach()
+      endif()
+    endif()
+  endforeach()
+endif()
+message(STATUS "run_unreal_tests: ${n_tests} tests: ${n_ok} passed, ${n_warn} passed with expected warnings, "
+               "${n_failed} failed, ${n_notrun} not run (report: ${REPORT}/index.json)")
+if(NOT bad STREQUAL "" OR n_failed GREATER 0 OR n_notrun GREATER 0)
+  message(FATAL_ERROR "run_unreal_tests: FAILED${bad}\n  See ${LOG}")
+endif()
+if(n_tests LESS MIN_TESTS)
+  message(FATAL_ERROR "run_unreal_tests: only ${n_tests} tests ran, and the floor is ${MIN_TESTS}. A run that "
+                      "discovers fewer tests than exist is a failure, whatever the ones it found did.")
+endif()
+
+# The probe reads these two as a level's rig would: loose files in the content folder. The
+# automation run above wrote the audio fixtures.
+set(CONTENT "${PROJECT_DIR}/Content/BwAudio")
+function(bwa_probe_files)
+  if(NOT EXISTS "${CONTENT}/bwa_test_long.wav")
+    message(FATAL_ERROR "run_unreal_tests: the suite did not leave its fixtures in ${CONTENT}")
+  endif()
+  file(COPY_FILE "${CONTENT}/bwa_test_long.wav" "${CONTENT}/probe_click.wav")
+  file(WRITE "${CONTENT}/probe_layout.json" "{\"speakers\":[{\"index\":0,\"position\":[1,1.5,1]},{\"index\":1,\"position\":[-1,1.5,1]},{\"index\":2,\"position\":[1,1.5,-1]},{\"index\":3,\"position\":[-1,1.5,-1]}]}")
+endfunction()
+
+function(bwa_probe_line log out)
+  set(line "")
+  if(EXISTS "${log}")
+    file(STRINGS "${log}" lines REGEX "BWA_PROBE ")
+    list(LENGTH lines n)
+    if(n GREATER 0)
+      list(GET lines 0 line)
+    endif()
+  endif()
+  set(${out} "${line}" PARENT_SCOPE)
+endfunction()
+
+# ---- 5. a real nDisplay cluster, two nodes on this machine --------------------------------------
+if(NDISPLAY AND CLUSTER_PROBE)
+  # The configuration is the engine's own single-node example with a second node added. Nothing
+  # of it is rendered to a screen: both nodes run -RenderOffscreen.
+  set(example "${UNREAL_ROOT}/Engine/Plugins/VirtualProduction/TextureShare/Content/nDisplay/BP_nDisplayTest.ndisplay")
+  if(NOT EXISTS "${example}")
+    message(FATAL_ERROR "run_unreal_tests: the nDisplay example configuration the cluster probe starts from is not in this "
+                        "engine (${example}). Pass -DCLUSTER_PROBE=OFF to skip the probe, and say so in the report.")
+  endif()
+  bwa_probe_files()
+  file(READ "${example}" cfg)
+  string(REGEX REPLACE "^[^{]*" "" cfg "${cfg}")
+  string(JSON primary GET "${cfg}" nDisplay cluster primaryNode id)
+  string(JSON node GET "${cfg}" nDisplay cluster nodes ${primary})
+  string(JSON cfg SET "${cfg}" nDisplay cluster nodes BwaSecondary "${node}")
+  set(CFG "${PROJECT_DIR}/probe.ndisplay")
+  file(WRITE "${CFG}" "${cfg}")
+  file(TO_NATIVE_PATH "${CFG}" CFG_NATIVE)
+  file(TO_NATIVE_PATH "${EDITOR}" exe)
+  set(engine_ini "-ini:Engine:[/Script/Engine.Engine]:GameEngine=/Script/DisplayCluster.DisplayClusterGameEngine,[/Script/Engine.Engine]:GameViewportClientClassName=/Script/DisplayCluster.DisplayClusterViewportClient")
+  set(cmds "")
+  foreach(n ${primary} BwaSecondary)
+    file(REMOVE "${PROJECT_DIR}/cluster-${n}.log")
+    file(TO_NATIVE_PATH "${PROJECT_DIR}/cluster-${n}.log" nlog)
+    file(WRITE "${PROJECT_DIR}/cluster-${n}.cmd" "@echo off\r\n\"${exe}\" \"${UPROJECT_NATIVE}\" /Engine/Maps/Entry -game -dc_cluster -dc_cfg=\"${CFG_NATIVE}\" -dc_node=${n} -BwaProbe -nosound -RenderOffscreen -unattended -nosplash -nopause -abslog=\"${nlog}\" ${engine_ini}\r\n")
+    file(TO_NATIVE_PATH "${PROJECT_DIR}/cluster-${n}.cmd" nbat)
+    list(APPEND cmds COMMAND cmd /c "${nbat}")
+  endforeach()
+  message(STATUS "run_unreal_tests: launching a two-node nDisplay cluster (primary '${primary}', secondary 'BwaSecondary')")
+  # Two COMMANDs run concurrently. The primary waits for the secondary to join, so they must.
+  execute_process(${cmds} RESULTS_VARIABLE rcs OUTPUT_QUIET ERROR_QUIET TIMEOUT 600)
+  bwa_probe_line("${PROJECT_DIR}/cluster-${primary}.log" p)
+  bwa_probe_line("${PROJECT_DIR}/cluster-BwaSecondary.log" s)
+  message(STATUS "run_unreal_tests: primary:   ${p}")
+  message(STATUS "run_unreal_tests: secondary: ${s}")
+  if(NOT p MATCHES "decided=1 owns=1 ready=1 fallback=0 backend=null channels=4 playing=1" OR NOT p MATCHES "origin=DisplayClusterRootActor"
+     OR NOT p MATCHES "listener=DisplayClusterCameraComponent")
+    message(FATAL_ERROR "run_unreal_tests: the PRIMARY node did not come up as the audio owner on the nDisplay frame (exit codes ${rcs}). "
+                        "See ${PROJECT_DIR}/cluster-${primary}.log")
+  endif()
+  if(NOT s MATCHES "decided=1 owns=0 ready=0 fallback=0 backend=none" OR NOT s MATCHES "origin=DisplayClusterRootActor")
+    message(FATAL_ERROR "run_unreal_tests: the SECONDARY node is not inert (exit codes ${rcs}). See ${PROJECT_DIR}/cluster-BwaSecondary.log")
+  endif()
+  message(STATUS "run_unreal_tests: the cluster probe passed: one owner, one inert node, both on the stage's frame")
+endif()
+
+# ---- 6. a packaged build -----------------------------------------------------------------------
+if(PACKAGE)
+  if(NOT EXISTS "${RUN_UAT}")
+    message(FATAL_ERROR "run_unreal_tests: '${RUN_UAT}' does not exist")
+  endif()
+  bwa_probe_files()
+  set(STAGE "${PROJECT_DIR}/Staged")
+  file(REMOVE_RECURSE "${STAGE}")
+  file(TO_NATIVE_PATH "${STAGE}" STAGE_NATIVE)
+  message(STATUS "run_unreal_tests: cooking and staging the game (the log is ${PROJECT_DIR}/package.log)")
+  execute_process(
+    COMMAND "${RUN_UAT}" BuildCookRun "-project=${UPROJECT_NATIVE}" -platform=Win64 -clientconfig=Development
+            -build -cook -stage -pak -noP4 -utf8output -unattended -map=/Engine/Maps/Entry
+            "-ubtargs=-NoHotReloadFromIDE" "-stagingdirectory=${STAGE_NATIVE}"
+    RESULT_VARIABLE rc OUTPUT_FILE "${PROJECT_DIR}/package.log" ERROR_FILE "${PROJECT_DIR}/package.log" TIMEOUT 5400)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "run_unreal_tests: BuildCookRun failed (${rc}). See ${PROJECT_DIR}/package.log")
+  endif()
+  set(GAME "${STAGE}/Windows/BwaTestHost.exe")
+  foreach(f "${GAME}" "${STAGE}/Windows/BwaTestHost/Plugins/BwAudio/Binaries/ThirdParty/BwAudioLibrary/Win64/bw_audio.dll"
+            "${STAGE}/Windows/BwaTestHost/Content/BwAudio/probe_layout.json"
+            "${STAGE}/Windows/BwaTestHost/Content/BwAudio/probe_click.wav")
+    if(NOT EXISTS "${f}")
+      message(FATAL_ERROR "run_unreal_tests: the staged build is missing ${f}")
+    endif()
+  endforeach()
+  file(REMOVE "${PROJECT_DIR}/packaged.log")
+  file(TO_NATIVE_PATH "${PROJECT_DIR}/packaged.log" plog)
+  execute_process(COMMAND "${GAME}" -BwaProbe -nosound -NullRHI -unattended -nosplash "-abslog=${plog}"
+                  RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET TIMEOUT 300)
+  bwa_probe_line("${PROJECT_DIR}/packaged.log" g)
+  message(STATUS "run_unreal_tests: packaged: ${g}")
+  if(NOT g MATCHES "decided=1 owns=1 ready=1 fallback=0 backend=null channels=4 playing=1")
+    message(FATAL_ERROR "run_unreal_tests: the packaged game did not start the engine on its loose layout and clip (exit ${rc}). "
+                        "See ${PROJECT_DIR}/packaged.log")
+  endif()
+  message(STATUS "run_unreal_tests: the packaged probe passed")
+endif()
+
+message(STATUS "run_unreal_tests: PASSED")
