@@ -359,7 +359,9 @@ public:
 	/* Handles whose voices ENDED, and handles whose voices WRAPPED at a loop point, as of this
 	 * frame's drain. Completion and loop boundaries as EVENTS: BwaEmitter no longer has to guess an
 	 * end from is_playing, which cannot see a clip shorter than a frame, and a looping voice never
-	 * ends at all so nothing but the wrap can pace a trial off it.
+	 * ends on its own so nothing but the wrap can pace a trial off it. The ended batch is the
+	 * ENGINE's: it includes every voice an explicit stop silenced, stop() and group stops too,
+	 * whose `finished` the nodes keep silent.
 	 *
 	 * These return THIS FRAME'S BATCH, not a fresh drain. They are NAMED for that: an earlier
 	 * poll_ended() drained destructively, and reusing that name for a non-destructive batch would
@@ -455,21 +457,25 @@ public:
 	void material_release(int token);
 	/* Shoebox room, floor-based, one material per face in order -x,+x,-y,+y,-z,+z. Captures
 	 * the box for the image-source early reflections with OR without the Steam build, so
-	 * this is the one scene call a no-SDK build still needs. Live-safe (a room change
+	 * this is the one scene call a no-SDK build still needs. With the SDK its walls sit in the
+	 * ray-traced scene BESIDE the static mesh, never replacing it. Live-safe (a room change
 	 * re-solves the reflections next block). */
 	void scene_set_box(float w, float h, float d, const PackedInt32Array &faces);
-	/* the ISM shoebox only: leaves the ray-traced static mesh alone, so the box composes */
+	/* the ISM shoebox only: no walls in the ray-traced scene, for a caller that merges its own */
 	void scene_set_ism_room(float w, float h, float d, const PackedInt32Array &faces);
 	/* The outdoor degenerate of the box: one horizontal mirror plane at Godot-world height y —
-	 * the ground bounce. Replaces the box (one room at a time); live-safe like it (reflections
-	 * re-solve next block). Set
-	 * pressure_release when the plane is a water surface with the listener below it. */
+	 * the ground bounce. Replaces the box, walls included (one room at a time); live-safe like
+	 * it (reflections re-solve next block). Set pressure_release when the plane is a water
+	 * surface with the listener below it. */
 	void scene_set_ground(float y, int material, bool pressure_release);
+	/* Remove the room: the image-source room and any walls scene_set_box or scene_set_ground
+	 * put in the ray-traced scene. The static mesh stays. */
+	void scene_clear_room();
 	/* Flag box faces whose image-source reflection inverts (bit f = face f, -x,+x,-y,+y,-z,+z):
 	 * an underwater room's ceiling-as-surface is 1 << 3. Call after scene_set_box/_set_ground. */
 	void scene_set_pressure_release(int face_mask);
-	/* Replaces the whole static mesh. The BwaAcousticGeometry merge replaces it in turn, on the
-	 * next frame that set changes, so use one or the other. */
+	/* Replaces the static mesh (not the room's walls). The BwaAcousticGeometry merge replaces it
+	 * in turn, on the next frame that set changes, so use one or the other. */
 	void scene_set_mesh(const PackedVector3Array &verts, const PackedInt32Array &tris,
 			const PackedInt32Array &tri_materials);
 	/* How many times the static mesh was rebuilt or cleared, the start bake included. A churn

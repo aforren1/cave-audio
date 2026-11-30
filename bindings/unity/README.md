@@ -373,7 +373,10 @@ Where the fallback may run:
 
 `onFinished` and `onLoop` come from the engine's own event rings, not from watching a playing flag.
 Watching the flag cannot work: `IsPlaying` is a per-block readback, so a clip shorter than a frame
-may never once read as playing, and a looping voice never ends at all. `Engine` drains
+may never once read as playing, and a looping voice never ends on its own. `onFinished` fires
+once per play: when a clip runs out, and when an explicit stop lands (`Stop`, `StopAt`,
+`FadeOut`, `Engine.StopGroup`, `Engine.StopAll`), and when a full voice pool steals the voice.
+`Engine` drains
 `bwa_poll_ended` and `bwa_poll_looped` once per `LateUpdate`, right after the commit that fills
 them, and routes each handle to the component that owns it. `AmbisonicBed` has both events too,
 and the same `IsPlaying` read as an `Emitter`: true from a play until the soundfield ends or is
@@ -454,9 +457,9 @@ Occlusion and reflections need the room's geometry. Three ways to author it:
 
 - **Simple box** - tick `Enable Room Box` on `Engine`, set the size (meters) and a material preset.
 - **Per-object meshes** - add **`AcousticGeometry`** to any object with a mesh (or set a low-poly
-  `Mesh Override`) and assign a **material**. `Engine` bakes every enabled one (plus the box, if on)
-  into the engine's scene at startup, and again in the frame after any of them is enabled or
-  disabled: spawned, toggled, or its scene loaded or unloaded. It transforms each mesh from Unity
+  `Mesh Override`) and assign a **material**. `Engine` bakes every enabled one into the engine's
+  scene at startup, and again in the frame after any of them is enabled or disabled: spawned,
+  toggled, or its scene loaded or unloaded. The box's walls stay in the scene beside them. It transforms each mesh from Unity
   world into room space. The scene view draws selected or `alwaysDrawGizmo` geometry as a cyan
   wireframe.
 - **Moving meshes** - add **`DynamicAcousticGeometry`** instead, for a door, a lift, or a panel.
@@ -495,8 +498,8 @@ See [docs/integration.md → Register the room](../../docs/integration.md#regist
   SPSC ring). `bwa_create`/`bwa_start`/`bwa_load_*` allocate/do I/O - they run once at startup.
 - **The reflection config and the FDN config are load-time** - `Engine` sets them between
   `bwa_create` and `bwa_start`. The engine rejects them after start (`bwa_last_error`). `Engine`
-  bakes the room box and static geometry at start and when an `AcousticGeometry` is enabled or
-  disabled, not when you edit one.
+  sets the room box once at start, and bakes static geometry at start and when an
+  `AcousticGeometry` is enabled or disabled, not when you edit one.
   It mints each material asset once and reuses it across scene loads, because the engine's
   material table holds 64 entries.
 - **Native plugins persist across Editor play sessions.** `Engine` guards its singleton and tears the

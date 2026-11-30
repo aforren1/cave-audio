@@ -447,18 +447,17 @@ stay dark under a dry source you can hear, and only reverb lights them.
 
 ### Geometry is collected, not pushed
 
-`bwa_scene_set_mesh_mat` **replaces** the whole static mesh, and `bwa_scene_set_box` is a
-convenience that calls it. Per-node calls would therefore clobber each other. A scene with
-a room box and a pillar would lose one of them, silently, and the loser would simply be
-inaudible.
+`bwa_scene_set_mesh_mat` **replaces** the static mesh it set before. Per-node calls would
+therefore clobber each other. A scene with two pillars would lose one of them, silently, and
+the loser would simply be inaudible.
 
 So every static piece registers in `_enter_tree` (which Godot runs top-down, before any
 `_ready`) and `BwaEngine` merges them into **one** call before `bwa_start`. The room box
 takes two steps. `bwa_scene_set_ism_room` records the shoebox for the image-source
-reflections without touching the static mesh, then the box's own 12 inward-facing wall
-triangles join the merge like any other occluder. Otherwise the walls would vanish the
-instant any other occluder existed. (`bwa_scene_set_box` still does both at once, for the
-case where the box **is** the whole scene.)
+reflections and puts no walls in the ray-traced scene, then the box's own 12 inward-facing
+wall triangles join the merge like any other occluder. The binding does not use
+`bwa_scene_set_box`, whose walls the engine keeps beside the merge: those walls sit at the
+room origin, and the merged ones follow the `BwaRoomBox` node's transform.
 
 After start the merge keeps following the tree:
 
@@ -474,10 +473,11 @@ After start the merge keeps following the tree:
 - Moving a static piece, or changing its `mesh`, `source` or `material`, does not re-merge
   until the next rebuild, when the piece jumps. Use `BwaDynamicGeometry` for anything that
   moves.
-- The room box is read once, at start. The image-source room can be set but never removed, so
-  a box that arrived late could not leave again. A late `BwaRoomBox` logs an error and is
-  ignored.
-- A merge replaces a mesh you set with `scene_set_mesh`. Use one or the other.
+- The room box is read once, at start. A late `BwaRoomBox` logs an error and is ignored.
+- A merge replaces a mesh you set with `scene_set_mesh`. Use one or the other. Neither touches
+  the walls of `scene_set_box` or `scene_set_ground`, which the engine keeps apart. The ground
+  plane therefore stays in the ray-traced scene beside the merge. `scene_clear_room` removes
+  the room, walls and image-source room together.
 
 ### Warnings for the settings that fail quietly
 
@@ -540,8 +540,8 @@ voice that reads as playing and stays silent. All of them refuse a negative with
 
 `finished` and `looped` come from the engine's own event rings, not from watching a playing
 flag. Watching the flag cannot work: `bwa_source_is_playing` is a per-block republish, so a
-clip shorter than a frame may never once read as playing, and a looping voice never ends at
-all. `BwaEngine` drains `bwa_poll_ended` and `bwa_poll_looped` once per `_process`, right
+clip shorter than a frame may never once read as playing, and a looping voice never ends on
+its own. `BwaEngine` drains `bwa_poll_ended` and `bwa_poll_looped` once per `_process`, right
 after the commit that fills them, and routes each handle to the node that owns it.
 
 `BwaEngine` is the ONLY caller of either drain. Both are engine-wide and destructive, so a
@@ -556,16 +556,16 @@ any frame rate reads it, so pace trials off the wraps you receive.
 `looped` fires once per WRAP, not once per frame.
 
 `finished` means the sound **ran out** - a non-loop end, a drained queue, a play region's end.
-An explicit `stop()` or `fade_out()` never fires it; `stop_at()` deliberately does, because a
-scheduled stop is an arranged ending and the caller wants to know when it landed. The engine
-posts no event for any halt, so `stop_at` rides a narrow is-playing edge instead, read after
-the drain. A one-shot latch keeps a halt and a completion that describe the same end from both
-being reported.
+An explicit `stop()`, `fade_out()` or group stop never fires it; `stop_at()` deliberately does,
+because a scheduled stop is an arranged ending and the caller wants to know when it landed. The
+engine reports every stop once its fade lands, so `stop_at` arrives through the same drain as a
+natural end. The silent calls arm a one-shot latch on the node that eats the engine's report of
+that stop. A stolen voice fires `finished`: nothing told the node, so the engine's report goes
+straight through.
 
 `bwa_source_play` only **enqueues**, so for a frame or two after a play the raw readback
 honestly says "not playing". `BwaEmitter.is_playing()` absorbs that window by counting a
-just-issued play as playing. If a play is dropped or its voice stolen at onset the engine
-posts nothing at all, and the node drops that claim after a few frames without inventing a
+just-issued play as playing. If a play is dropped the engine posts nothing at all, and the node drops that claim after a few frames without inventing a
 `finished` for a sound that never played.
 
 `bwa_set_output_capture` is **not bound, on purpose.** Its callback runs on the audio

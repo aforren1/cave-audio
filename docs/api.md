@@ -133,9 +133,10 @@ bwa_stop(eng); bwa_destroy(eng);
   engine keeps rendering into a silent offline sink. `bwa_get_audio_backend` reports which
   backend you actually got (see [Errors](#errors-and-return-codes)).
 - **Completion is an event, and also a poll**: `bwa_poll_ended` drains the handles
-  whose voices finished since you last asked. Prefer it. `bwa_source_is_playing` is
-  still there and still correct, but it is a per-block readback. A sound shorter
-  than your frame interval can begin and end without you ever seeing it play.
+  whose voices finished or were stopped since you last asked. Prefer it.
+  `bwa_source_is_playing` is still there and still correct, but it is a per-block
+  readback. A sound shorter than your frame interval can begin and end without you
+  ever seeing it play.
 
 ## API tiers: core and convenience
 
@@ -313,7 +314,7 @@ Out of range, the two engine calls are refused with a reason in `bwa_last_error`
 already set stands. `bwa_box_mesh` takes no engine, so it reports by returning false and writing
 nothing. It shares the bound for two reasons: the vertices it writes are room coordinates a caller
 feeds straight to `bwa_scene_set_mesh_mat`, and a helper that accepted a box the engine refuses
-would make the composition recipe below half-succeed. `bwa_scene_set_ground` takes the coordinate
+would make the hand-composed recipe below half-succeed. `bwa_scene_set_ground` takes the coordinate
 bound instead, because a plane height is a room coordinate.
 
 **Where units live in a name.** One quantity in this ABI has two live units: time is genuinely
@@ -707,6 +708,7 @@ bwa_result  bwa_start(bwa_engine* e);   // opens device(s), starts audio thread;
 bwa_result  bwa_stop(bwa_engine* e);
 void        bwa_destroy(bwa_engine* e);
 const char* bwa_last_error(bwa_engine* e);
+const char* bwa_get_layout_error(bwa_engine* e);  // why bwa_start will refuse with BWA_ERR_LAYOUT; NULL = it won't
 uint32_t    bwa_get_version(void);            // the DLL's packed BWA_VERSION (major<<16|minor<<8|patch)
 uint32_t    bwa_get_sample_rate(bwa_engine* e);  // resolved config, valid from create on -
 uint32_t    bwa_get_block_size (bwa_engine* e);  //   derive seconds from THESE, not from your desc
@@ -783,7 +785,7 @@ The API reports failure three ways, all read on the **control thread**:
 | `BWA_OK`         | 0     | success |
 | `BWA_ERR_CONFIG` | 1     | bad call arguments (a NULL engine or desc), a static-`room_eq` layout in a moving-listener session, or an unparseable headphone EQ file |
 | `BWA_ERR_DEVICE` | 2     | ASIO/output device could not be opened, lacked enough output channels for the layout, or failed to start |
-| `BWA_ERR_LAYOUT` | 3     | `bwa_start`: an explicitly-passed `layout_path` failed to load at create (missing/unparseable/failed validation - see [`layout-schema.md`](./layout-schema.md)), or `bed_decoder = BWA_DECODE_LAYOUT` with a layout that carries no `bed_decode` block |
+| `BWA_ERR_LAYOUT` | 3     | `bwa_start`: an explicitly-passed `layout_path` failed to load at create (missing/unparseable/failed validation - see [`layout-schema.md`](./layout-schema.md)), or `bed_decoder = BWA_DECODE_LAYOUT` with a layout that carries no `bed_decode` block. `bwa_get_layout_error` predicts it from create on |
 | `BWA_ERR_HRTF`   | 4     | reserved; not currently returned. HRTF (SOFA) load failures are non-fatal - the monitor degrades and the reason lands in `bwa_last_error` |
 | `BWA_ERR_STATE`  | 5     | reserved; not currently returned. Wrong-state calls report through `bwa_last_error` instead |
 | `BWA_ERR_INTERNAL` | 6   | reserved; not currently returned |
@@ -806,6 +808,13 @@ What actually comes back today:
   grid; the reason is in `bwa_last_error`, readable right after create) but **fails
   `bwa_start` with `BWA_ERR_LAYOUT`**: a session that named a layout never silently runs the
   default grid's channel count and geometry. `layout_path = NULL` means the default grid deliberately.
+- To ask "will `bwa_start` refuse this layout" without parsing `bwa_last_error`, call
+  `bwa_get_layout_error`. It returns the reason, or `NULL` when start will not refuse for a
+  layout reason. It covers every `BWA_ERR_LAYOUT` cause: a file that did not load (missing,
+  unparseable, a malformed `bed_decode` block) and `BWA_DECODE_LAYOUT` on a file with no
+  `bed_decode`. The answer is fixed at `bwa_create`, no later call overwrites it, and the string
+  stays valid until `bwa_destroy`. A `NULL` engine returns `NULL`. Use it to name the layout file
+  and the fix in your own message before you call `bwa_start`.
 - A bad `hrtf_path` does **not** fail `bwa_start`. The monitor degrades to the simple pan and
   records why in `bwa_last_error`; if your session depends on a SOFA HRTF, read
   `bwa_last_error` after a *successful* `bwa_start` to confirm it loaded.
@@ -1308,7 +1317,8 @@ The one hard cut left is `bwa_source_destroy` on a *still-playing* source: that'
 `bwa_source_create` stops the lowest-**priority** active source to make room (255 = protected, never
 stolen): an overloaded scene drops its least important sound instead of refusing the new one. Set
 music and critical SFX high. The steal is click-free: the stolen voice fades out over one block on
-its own slot while the new source starts immediately on a small reserve of spare slots.
+its own slot while the new source starts immediately on a small reserve of spare slots. The stolen
+source reports through `bwa_poll_ended`, so whatever owned it learns it went quiet.
 
 **Scheduled starts are sample-accurate.** `bwa_source_play_at` begins output exactly when the
 engine's dsp clock reaches `start_sample`: silent until then, then starting at the precise in-block
@@ -1421,6 +1431,17 @@ one.
 voices ended since the last call, oldest first, and returns how many it wrote. It fills from the same
 drain `bwa_commit` runs, so poll after commit.
 
+A voice ends two ways, and both report:
+
+- It runs off the end of its sound, its region, or its queue.
+- An explicit stop brings it to silence: `bwa_source_stop`, `bwa_source_stop_at`,
+  `bwa_source_fade_out`, `bwa_group_stop`, `bwa_stop_all`, or a `bwa_bed_*` twin. The report comes
+  when the fade lands, not when you call the stop. A stopped LOOPING voice reports too.
+
+Each play reports at most once. A stop on a voice that already ended adds nothing, and neither
+does a stop whose fade meets the natural end in the same block. A stop on a source that is not
+playing adds nothing. In-memory, streamed and push sources and beds all report the same way.
+
 ```c
 bwa_commit(e);
 bwa_source done[32];
@@ -1430,15 +1451,18 @@ for (uint32_t i = 0; i < n; ++i) on_finished(done[i]);
 
 Handles come back as you knew them, so comparing against a stored handle works. A plain source's
 handle stays valid and re-playing it is normal. Oneshots are never reported, because the engine never
-gave you a handle for one, and a stolen voice is not reported either: the engine took the slot, the sound
-did not finish. A completion superseded by a re-play of the same handle is dropped rather than
-reported, so you cannot free or re-trigger the wrong play. Unpolled events are bounded and drop
-oldest; pass `dropped_out` to tell "nothing finished" from "I did not poll often enough".
+gave you a handle for one. A stolen source reports once its fade lands, under the handle you held.
+The steal killed that source, so compare the handle, but call nothing on it. A destroyed source is
+not reported: its handle is dead. A completion superseded by
+a re-play of the same handle before the next `bwa_commit` drains it is dropped rather than reported,
+so you cannot free or re-trigger the wrong play. That covers a stop followed by a re-play too.
+Unpolled events are bounded and drop oldest; pass `dropped_out` to tell "nothing finished" from "I
+did not poll often enough".
 
-**A loop wrap is an event too.** A looping voice never ends, so `bwa_poll_ended` reports it
-exactly never. `bwa_poll_looped(e, out, cap, dropped_out)` is its sibling for the other boundary:
-it drains the handles whose voices WRAPPED at a loop point since the last call, oldest first, from
-the same drain `bwa_commit` runs. Pace experimental trials, cue a visual, or count repetitions
+**A loop wrap is an event too.** A looping voice never ends on its own, so `bwa_poll_ended`
+reports it only once you stop it. `bwa_poll_looped(e, out, cap, dropped_out)` is its sibling for
+the other boundary: it drains the handles whose voices WRAPPED at a loop point since the last
+call, oldest first, from the same drain `bwa_commit` runs. Pace experimental trials, cue a visual, or count repetitions
 with it.
 
 ```c
@@ -1917,8 +1941,9 @@ bwa_material bwa_material_define(bwa_engine* e, const float absorption[3], float
 void         bwa_material_release(bwa_engine* e, bwa_material token);        // free the slot for reuse
 void bwa_scene_set_mesh_mat(bwa_engine* e, const float* verts, int nverts, const int* tris, int ntris,
                            const bwa_material* tri_material);     // one token per triangle (STATIC world)
-void bwa_scene_set_box     (bwa_engine* e, float w, float h, float d, const bwa_material faces[6]); // -x,+x,-y,+y,-z,+z
-void bwa_scene_set_ism_room(bwa_engine* e, float w, float h, float d, const bwa_material faces[6]); // the shoebox ONLY
+void bwa_scene_set_box     (bwa_engine* e, float w, float h, float d, const bwa_material faces[6]); // the room: -x,+x,-y,+y,-z,+z
+void bwa_scene_set_ism_room(bwa_engine* e, float w, float h, float d, const bwa_material faces[6]); // the shoebox ONLY, no walls
+void bwa_scene_clear_room  (bwa_engine* e);                       // remove the room, walls included
 bool bwa_box_mesh(float w, float h, float d, const bwa_material faces[6],
                   float* out_verts, int* out_tris, bwa_material* out_tri_material);  // pure: 8 verts, 12 tris
 // Dynamic (movable) occluders/reflectors - one instanced sub-scene per mover, placed by a rigid transform.
@@ -1964,14 +1989,13 @@ Geometry rules:
   `_set_ground`; a later room call resets every face.
 - **One scene, two consumers.** The same per-triangle materials feed both occlusion (per-band
   transmission) and the reflection bed (absorption/scattering): one shared `IPLScene`.
-- **`bwa_scene_set_box` replaces the static mesh.** It *is* a `bwa_scene_set_mesh_mat` call plus
-  the ISM capture. Calling `_set_box` and then `_set_mesh_mat` (room first, then the pillar
-  standing in it) drops the walls **half-way**: the image-source shoebox is separate state and
-  survives, so early reflections keep bouncing off a room that occlusion and the reflection bed
-  can no longer see. To have both, use `bwa_scene_set_ism_room` and `bwa_box_mesh`; see
+- **The room and your mesh are two parts of one scene.** The ray-traced static scene is your
+  `bwa_scene_set_mesh_mat` mesh plus the walls of the room: the box from `bwa_scene_set_box`, or
+  the ground quad from `bwa_scene_set_ground`. The engine holds the walls itself. Neither call
+  replaces the other's part, so the order does not matter. See
   [Composing a scene](#composing-a-scene-out-of-the-box-and-your-own-geometry).
 - **Static versus dynamic.** `bwa_scene_set_mesh_mat`/`_set_box` set the STATIC world: committed once,
-  BVH built once. For things that MOVE, `bwa_scene_add_dynamic_mesh` registers a rigid **instance**
+  BVH built once per part. For things that MOVE, `bwa_scene_add_dynamic_mesh` registers a rigid **instance**
   (its own sub-scene) that you reposition with `bwa_scene_set_dynamic_transform` (room-space position
   + orientation quaternion), a cheap top-level BVH refit, not a geometry rebuild, so it's the
   per-frame path. Geometry is in the mover's LOCAL space; one material token covers all its triangles;
@@ -1980,47 +2004,70 @@ Geometry rules:
   scene commit never races a ray trace. Staged geometry is **flushed synchronously** when the reflection bed or pathing is created, so
   `bwa_scene_set_box` followed immediately by `bwa_start` bakes the room you just set. Caveat:
   **baked** reflections/pathing don't track a runtime change (the bake froze the geometry; see
-  [materials.md](./materials.md)); real-time reflections and occlusion do. Replacing the whole
-  static mesh at runtime rebuilds the entire BVH; prefer dynamic meshes for movers.
+  [materials.md](./materials.md)); real-time reflections and occlusion do. Replacing your static
+  mesh at runtime rebuilds its whole BVH (the room's walls are a separate mesh and are not
+  rebuilt); prefer dynamic meshes for movers.
 - **No SDK, no-op.** Everything here is a documented no-op without the `BWA_HAVE_STEAMAUDIO`
   build, except token minting (plain table state), the pure `bwa_box_mesh`, and the image-source
-  room calls: `bwa_scene_set_box` and `bwa_scene_set_ground` ALWAYS capture the room for the
-  early reflections, and `bwa_scene_set_ism_room` and `bwa_scene_set_pressure_release` touch
-  nothing else. `bwa_scene_add_dynamic_mesh` returns `-1`
+  room calls: `bwa_scene_set_box`, `bwa_scene_set_ground` and `bwa_scene_clear_room` ALWAYS set
+  or clear the room for the early reflections, and `bwa_scene_set_ism_room` and
+  `bwa_scene_set_pressure_release` touch nothing else. `bwa_scene_add_dynamic_mesh` returns `-1`
   without the backend.
 - **The room calls are live-safe.** `bwa_scene_set_box` / `_set_ground` / `_set_pressure_release`
-  publish the ISM room to the audio thread through a seqlock, and each opted-in source re-solves
-  its images next block: gains ramp, delays glide, so a mid-scene room change (the submerge
-  transition) bends the reflections instead of clicking. With the SDK a live box/ground also pays
-  the static-mesh BVH rebuild.
+  / `_clear_room` publish the ISM room to the audio thread through a seqlock, and each opted-in
+  source re-solves its images next block: gains ramp, delays glide, so a mid-scene room change
+  (the submerge transition) bends the reflections instead of clicking. A cleared room fades the
+  images out, as if the source walked out of the room. With the SDK a live box or ground also
+  pays its walls' own BVH rebuild: 12 triangles, or 2.
 
 
 ### Composing a scene out of the box and your own geometry
 
 `bwa_scene_set_box` does two jobs: it captures the shoebox for the image-source early reflections
-(which works with or without the Steam Audio build) and it sets the ray-traced static mesh to that
-box. That is what you want when the box **is** the scene. It replaces the static mesh, so on its
-own it cannot layer the box under your occluders.
-
-Use the two calls it is made of when you have both:
+(which works with or without the Steam Audio build), and with the SDK it puts the box's walls in
+the ray-traced scene. The engine holds those walls apart from your mesh, so a box plus your own
+geometry is two calls, in either order:
 
 ```c
-bwa_scene_set_ism_room(e, w, h, d, faces);        // the shoebox; leaves the static mesh alone
+bwa_scene_set_box(e, w, h, d, faces);                          // the room: shoebox and walls
+bwa_scene_set_mesh_mat(e, verts, nv, tris, nt, tri_mats);      // your geometry, beside the walls
+```
+
+A later `bwa_scene_set_mesh_mat` replaces only your mesh. A later `bwa_scene_set_box` or
+`bwa_scene_set_ground` replaces only the room. There is one room at a time, walls included:
+`bwa_scene_set_ground` swaps the box's walls for its ground quad. `bwa_scene_clear_room` removes
+the room and its walls.
+
+**Why the engine holds the walls.** `bwa_scene_set_box` used to replace the static mesh with the
+box. A box plus anything else then needed three calls and a hand-built merge, and two bindings got
+that recipe wrong the same way: with other geometry present, they never set the image-source
+room. Holding the walls apart makes the one-call path correct with or without other geometry.
+
+**Composing by hand still works.** If you want the box's walls inside your own mesh (Godot does,
+so the walls follow a `BwaRoomBox` node's transform), use the shoebox-only call and the pure
+helper:
+
+```c
+bwa_scene_set_ism_room(e, w, h, d, faces);        // the shoebox; puts no walls in the scene
 float bv[24]; int bt[36]; bwa_material bm[12];
 bwa_box_mesh(w, h, d, faces, bv, bt, bm);         // its 12 inward-facing triangles
 // concatenate bv/bt/bm with your own geometry, then commit ONE mesh:
 bwa_scene_set_mesh_mat(e, all_verts, nv, all_tris, nt, all_mats);
 ```
 
-Neither of those is order-dependent, and `bwa_box_mesh` is pure (no engine handle, no allocation), so
-composing never means re-deriving the box's winding and inward-facing normals yourself. Check its
-return value: it refuses the same dimensions `bwa_scene_set_ism_room` refuses, and there is no
-engine to carry a reason, so false is the whole report and it writes nothing.
+`bwa_scene_set_ism_room` registers no walls, so the walls exist exactly once. It also removes
+none: walls an earlier `bwa_scene_set_box` or `bwa_scene_set_ground` put in the scene stay, so call
+`bwa_scene_clear_room` first when you switch to composing by hand. Never pair `bwa_box_mesh` with `bwa_scene_set_box`: you get the walls twice. `bwa_box_mesh` is
+pure (no engine handle, no allocation). Check its return value: it refuses the same dimensions
+`bwa_scene_set_ism_room` refuses, and there is no engine to carry a reason, so false is the whole
+report and it writes nothing.
 
 **Clearing geometry does not need a decoy.** `bwa_scene_set_mesh_mat(e, NULL, 0, NULL, 0, NULL)`
-removes the static mesh. A malformed partial mesh (vertices but no triangles, counts disagreeing with
-pointers) is still dropped intact and leaves the previous geometry in place, so the engine
-recognizes the clear only when both pointers are NULL and both counts are non-positive.
+removes your static mesh and leaves the room's walls. `bwa_scene_clear_room(e)` removes the room,
+both halves: the image-source room and the walls. Your mesh stays. A malformed partial mesh
+(vertices but no triangles, counts disagreeing with pointers) is still dropped intact and leaves
+the previous geometry in place, so the engine recognizes the clear only when both pointers are
+NULL and both counts are non-positive.
 
 ## Occlusion and directivity (control thread; per-frame except where noted)
 
@@ -3085,6 +3132,7 @@ not require the Steam Audio SDK.
 ```c
 void bwa_scene_set_box(bwa_engine* e, float w, float h, float d, const bwa_material faces[6]);  // the room
 void bwa_scene_set_ground(bwa_engine* e, float y, bwa_material mat, bool pressure_release);     // or a bare plane
+void bwa_scene_clear_room(bwa_engine* e);                                    // or none: images fade out
 void bwa_scene_set_pressure_release(bwa_engine* e, uint32_t face_mask);      // flag inverting faces (water)
 void bwa_source_set_early_reflections(bwa_engine* e, bwa_source s, bool on);   // per source; per-frame-safe
 void bwa_set_early_reflections_gain(bwa_engine* e, float linear);            // live; default 1

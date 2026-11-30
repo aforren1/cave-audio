@@ -1103,6 +1103,16 @@ class Engine:
         return _bwa.last_error(self._raw)
 
     @property
+    def layout_error(self) -> Optional[str]:
+        """Why ``start()`` will refuse with ``Result.ERR_LAYOUT``, or None when it will not.
+
+        Set at construction and never changed: a layout file that did not load, or
+        ``BedDecoder.LAYOUT`` on a file with no ``bed_decode`` block. Unlike ``last_error``, no later
+        call overwrites it.
+        """
+        return _bwa.get_layout_error(self._raw)
+
+    @property
     def health(self):
         """The dropout counters, or None when this configuration cannot observe a dropout.
 
@@ -1266,8 +1276,10 @@ class Engine:
     def poll_ended(self, cap: int = 64):
         """Handles whose voices ENDED since the last call, and the running dropped total.
 
-        Completion as an event, not a poll: it cannot miss a sound shorter than your frame
-        interval, which edge-detecting ``is_playing`` does. Poll it after ``commit()``.
+        A voice ends when it runs out or when an explicit stop lands (``stop``, ``stop_at``,
+        ``fade_out``, a group stop, ``stop_all``), once per play. Completion as an event, not a
+        poll: it cannot miss a sound shorter than your frame interval, which edge-detecting
+        ``is_playing`` does. Poll it after ``commit()``.
         """
         self._check_thread()
         return _bwa.poll_ended(self._raw, cap)

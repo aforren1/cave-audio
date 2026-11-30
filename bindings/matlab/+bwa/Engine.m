@@ -72,6 +72,7 @@ classdef Engine < handle
         health                   % struct, or [] when this configuration cannot observe a dropout
         pending                  % is a commit-gated write waiting for a commit
         last_error               % the most recent failure or degradation, or ''
+        layout_error             % why start will refuse with ERR_LAYOUT, or ''; set at create, never overwritten
     end
 
     methods
@@ -301,7 +302,8 @@ classdef Engine < handle
         end
 
         function [handles, dropped] = pollEnded(obj, cap)
-            %POLLENDED  Drain the source handles whose voices ENDED since the last call.
+            %POLLENDED  Drain the source handles whose voices ENDED since the last call:
+            %   ran out, or an explicit stop landed. Once per play.
             if nargin < 2, cap = 64; end
             [handles, dropped] = bwa_mex('poll_ended', obj.check_(), cap);
         end
@@ -330,6 +332,7 @@ classdef Engine < handle
         function v = get.health(obj),                 v = bwa_mex('get_health', obj.check_()); end
         function v = get.pending(obj),                v = obj.dirty_; end
         function v = get.last_error(obj),             v = bwa_mex('last_error', obj.check_()); end
+        function v = get.layout_error(obj),           v = bwa_mex('get_layout_error', obj.check_()); end
 
         function v = get.output_latency_seconds(obj)
             v = double(bwa_mex('get_output_latency_frames', obj.check_())) / ...

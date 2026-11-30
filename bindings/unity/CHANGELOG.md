@@ -4,11 +4,58 @@ All notable changes to `com.brainworks.bw_audio`.
 
 ## [Unreleased]
 
+### Changed: the engine reports explicit stops and steals through `bwa_poll_ended`
+
+- A voice that an explicit stop brings to silence now reports through `bwa_poll_ended`, once,
+  when the click-free fade lands: `bwa_source_stop`, `bwa_source_stop_at`,
+  `bwa_source_fade_out`, `bwa_group_stop`, `bwa_stop_all` and the `bwa_bed_*` twins. Before,
+  only a voice that ran out reported, and a stop posted nothing. A stopped looping voice reports
+  too. In-memory, streamed and push sources and beds all do.
+- A STOLEN voice reports too, once its fade lands, under the handle you held. The steal kills
+  that source, so the handle is stale by the time you read it: compare it against the one you
+  stored, but do not call anything on it.
+- Each play still reports at most once. A stop after the voice already ended adds nothing, and
+  neither does a stop whose fade meets the natural end in the same block. A re-play issued before
+  the next `bwa_commit` drops the stopped play's report. One-shots and destroyed sources stay
+  unreported.
+- `Emitter.onFinished` and `AmbisonicBed.onFinished` now come from that event alone. The
+  `IsPlaying` edge that reported a stop, and the latch that kept it from doubling an end, are
+  gone. `Stop`, `StopAt`, `FadeOut`, `Engine.StopGroup`, `Engine.StopAll` and a steal still fire
+  `onFinished`, once, now on the frame the engine's report is drained.
+- If your own code drains `bwa_poll_ended` directly and synthesizes a "finished" for a stop, it
+  now gets that end twice. Drop the synthesis.
+
+### Added: `Bwa.LayoutError`
+
+- `Bwa.LayoutError(engine)` (over the new `bwa_get_layout_error`) says why `bwa_start` will refuse
+  with `ErrLayout`, or null when it will not. It is set at `bwa_create`, and no later call
+  overwrites it, unlike `Bwa.LastError`.
+- The Engine's create-time layout message now reads it. The message used to read
+  `bwa_last_error` and always said the layout "did not load". With `Bed Decoder = Layout` on a
+  file that has no `bed_decode` block, the file did load, so the message sent you to the wrong
+  fix. It now says the layout "cannot run this session" and offers another Bed Decoder in that
+  case.
+
 ### Fixed: early reflections with a room box and acoustic geometry
 
 - With `Enable Room Box` on and any `AcousticGeometry` in the scene, the image-source early
   reflections got no room, so they were silent. The box walls still occluded. Only a box with
   no geometry seeded the image-source room. Now both cases do.
+
+### Changed: the room box is one engine call
+
+- `bwa_scene_set_box` no longer replaces the static mesh. The engine keeps the box's walls apart
+  from the `bwa_scene_set_mesh_mat` geometry and ray-traces both, in either call order. So `Engine`
+  now calls `bwa_scene_set_box` once at start whenever `Enable Room Box` is on, and the static
+  rebuild pushes only `AcousticGeometry`. The binding's own copy of the box mesh (`AddBox`) is
+  gone. Pair this binding with its own engine build: against this engine the old binding could
+  put the box's walls in the scene twice.
+- `bwa_scene_set_ground`'s ground quad is now part of the room too: `SceneSetGround` no longer
+  wipes the static `AcousticGeometry` until the next rebuild, and a rebuild no longer wipes the
+  ground quad.
+- New raw call: `Bwa.bwa_scene_clear_room` removes the room (the image-source room and the
+  walls of a box or ground) and keeps the static mesh. `bwa_scene_set_mesh_mat`'s clear (all
+  null) now removes only the static mesh.
 
 ## [0.23.3]
 

@@ -3,11 +3,11 @@
 ##   godot --headless --path bindings/godot res://demo/scene.tscn
 ##
 ## The load-bearing claim here is the geometry MERGE. bwa_scene_set_mesh_mat replaces the
-## whole static mesh, and bwa_scene_set_box is a convenience that calls it, so a room box
-## and a separate occluder would clobber each other with no error anywhere — last writer
-## wins and the loser is simply inaudible. BwaEngine collects instead, committing one mesh
-## before bwa_start. These checks are what stop that collection from silently regressing
-## into per-node calls.
+## static mesh it set before, so a room box's walls and a separate occluder pushed as
+## separate calls would clobber each other with no error anywhere — last writer wins and the
+## loser is simply inaudible. BwaEngine collects instead, committing one mesh before
+## bwa_start. These checks are what stop that collection from silently regressing into
+## per-node calls.
 extends Node3D
 
 const Tone := preload("res://demo/tone.gd")

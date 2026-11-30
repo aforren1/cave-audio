@@ -81,8 +81,10 @@ the default grid (`BWA_DEFAULT_GRID`, 26 speakers) and records the reason in `bw
 surfaces later, at `bwa_start`, which refuses the fallback with `BWA_ERR_LAYOUT`. Only
 `layout_path = NULL` runs the default grid for real. In the window between the two calls
 `bwa_get_channel_count` reports the default grid's 26, so on a smaller install the count looks wrong too.
-Check `bwa_last_error` right after `bwa_create` and fail loudly if the surveyed layout
-didn't load. Then the error names the layout file instead of the start call.
+Call `bwa_get_layout_error` after `bwa_create` and fail loudly when it is not `NULL`. Then the
+error names the layout file instead of the start call. Do not use `bwa_last_error` for this: any
+later call can overwrite it, and `bwa_get_layout_error` also covers `BWA_DECODE_LAYOUT` on a file
+with no `bed_decode` block.
 
 ## There are two speeds of sound
 
@@ -838,7 +840,9 @@ public sealed class Emitter : MonoBehaviour {
 
 The engine reports both as events. Poll them, do not watch a playing flag: a sound shorter
 than your frame interval may never once read as playing, so an edge detector misses it, and a
-looping voice never ends at all.
+looping voice never ends on its own. An explicit stop is an end too: the engine reports it once
+its fade lands (`Stop`, `StopAt`, `FadeOut`, `Engine.StopGroup`, `Engine.StopAll`). So is a
+steal: a full voice pool took the source, and it reports under the handle you held.
 
 `Engine` drains both rings once per frame, right after `bwa_commit`. That order matters:
 `bwa_commit` runs the pass that fills the rings, so a drain placed before it reports every
@@ -853,26 +857,24 @@ is not a `SourceBase` (a bed has no position, and the source registry exists to 
 frame), so `Engine` keeps a second handle map for beds and consults it when a handle does not
 belong to a source. Bed and source handles come from one pool, so a handle is a source's or a
 bed's and never both. `AmbisonicBed.onFinished` and `onLoop` carry the same contract as the
-emitter's, halt fallback included. Godot's `BwaBed` gets the same pair through the same second
+emitter's, stops included. Godot's `BwaBed` gets the same pair through the same second
 registry, and its `finished` follows Godot's rule rather than Unity's: silent for `stop()`,
 `fade_out()` and a group stop, and fired for `stop_at()`.
 
-One thing the events cannot tell you: an explicit halt. `Stop`, `StopAt`, `FadeOut`,
-`Engine.StopGroup` and `Engine.StopAll` all take the click-free stop path, which posts no
-completion, and a stolen voice posts none either. Unity's `onFinished` has always fired for a
-halt, so `Emitter` keeps a narrow is-playing edge for exactly that case, read after the drain.
-A one-shot latch keeps a halt and a completion that describe the same end from both reporting
-it. Godot's `BwaEmitter` is built the same way, with the same latch, except that its
-`finished` signal deliberately stays silent for `stop()` and `fade_out()`.
+`onFinished` has one feed, the event. It fires once per play, for a natural end and for a
+stop alike, so nothing in `Emitter` or `AmbisonicBed` watches `IsPlaying` for it.
+
+Godot's `BwaEmitter` and `BwaBed` take the same event but keep their own contract: `finished`
+stays silent for `stop()`, `fade_out()` and a group stop, and fires for `stop_at()`. The silent
+calls arm a one-shot latch that eats the engine's report of that stop. It also eats the natural
+end a stop's fade can meet in the same block, which the engine reports instead of the stop.
 
 **The latch is voided by the next play that BINDS, not by the next play.** A play held on an
 async decode has not bound. The engine bumps a voice's play counter only at bind time, and that
-counter is the gate that drops a completion straggling in from the previous play, so until it
-moves the straggler is still deliverable and the latch is the only thing standing in its way.
-Both bindings therefore keep the latch armed across a held play and clear it on the frame the
-data lands. The case to picture is a stop that lands on the block a clip runs out in: the engine
-posts a completion for that stopped voice anyway, and without the latch a play issued before the
-next drain would let it through.
+counter is the gate that drops a report straggling in from the previous play, so until it moves
+the stopped play's report is still deliverable and the latch is the only thing standing in its
+way. `BwaEmitter` and `BwaBed` therefore keep the latch armed across a held play and clear it on
+the frame the data lands.
 
 Both rings are bounded and drop the OLDEST entry when nothing reads them, so a rising
 `EndedEventsDropped` means that many `onFinished` callbacks never fired. `LoopEventsDropped`
@@ -1096,9 +1098,9 @@ Moving a static piece, or changing its `mesh`, `source` or `material`, does not 
 change waits for the next rebuild, and the piece then jumps. `get_static_rebuilds()` counts
 rebuilds, so churn shows.
 
-The room box is still read once, at start. The image-source room can be set but never removed,
-so a box that arrived late could not leave again. A `BwaRoomBox` added after start logs an
-error and is ignored.
+The room box is still read once, at start. A `BwaRoomBox` added after start logs an error and
+is ignored. The binding predates `bwa_scene_clear_room`, so it has no way to take a late box
+out again when its node leaves.
 
 So an Autoload rig (Project Settings > Globals) now works for any content with no `BwaRoomBox`:
 the engine starts before the scene, and the scene's geometry joins when it loads. Put a room

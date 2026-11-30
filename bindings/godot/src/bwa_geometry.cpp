@@ -203,8 +203,8 @@ void BwaDynamicGeometry::_bind_methods() {
 
 /* The core's own box: floor-based (x/z centered, y from 0 up to h), face order -x, +x, -y,
  * +y, -z, +z, wound so the normals face INWARD because the listener is inside. Mirrored
- * here so the walls can join the merged static mesh — see the header for why they cannot
- * simply be left to bwa_scene_set_box. */
+ * here so the walls can join the merged static mesh — see the header for why they are not
+ * left to bwa_scene_set_box. */
 static const int BWA_BOX_QUAD[6][4] = {
 	{ 0, 4, 7, 3 }, { 1, 2, 6, 5 }, { 0, 1, 5, 4 }, { 3, 7, 6, 2 }, { 0, 3, 2, 1 }, { 4, 5, 6, 7 }
 };
@@ -271,14 +271,13 @@ void BwaRoomBox::_enter_tree() {
 	}
 	current = this;
 	if (BwaEngine::get_singleton() && BwaEngine::get_singleton()->is_running()) {
-		/* Not a threading limit (bwa_scene_set_ism_room is live-safe). The ABI can set the
-		 * image-source shoebox but never remove it, so a box that joined late could not leave
-		 * again: its reflections would outlive the node. One box, read at start, is the honest
-		 * contract. Static geometry has no such hole and follows the tree. */
+		/* Not a threading limit (bwa_scene_set_ism_room is live-safe). This binding has no path
+		 * that takes a late box out again when its node leaves, so its reflections would outlive
+		 * the node. One box, read at start, is the honest contract until it has one
+		 * (bwa_scene_clear_room is the ABI half). Static geometry follows the tree. */
 		UtilityFunctions::push_error(
 				"BwaRoomBox: added after the engine started, so it is ignored. The engine reads "
-				"the room box once, when it starts: the image-source room can be set but not "
-				"removed, so a box could not leave again. An Autoload engine starts before this "
+				"the room box once, when it starts. An Autoload engine starts before this "
 				"scene exists. Put the BwaEngine, or bwa_rig.tscn, in the same scene as the room "
 				"box, or put the box in the rig.");
 	}

@@ -121,6 +121,7 @@ static void null_engine_sweep(void) {
     CHECK(bwa_stop(NULL) == BWA_ERR_CONFIG, "bwa_stop(NULL) must return BWA_ERR_CONFIG");
     bwa_destroy(NULL);
     CHECK(bwa_last_error(NULL) == NULL, "bwa_last_error(NULL) must be NULL");
+    CHECK(bwa_get_layout_error(NULL) == NULL, "bwa_get_layout_error(NULL) must be NULL");
     CHECK(strcmp(bwa_get_audio_backend(NULL), "none") == 0, "backend of no engine is \"none\"");
     CHECK(bwa_get_sample_rate(NULL) == 0 && bwa_get_block_size(NULL) == 0,
           "resolved config of a NULL engine reads 0");
@@ -214,6 +215,7 @@ static void null_engine_sweep(void) {
     bwa_scene_set_mesh_mat(NULL, NULL, 0, NULL, 0, NULL);
     bwa_scene_set_box(NULL, 4, 3, 5, NULL); bwa_scene_set_ism_room(NULL, 4, 3, 5, NULL);
     bwa_scene_set_ground(NULL, 0.f, 0, false); bwa_scene_set_pressure_release(NULL, 8);
+    bwa_scene_clear_room(NULL);
     bwa_scene_set_dynamic_transform(NULL, 0, 0, 0, 0, 0, 0, 0, 1);
     bwa_scene_remove_dynamic_mesh(NULL, 0);
     bwa_source_set_early_reflections(NULL, 1, true); bwa_set_early_reflections_gain(NULL, 1.f);
@@ -1408,6 +1410,176 @@ static void static_mesh_clear(void) {
     bwa_destroy(e);
 }
 
+/* The ROOM and the caller's mesh are two parts of one ray-traced scene. bwa_scene_set_box used to
+ * REPLACE the static mesh, so a box plus any other geometry needed a three-call recipe, and two
+ * bindings got that recipe wrong. Now the engine holds the room's walls itself, beside the
+ * bwa_scene_set_mesh_mat part, and neither call clobbers the other.
+ *
+ * Geometry: listener at (0, 1.5, 0) in an 8x4x8 box (walls at x, z = +-4). Source A at x = 6 is
+ * OUTSIDE the box, so only the box's +x wall blocks it. Source B at z = 3 is INSIDE, so only the
+ * caller's wall (z = 1.5, x in [-1, 1]) blocks it. Each source therefore reads one part alone.
+ *
+ * The image-source half has no SDK dependency and is checked first, in every build, through the one
+ * public observable a room has: bwa_source_set_early_reflections refuses to turn on without one.
+ *
+ * Which assertion carries which falsification (each was run, red confirmed, then restored):
+ *   set_box staging the CALLER part again (the old clobber)          -> "set_box then set_mesh_mat",
+ *                                                                       "mesh clear keeps the box"
+ *   the mesh clear dropping the room part too                        -> "mesh clear keeps the box"
+ *   set_ism_room registering walls like set_box                      -> "hand-composed: one copy"
+ *   bwa_scene_clear_room not dropping the walls                      -> "clear_room removes the box"
+ *   bwa_scene_clear_room not invalidating the image-source room       -> the early-reflections refusals */
+static void room_and_mesh_compose(void) {
+    bwa_desc d = manual_desc();
+    bwa_engine* e = bwa_create(&d);
+    CHECK(e != NULL, "room + mesh compose: probe engine create failed");
+    if (!e) return;
+
+    /* the image-source half, every build */
+    bwa_source r = bwa_source_create(e);
+    clr(e); bwa_source_set_early_reflections(e, r, true);
+    CHECK(bwa_last_error(e) != NULL, "early reflections with no room must be refused (the probe's power)");
+    bwa_scene_set_box(e, 8.f, 4.f, 8.f, NULL);
+    clr(e); bwa_source_set_early_reflections(e, r, true);
+    CHECK(bwa_last_error(e) == NULL, "set_box must set the image-source room (%s)",
+          bwa_last_error(e) ? bwa_last_error(e) : "");
+    bwa_scene_clear_room(e);
+    clr(e); bwa_source_set_early_reflections(e, r, true);
+    CHECK(bwa_last_error(e) != NULL, "clear_room must remove a box's image-source room");
+    clr(e); bwa_scene_set_pressure_release(e, 1u << 3);
+    CHECK(bwa_last_error(e) != NULL, "pressure release after clear_room must say there is no room");
+    bwa_scene_set_ground(e, 0.f, 0, false);
+    clr(e); bwa_source_set_early_reflections(e, r, true);
+    CHECK(bwa_last_error(e) == NULL, "set_ground must set the image-source room");
+    bwa_scene_clear_room(e);
+    clr(e); bwa_source_set_early_reflections(e, r, true);
+    CHECK(bwa_last_error(e) != NULL, "clear_room must remove a ground plane's image-source room");
+    clr(e); bwa_scene_clear_room(e);
+    CHECK(bwa_last_error(e) == NULL, "clear_room with no room is a silent no-op");
+    bwa_source_destroy(e, r);
+
+    /* the ray-traced half: same skip rule as refused_box_ray_traced_mesh */
+    static const float dv[4*3] = { 0,-1,-1,  0,1,-1,  0,1,1,  0,-1,1 };
+    static const int   dt[2*3] = { 0,1,2,  0,2,3 };
+    clr(e);
+    const int scene_probe = bwa_scene_add_dynamic_mesh(e, dv, 4, dt, 2, 0);
+    if (scene_probe < 0) {
+        CHECK(bwa_last_error(e) == NULL, "the scene probe failed WITH a reason (%s): the SDK is "
+              "present but the room/mesh probes were skipped as if it were not",
+              bwa_last_error(e) ? bwa_last_error(e) : "");
+        bwa_destroy(e); return;
+    }
+    bwa_scene_remove_dynamic_mesh(e, scene_probe);
+
+    /* the caller's wall: z = 1.5, x in [-1, 1], y in [0.5, 2.5] */
+    static const float wv[4*3] = { -1,0.5f,1.5f,  1,0.5f,1.5f,  1,2.5f,1.5f,  -1,2.5f,1.5f };
+    static const int   wt[2*3] = { 0,1,2,  0,2,3 };
+    bwa_source a = bwa_source_create(e), b = bwa_source_create(e);
+    bwa_source_set_pos(e, a, 6.f, 1.5f, 0.f);
+    bwa_source_set_pos(e, b, 0.f, 1.5f, 3.f);
+    bwa_source_set_occlusion(e, a, true);
+    bwa_source_set_occlusion(e, b, true);
+    bwa_set_listener_pose(e, 0.f, 1.5f, 0.f, 0.f, 0.f, 0.f, 1.f);
+    bwa_commit(e);
+    if (bwa_start(e) != BWA_OK || !a || !b) {
+        CHECK(0, "room + mesh compose: probe setup (a=%u b=%u)", a, b);
+        bwa_destroy(e); return;
+    }
+    render_blocks(e, 4);              /* promote the pose: the sim traces from the PUBLISHED listener */
+    /* Poll for the state the next assertion expects (WA/WB: 1 = blocked, 0 = clear) rather than
+     * sleeping one fixed settle: the occlusion sim runs below normal priority, and with builds
+     * running beside this test it was held off past 300 ms often enough to fail runs whose geometry
+     * was right. A wrong scene never reaches the state, so the assertion after the wait still fails;
+     * the floor of one settle keeps a state that only LOOKS reached (nothing changed yet) honest. */
+    #define SETTLE_AB(OA, OB, WA, WB) do {                                                          \
+        for (int ms_ = 0; ms_ < 5000; ms_ += 20) {                                                  \
+            os_sleep_ms(20);                                                                         \
+            (OA) = bwa_source_get_occlusion(e, a); (OB) = bwa_source_get_occlusion(e, b);            \
+            const int ok_ = ((WA) ? (OA) < 0.5f : (OA) > 0.9f) && ((WB) ? (OB) < 0.5f : (OB) > 0.9f); \
+            if (ok_ && ms_ >= OCC_SETTLE_MS) { if (ms_ > slowest) slowest = ms_; break; }            \
+        } } while (0)
+    int slowest = 0;
+    float oa, ob;
+    SETTLE_AB(oa, ob, 0, 0);
+    CHECK(oa > 0.9f && ob > 0.9f, "empty scene: both sources clear (a %g, b %g)", (double)oa, (double)ob);
+
+    bwa_scene_set_box(e, 8.f, 4.f, 8.f, NULL);
+    SETTLE_AB(oa, ob, 1, 0);
+    CHECK(oa < 0.5f && ob > 0.9f, "the box alone blocks A and not B (a %g, b %g)", (double)oa, (double)ob);
+    bwa_scene_set_mesh_mat(e, wv, 4, wt, 2, NULL);
+    SETTLE_AB(oa, ob, 1, 1);
+    CHECK(oa < 0.5f, "set_box then set_mesh_mat: the box's walls must survive the mesh set (a %g)", (double)oa);
+    CHECK(ob < 0.5f, "set_box then set_mesh_mat: the caller's wall must occlude (b %g)", (double)ob);
+
+    bwa_scene_set_mesh_mat(e, NULL, 0, NULL, 0, NULL);
+    SETTLE_AB(oa, ob, 1, 0);
+    CHECK(oa < 0.5f, "mesh clear keeps the box: the documented clear drops only the caller's part (a %g)",
+          (double)oa);
+    CHECK(ob > 0.9f, "the mesh clear must remove the caller's wall (b %g)", (double)ob);
+
+    bwa_scene_clear_room(e);
+    SETTLE_AB(oa, ob, 0, 0);
+    CHECK(oa > 0.9f, "clear_room removes the box: its walls must leave the ray-traced scene (a %g)", (double)oa);
+
+    /* the reverse order, in one sim tick: both changes commit together */
+    bwa_scene_set_mesh_mat(e, wv, 4, wt, 2, NULL);
+    bwa_scene_set_box(e, 8.f, 4.f, 8.f, NULL);
+    SETTLE_AB(oa, ob, 1, 1);
+    CHECK(oa < 0.5f && ob < 0.5f, "set_mesh_mat then set_box: both parts must occlude (a %g, b %g)",
+          (double)oa, (double)ob);
+
+    bwa_scene_clear_room(e);
+    SETTLE_AB(oa, ob, 0, 1);
+    CHECK(oa > 0.9f, "clear_room removes the box after a mesh set too (a %g)", (double)oa);
+    CHECK(ob < 0.5f, "clear_room keeps the caller's mesh (b %g)", (double)ob);
+
+    /* one room at a time: a ground replaces a box's walls with its own quad, far below here */
+    bwa_scene_set_box(e, 8.f, 4.f, 8.f, NULL);
+    SETTLE_AB(oa, ob, 1, 1);
+    CHECK(oa < 0.5f, "the box is back before the ground replaces it (a %g)", (double)oa);
+    bwa_scene_set_ground(e, -10.f, 0, false);
+    SETTLE_AB(oa, ob, 0, 1);
+    CHECK(oa > 0.9f, "set_ground replaces the box's walls (a %g)", (double)oa);
+    CHECK(ob < 0.5f, "set_ground keeps the caller's mesh (b %g)", (double)ob);
+
+    /* An image-source-only room touches no walls: set_box's stay until clear_room takes them */
+    bwa_scene_set_box(e, 8.f, 4.f, 8.f, NULL);
+    SETTLE_AB(oa, ob, 1, 1);
+    CHECK(oa < 0.5f, "the box is back before set_ism_room (a %g)", (double)oa);
+    bwa_scene_set_ism_room(e, 8.f, 4.f, 8.f, NULL);
+    SETTLE_AB(oa, ob, 1, 1);
+    CHECK(oa < 0.5f, "set_ism_room must leave set_box's walls standing (a %g)", (double)oa);
+    bwa_scene_clear_room(e);
+    SETTLE_AB(oa, ob, 0, 1);
+    CHECK(oa > 0.9f, "clear_room removes the walls before the hand-composed recipe (a %g)", (double)oa);
+
+    /* The hand-composed recipe (set_ism_room + bwa_box_mesh into ONE set_mesh_mat) still works, and
+     * the walls exist exactly once: they live only in the caller's part, so the mesh clear takes
+     * them. A second, engine-held copy would keep A blocked here. */
+    {
+        float v[(8 + 4) * 3]; int t[(12 + 2) * 3];
+        CHECK(bwa_box_mesh(8.f, 4.f, 8.f, NULL, v, t, NULL), "box_mesh for the hand-composed recipe");
+        memcpy(v + 8 * 3, wv, sizeof wv);
+        for (int i = 0; i < 2 * 3; ++i) t[12 * 3 + i] = wt[i] + 8;
+        bwa_scene_set_ism_room(e, 8.f, 4.f, 8.f, NULL);
+        bwa_scene_set_mesh_mat(e, v, 12, t, 14, NULL);
+        SETTLE_AB(oa, ob, 1, 1);
+        CHECK(oa < 0.5f && ob < 0.5f, "hand-composed: the box and the wall both occlude (a %g, b %g)",
+              (double)oa, (double)ob);
+        bwa_scene_set_mesh_mat(e, NULL, 0, NULL, 0, NULL);
+        SETTLE_AB(oa, ob, 0, 0);
+        CHECK(oa > 0.9f, "hand-composed: one copy of the walls, so the mesh clear removes them (a %g)",
+              (double)oa);
+        clr(e); bwa_source_set_early_reflections(e, a, true);
+        CHECK(bwa_last_error(e) == NULL, "hand-composed: the image-source room is still set");
+    }
+    #undef SETTLE_AB
+    printf("room + mesh compose: slowest settle %d ms\n", slowest);
+
+    CHECK(render_blocks(e, 4) == 1, "renders finite across the room/mesh traffic");
+    bwa_destroy(e);
+}
+
 /* A triangle index outside [0, nverts) is not a wrong VALUE, it is an out-of-bounds read inside
  * phonon's BVH build, so it has to be refused before the geometry crosses the ABI. Both public mesh
  * entry points take caller data, and Godot's geometry node pushes scene meshes straight through.
@@ -1482,6 +1654,7 @@ static void nonfinite_and_boundary(void) {
     refused_box_ray_traced_mesh();
     refused_dynamic_transform();
     static_mesh_clear();
+    room_and_mesh_compose();
     bad_triangle_indices();
     nan_probe("NaN master gain", poison_master_nan);
     nan_probe("Inf master gain", poison_master_inf);

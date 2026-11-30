@@ -153,7 +153,7 @@ The ACTIVE count is `engine.info.channelCount`: the layout's speaker count, anyw
 
 | member | kind | notes |
 |--------|------|-------|
-| `info` | object | `sampleRate`, `blockSize`, `channelCount`, `backend`, `sinkType`, `outputLatencyFrames`, `lastError`, `abi` |
+| `info` | object | `sampleRate`, `blockSize`, `channelCount`, `backend`, `sinkType`, `outputLatencyFrames`, `lastError`, `layoutError`, `abi`. `layoutError` is why `start()` will refuse with `BWA_ERR_LAYOUT`, or null |
 | `listener` | object | `setPose(px,py,pz,qx,qy,qz,qw)` staged; `setPosePredictionSeconds(s)` async |
 | `start()` | promise | resolves to a fresh `info` |
 | `stop()`, `destroy()` | promise | |

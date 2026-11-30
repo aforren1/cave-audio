@@ -577,6 +577,14 @@ CMD(last_error)
     plhs[0] = ret_str(s);
 }
 
+/* '' when bwa_start will not refuse for a layout reason, the same empty-means-none as last_error */
+CMD(get_layout_error)
+{
+    const char* cmd = "get_layout_error";
+    (void)nlhs; need(nrhs, 1, cmd);
+    { E; plhs[0] = ret_str(bwa_get_layout_error(e)); }
+}
+
 CMD(get_version) { const char* cmd = "get_version"; (void)nlhs; need(nrhs, 0, cmd); plhs[0] = ret_dbl((double)bwa_get_version()); }
 
 CMD(get_audio_backend)
@@ -973,6 +981,7 @@ CMD(scene_set_ground)
 }
 
 GEN_E_U32(scene_set_pressure_release, uint32_t)
+GEN_E_VOID(scene_clear_room)
 
 CMD(scene_add_dynamic_mesh)
 {
@@ -1808,7 +1817,7 @@ typedef struct { const char* name; bwa_handler fn; } bwa_cmd_entry;
 
 static const bwa_cmd_entry g_cmds[] = {
     /* lifecycle */
-    ENT(create), ENT(start), ENT(stop), ENT(destroy), ENT(last_error), ENT(get_version),
+    ENT(create), ENT(start), ENT(stop), ENT(destroy), ENT(last_error), ENT(get_layout_error), ENT(get_version),
     ENT(get_audio_backend), ENT(get_sample_rate), ENT(get_block_size), ENT(get_sink_type),
     /* device query */
     ENT(get_device_count), ENT(get_device_name), ENT(get_device_id), ENT(device_present),
@@ -1842,7 +1851,8 @@ static const bwa_cmd_entry g_cmds[] = {
     /* materials and geometry */
     ENT(material_preset), ENT(material_define), ENT(material_release),
     ENT(scene_set_mesh_mat), ENT(scene_set_box), ENT(scene_set_ism_room), ENT(box_mesh),
-    ENT(scene_set_ground), ENT(scene_set_pressure_release), ENT(scene_add_dynamic_mesh),
+    ENT(scene_set_ground), ENT(scene_set_pressure_release), ENT(scene_clear_room),
+    ENT(scene_add_dynamic_mesh),
     ENT(scene_set_dynamic_transform), ENT(scene_remove_dynamic_mesh),
     /* occlusion, reverb, propagation */
     ENT(source_set_occlusion), ENT(source_set_occlusion_manual), ENT(reflections_config),

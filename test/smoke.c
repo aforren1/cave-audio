@@ -582,7 +582,9 @@ static int write_cube_layout(const char* path, int with_bed) {
             for (int iz = -1; iz <= 1; iz += 2, ++k)
                 fprintf(f, "  {\"index\":%d,\"position\":[%d,%g,%d]}%s\n", k, ix, 1.4 + iy, iz, k < 7 ? "," : "");
     fprintf(f, "]");
-    if (with_bed) {
+    if (with_bed == 2) {
+        fprintf(f, ", \"bed_decode\": { \"source\": \"smoke\", \"decoders\": [] }");   /* malformed: 0 decoders */
+    } else if (with_bed) {
         fprintf(f, ", \"bed_decode\": { \"source\": \"smoke\", \"decoders\": [ { \"channels\": \"full1\", \"xover_hz\": 400");
         for (int band = 0; band < 2; ++band) {
             fprintf(f, ", \"%s\": [", band ? "lf" : "hf");
@@ -808,6 +810,81 @@ static int run_bed_layout(void) {
     } while (0);
     remove(LB); remove(LN);
     if (!rc) printf("smoke[bedL] bed_gains_layout (HF/LF, refusals, size-query refusals) + LAYOUT start guard + order notice OK\n");
+    return rc;
+}
+
+/* bwa_get_layout_error: the stable answer to "will bwa_start refuse this for a layout reason". It
+ * must agree with the start it predicts, both ways, and must survive the calls that overwrite
+ * bwa_last_error, which is the whole reason it exists. */
+static int layout_error_case(const char* path, bwa_bed_decoder dec, const char* want, const char* tag) {
+    bwa_desc d; memset(&d, 0, sizeof d);
+    d.profile = BWA_PROFILE_CAVE; d.sink = BWA_SINK_MANUAL; d.block_size = 256;
+    d.layout_path = path; d.bed_decoder = dec;
+    bwa_engine* e = bwa_create(&d);
+    if (!e) { fprintf(stderr, "FAIL[layoutErr:%s]: create returned NULL\n", tag); return 1; }
+    int rc = 1;
+    const char* le = bwa_get_layout_error(e);
+    char before[256];
+    snprintf(before, sizeof before, "%s", le ? le : "");
+    if (!want) {
+        if (le) { fprintf(stderr, "FAIL[layoutErr:%s]: a good layout reports '%s'\n", tag, le); goto done; }
+        if (bwa_start(e) != BWA_OK) {
+            fprintf(stderr, "FAIL[layoutErr:%s]: NULL layout error but start failed: %s\n", tag,
+                    bwa_last_error(e) ? bwa_last_error(e) : "");
+            goto done;
+        }
+        if (bwa_get_layout_error(e)) { fprintf(stderr, "FAIL[layoutErr:%s]: non-NULL after a good start\n", tag); goto done; }
+        rc = 0;
+        goto done;
+    }
+    if (!le || !strstr(le, want)) {
+        fprintf(stderr, "FAIL[layoutErr:%s]: want a reason naming '%s', got '%s'\n", tag, want, le ? le : "(null)");
+        goto done;
+    }
+    if (bwa_get_channel_count(e) != (strcmp(tag, "nobed") == 0 ? 8u : (uint32_t)BWA_DEFAULT_GRID)) {
+        fprintf(stderr, "FAIL[layoutErr:%s]: channel count %u\n", tag, bwa_get_channel_count(e)); goto done;
+    }
+    /* a failing load-class call overwrites bwa_last_error; the layout reason must not move */
+    if (bwa_load_sound(e, "smoke_layout_err_no_such.wav") != 0) {
+        fprintf(stderr, "FAIL[layoutErr:%s]: a missing wav loaded\n", tag); goto done;
+    }
+    if (!bwa_get_layout_error(e) || strcmp(bwa_get_layout_error(e), before) != 0) {
+        fprintf(stderr, "FAIL[layoutErr:%s]: the reason changed after an unrelated failure\n", tag); goto done;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (bwa_start(e) != BWA_ERR_LAYOUT) {
+            fprintf(stderr, "FAIL[layoutErr:%s]: a reported layout error did not refuse start #%d\n", tag, i + 1); goto done;
+        }
+        if (!bwa_last_error(e) || strcmp(bwa_last_error(e), before) != 0) {
+            fprintf(stderr, "FAIL[layoutErr:%s]: start's reason '%s' differs from the getter's '%s'\n", tag,
+                    bwa_last_error(e) ? bwa_last_error(e) : "(null)", before);
+            goto done;
+        }
+        if (!bwa_get_layout_error(e) || strcmp(bwa_get_layout_error(e), before) != 0) {
+            fprintf(stderr, "FAIL[layoutErr:%s]: the reason changed across start #%d\n", tag, i + 1); goto done;
+        }
+    }
+    rc = 0;
+done:
+    bwa_destroy(e);
+    return rc;
+}
+
+static int run_layout_error(void) {
+    const char* LB = "smoke_lerr_bed.json", *LN = "smoke_lerr_nobed.json", *LM = "smoke_lerr_badbed.json";
+    if (!write_cube_layout(LB, 1) || !write_cube_layout(LN, 0) || !write_cube_layout(LM, 2)) {
+        fprintf(stderr, "FAIL[layoutErr]: write layouts\n"); return 1;
+    }
+    int rc = 0;
+    if (bwa_get_layout_error(NULL) != NULL) { fprintf(stderr, "FAIL[layoutErr]: NULL engine\n"); rc = 1; }
+    rc |= layout_error_case(NULL, BWA_DECODE_DEFAULT, NULL, "default grid");
+    rc |= layout_error_case(LN, BWA_DECODE_DEFAULT, NULL, "good");
+    rc |= layout_error_case(LB, BWA_DECODE_LAYOUT, NULL, "good imported");
+    rc |= layout_error_case("smoke_lerr_no_such_layout.json", BWA_DECODE_DEFAULT, "layout", "missing");
+    rc |= layout_error_case(LM, BWA_DECODE_DEFAULT, "bed_decode", "malformed bed_decode");
+    rc |= layout_error_case(LN, BWA_DECODE_LAYOUT, "bed_decode", "nobed");
+    remove(LB); remove(LN); remove(LM);
+    if (!rc) printf("smoke[layoutErr] bwa_get_layout_error: good/missing/malformed/no-bed, stable, agrees with start OK\n");
     return rc;
 }
 
@@ -1150,6 +1227,7 @@ int main(int argc, char** argv) {
     if (run_material_release())                       return 1;
     if (run_bed_batch())                              return 1;
     if (run_bed_layout())                             return 1;
+    if (run_layout_error())                           return 1;
     if (run_tuning())                                 return 1;
     if (run_ergonomics())                             return 1;
     printf("smoke OK (cave, binaural, cave_sim, cave_both lifecycles; room_eq start guard; dome layout; push kind guards; binaural + cave_sim laterality; headphone EQ; material release/reuse; bed gains batch; bed gains layout + LAYOUT guard; situation tuning; completion events + tuning readback + box mesh)\n");

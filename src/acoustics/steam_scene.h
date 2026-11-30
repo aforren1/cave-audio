@@ -27,13 +27,21 @@ SteamScene* steam_scene_create(RtCore* rt, uint32_t sample_rate, uint32_t frame_
  * nverts*3 floats; tris is ntris*3 vertex indices (CCW winding). nmat materials are given as flat
  * arrays: absorption[nmat*3], scattering[nmat], transmission[nmat*3] (each band/coeff 0..1).
  * tri_material is ntris entries, each an index in [0,nmat) (out-of-range clamps to 0; NULL = all
- * material 0). Replaces any prior mesh. */
+ * material 0). Replaces any prior CALLER mesh; the room part below is untouched. All-null pointers
+ * with non-positive counts CLEARS it.
+ *
+ * The static scene is the union of two parts set independently: this one (the caller's geometry)
+ * and the ROOM part (the engine-held box walls or ground quad, same arguments and same clear).
+ * Each part is its own phonon static mesh, so a change to one never rebuilds or copies the other. */
 void steam_scene_set_mesh_mat(SteamScene* s, const float* verts, int nverts, const int* tris, int ntris,
                               int nmat, const float* absorption, const float* scattering,
                               const float* transmission, const int* tri_material);
+void steam_scene_set_room_mesh_mat(SteamScene* s, const float* verts, int nverts, const int* tris, int ntris,
+                                   int nmat, const float* absorption, const float* scattering,
+                                   const float* transmission, const int* tri_material);
 
-/* Drive any STAGED static mesh through to a COMMITTED scene before returning (set_mesh_mat only
- * stages; the sim thread commits within ~one 33 ms tick). Call before create-time ray tracing —
+/* Drive every STAGED static-mesh part through to a COMMITTED scene before returning (the setters only
+ * stage; the sim thread commits within ~one 33 ms tick). Call before create-time ray tracing —
  * probe generation, the reflection/path bakes — so they trace the room that was just set instead
  * of racing the deferred commit (or tracing an empty scene). Control thread; may block ~one sim
  * tick; safe alongside the running sim thread. Dynamic (instanced) movers are not flushed. */

@@ -1851,6 +1851,68 @@ int main(void) {
         }
     }
 
+    /* A CLEARED room (bwa_scene_clear_room publishes an invalid one) must FADE an opted-in voice's
+     * images over one block, as if the source walked out of the room, not cut them: a cut is a step
+     * in the output. Two identical cores, one cleared before block K. Block K's FIRST frame must still
+     * match (a ramp starts from the current gains, a cut starts from zero), and the end of block K
+     * must not (the reflections are gone from the cleared core, so the difference IS them). Both
+     * halves matter: the first alone passes if the clear never lands at all. */
+    {
+        RtCore* cc[2] = { rt_create(8, 4, RATE, CH), rt_create(8, 4, RATE, CH) };
+        CHECK(cc[0] && cc[1], "rt_create (room clear)");
+        const char* SWC = "bwa_rt_sine_clear.wav";
+        if (cc[0] && cc[1] && write_sine_wav(SWC, 440.0, 8 * N)) {
+            IsmRoom room; memset(&room, 0, sizeof room);
+            room.w = 6.f; room.h = 3.f; room.d = 6.f; room.valid = 1;
+            for (int f = 0; f < ISM_FACES; ++f)
+                for (int b = 0; b < 3; ++b) room.absorb[f][b] = 0.1f;
+            static float out[2][CH * N];
+            const float qc[4] = { 0, 0, 0, 1 };
+            for (int k = 0; k < 2; ++k) {
+                char e2[256];
+                rt_set_ism_room(cc[k], &room);
+                rt_set_listener(cc[k], (const float[3]){ 0.f, 1.5f, 0.f }, qc);
+                uint32_t sc = rt_load_sound(cc[k], SWC, e2, sizeof e2);
+                uint32_t hc = rt_source_create(cc[k]);
+                rt_source_set_pos(cc[k], hc, 2.5f, 1.5f, 0.f);
+                rt_source_set_ism(cc[k], hc, true);
+                rt_source_play(cc[k], hc, sc, true);
+                rt_commit(cc[k]);
+            }
+            bwa_timestamp tc[2] = { { 0, 0 }, { 0, 0 } };
+            double pre = 0;                                  /* the cores really are identical */
+            for (int b = 0; b < 12; ++b) {                   /* past every image delay (~19 ms) */
+                for (int k = 0; k < 2; ++k) { rt_render(cc[k], bus, N, &tc[k]); memcpy(out[k], bus, sizeof bus); }
+                for (int i = 0; i < CH * (int)N; ++i) pre += fabs((double)out[0][i] - out[1][i]);
+            }
+            CHECK(pre == 0.0, "two identical cores render identically before the clear");
+            rt_set_ism_room(cc[0], NULL);                    /* what bwa_scene_clear_room publishes */
+            for (int k = 0; k < 2; ++k) { rt_render(cc[k], bus, N, &tc[k]); memcpy(out[k], bus, sizeof bus); }
+            double first = 0, last = 0, lvl = 0;
+            for (int ch = 0; ch < CH; ++ch) {
+                const size_t r = (size_t)ch * N;
+                first += fabs((double)out[0][r] - out[1][r]);
+                for (int i = (int)N - 32; i < (int)N; ++i) {
+                    last += fabs((double)out[0][r + i] - out[1][r + i]);
+                    lvl  += fabs((double)out[1][r + i]);
+                }
+            }
+            first *= 32.0;                                   /* per-frame scale, against the 32-frame sums */
+            printf("room clear: block-K frame-0 difference %.3g, last-32-frame difference %.3g (level %.3g)\n",
+                   first, last, lvl);
+            CHECK(last > 0.01 * lvl, "a cleared room must take the reflections away by the block's end");
+            CHECK(first < 1e-3 * last, "a cleared room must RAMP the reflections out, not cut them at the "
+                  "block edge");
+            rt_set_ism_room(cc[0], &room);                   /* and back: the images return, still finite */
+            for (int b = 0; b < 4; ++b) rt_render(cc[0], bus, N, &tc[0]);
+            double back = 0; int finite = 1;
+            for (int i = 0; i < CH * (int)N; ++i) { finite &= isfinite(bus[i]) != 0; back += fabs((double)bus[i]); }
+            CHECK(finite && back > 0.0, "a room set again after a clear renders finite");
+            remove(SWC);
+        } else if (cc[0] && cc[1]) CHECK(0, "write sine wav (room clear)");
+        for (int k = 0; k < 2; ++k) if (cc[k]) rt_destroy(cc[k]);
+    }
+
     /* propagation effects (opt-in per voice): air absorption (distance low-pass) + Doppler (glided delay) */
     {
         RtCore* cp = rt_create(8, 4, RATE, CH);

@@ -114,7 +114,8 @@ it is audio-thread-only (ramp state, filter histories), which is why it lives
   low-pass), `dop_on` / `dop_init` / `dop_delay` / `dop_dtgt` / `dop_w`
   (Doppler fractional-delay line), `spread` (source angular width).
 - **pause / seek**: `paused`, `pause_g` (the ramped gate), `stopping`
-  (fade-out for stop/steal), `seek_pending` / `seek_pos`.
+  (fade-out for stop/steal; a stop landing on a non-oneshot voice posts
+  `EVT_VOICE_DONE`, a steal posts `EVT_VOICE_ENDED`), `seek_pending` / `seek_pos`.
 
 ## Listener (audio thread owns active; control writes via ring)
 

@@ -29,8 +29,29 @@ static SoundData make_test_pcm(uint16_t channels, uint32_t frames, float value) 
     return d;
 }
 
+/* Commit (the drain that files completions), then poll: how many of the reported handles are `h`,
+ * and how many were reported in all. Counting `h` rather than trusting n == 1 is what lets a check
+ * tell "reported once" from "reported once, plus somebody else's". */
+static uint32_t ended_of(RtCore* c, uint32_t h, uint32_t* total) {
+    rt_commit(c);
+    uint32_t ev[64];
+    const uint32_t n = rt_poll_ended(c, ev, 64, NULL);
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; ++i) if (ev[i] == h) ++k;
+    if (total) *total = n;
+    return k;
+}
+static uint64_t g_clock;                 /* dsp clock for render_n, so a stop_at can come due */
+static void render_n(RtCore* c, int blocks) {
+    for (int b = 0; b < blocks; ++b) {
+        bwa_timestamp ts = { g_clock, 0 };
+        rt_render(c, bus, N, &ts);
+        g_clock += N;
+    }
+}
+
 int main(void) {
-    layout_default(&LD);                          /* listener stays at the default (the array center, LD.ref) */
+    layout_default(&LD);                         /* listener stays at the default (the array center, LD.ref) */
     const char* WAV = "bwa_rt_const.wav";
     if (!write_const_wav(WAV, 1.0f, 8 * N)) { printf("FAIL: write wav\n"); return 1; }
 
@@ -1681,6 +1702,329 @@ int main(void) {
                   "held seek: the seek survives the adoption (=> 5N; a lost seek reads 2N)");
             rt_destroy(ck);
         }
+    }
+
+    /* AN EXPLICIT STOP IS A COMPLETION. Every stop path (stop, stop_at, a fade-out stop, group stop,
+     * stop-all) reports through rt_poll_ended exactly once, when the fade LANDS, with the same
+     * play_seq / generation gate as a natural end. Steals, oneshots and destroyed sources stay
+     * unreported. A looping asset is used wherever only the stop may end the voice, so a report
+     * cannot be a natural end in disguise. */
+    {
+        RtCore* cx = rt_create(8, 8, RATE, CH);
+        CHECK(cx != NULL, "rt_create (stop reports)");
+        const char* SW  = "bwa_rt_stoprep.wav";       /* 8N const */
+        const char* SW2 = "bwa_rt_stoprep_short.wav"; /* 2.5N const: ends inside block 3 */
+        const char* SB  = "bwa_rt_stoprep_bed.wav";
+        if (cx && write_const_wav(SW, 0.5f, 8 * N) && write_const_wav(SW2, 0.5f, 2 * N + N / 2)
+               && write_ambix4_noise_wav(SB, 1.f, 0.f, 0.f, 1.f, 8 * N)) {
+            const uint32_t sl  = rt_load_sound(cx, SW,  err, sizeof err);
+            const uint32_t ssh = rt_load_sound(cx, SW2, err, sizeof err);
+            CHECK(sl && ssh, "stop reports: load");
+            uint32_t tot = 0;
+
+            /* (a) stop reports ONCE, and only after the fade block: the stop's block ramps the gate
+             *     to 0, the NEXT block finalizes. A report on the fade block would announce "ended"
+             *     while the voice is still audible. */
+            uint32_t h = rt_source_create(cx);
+            rt_source_set_pos(cx, h, 1.f, 0.f, 1.f);
+            rt_source_play(cx, h, sl, true);
+            rt_commit(cx);
+            render_n(cx, 2);
+            CHECK(ended_of(cx, h, &tot) == 0 && tot == 0, "stop: nothing reported before the stop");
+            rt_source_stop(cx, h);
+            render_n(cx, 1);                                  /* the fade block */
+            CHECK(total_l2() > 1e-3, "stop: the fade block is still audible");
+            CHECK(ended_of(cx, h, NULL) == 0, "stop: NOT reported while the fade is still sounding");
+            render_n(cx, 1);                                  /* finalize */
+            CHECK(ended_of(cx, h, &tot) == 1 && tot == 1, "stop: reported once the fade lands");
+            render_n(cx, 4);
+            CHECK(ended_of(cx, h, NULL) == 0, "stop: reported exactly once, not again");
+            /* a second stop on a voice that already stopped adds nothing */
+            rt_source_stop(cx, h);
+            render_n(cx, 3);
+            CHECK(ended_of(cx, h, NULL) == 0, "stop: stopping a stopped voice reports nothing");
+            /* a stop on a source that never played adds nothing either */
+            uint32_t hn = rt_source_create(cx);
+            rt_source_stop(cx, hn);
+            render_n(cx, 3);
+            CHECK(ended_of(cx, hn, &tot) == 0 && tot == 0, "stop: a never-played source reports nothing");
+            rt_source_destroy(cx, hn);
+
+            /* (b) fade-out stop: reported after the fade AND its stop ramp, never mid-fade */
+            rt_source_play(cx, h, sl, true);
+            rt_commit(cx);
+            render_n(cx, 2);
+            rt_source_fade_to(cx, h, 0.f, (float)(6 * N) / (float)RATE, true);
+            render_n(cx, 4);                                  /* well inside the 6-block fade */
+            CHECK(rt_source_is_playing(cx, h), "fade-out: still playing mid-fade");
+            CHECK(ended_of(cx, h, NULL) == 0, "fade-out: NOT reported mid-fade");
+            render_n(cx, 6);
+            CHECK(!rt_source_is_playing(cx, h), "fade-out: the fade stopped the voice");
+            CHECK(ended_of(cx, h, &tot) == 1 && tot == 1, "fade-out: reported once, after the fade");
+
+            /* (c) natural end, THEN a stop: one report, not two */
+            rt_source_play(cx, h, ssh, false);
+            rt_commit(cx);
+            render_n(cx, 4);                                  /* 2.5N asset: ended */
+            CHECK(!rt_source_is_playing(cx, h), "end+stop: the asset ran out");
+            rt_source_stop(cx, h);
+            render_n(cx, 3);
+            CHECK(ended_of(cx, h, &tot) == 1 && tot == 1, "end+stop: a natural end then a stop reports ONCE");
+
+            /* (d) a stop whose fade block holds the natural end: the mix seam's end posts, and the
+             *     stop finalize never runs for a voice that already stopped playing. One report. */
+            rt_source_play(cx, h, ssh, false);
+            rt_commit(cx);
+            render_n(cx, 2);                                  /* cursor at 2N of 2.5N */
+            CHECK(rt_source_is_playing(cx, h), "same-block: still playing before the last block");
+            rt_source_stop(cx, h);
+            render_n(cx, 4);                                  /* fade block = end block */
+            CHECK(ended_of(cx, h, &tot) == 1 && tot == 1, "same-block: a stop meeting the natural end reports ONCE");
+
+            /* (e) stop, then a RE-PLAY before the drain: the stale report is dropped, and the
+             *     re-play's own later stop reports. */
+            rt_source_play(cx, h, sl, true);
+            rt_commit(cx);
+            render_n(cx, 2);
+            rt_source_stop(cx, h);
+            render_n(cx, 2);                                  /* DONE is in the ring, undrained */
+            rt_source_play(cx, h, sl, true);                  /* bumps the seq before the drain */
+            CHECK(ended_of(cx, h, &tot) == 0 && tot == 0, "re-play: the superseded stop report is dropped");
+            render_n(cx, 2);
+            CHECK(rt_source_is_playing(cx, h), "re-play: the new play runs");
+            rt_source_stop(cx, h);
+            render_n(cx, 2);
+            CHECK(ended_of(cx, h, NULL) == 1, "re-play: the re-play's own stop reports");
+            /* stop and re-play inside one block: the stop never lands, so nothing reports */
+            rt_source_play(cx, h, sl, true);
+            rt_commit(cx);
+            render_n(cx, 2);
+            rt_source_stop(cx, h);
+            rt_source_play(cx, h, sl, true);
+            rt_commit(cx);
+            render_n(cx, 3);
+            CHECK(rt_source_is_playing(cx, h), "stop+play same block: the play wins");
+            CHECK(ended_of(cx, h, &tot) == 0 && tot == 0, "stop+play same block: no report");
+            rt_source_stop(cx, h);
+            render_n(cx, 2);
+            ended_of(cx, h, NULL);
+
+            /* (f) stop_at reports once it lands */
+            rt_source_play(cx, h, sl, true);
+            rt_commit(cx);
+            render_n(cx, 1);
+            rt_source_stop_at(cx, h, g_clock + 2 * N);
+            render_n(cx, 1);
+            CHECK(ended_of(cx, h, NULL) == 0, "stop_at: nothing before the schedule");
+            render_n(cx, 4);
+            CHECK(ended_of(cx, h, &tot) == 1 && tot == 1, "stop_at: reported once it lands");
+
+            /* (g) a paused voice that is stopped is already silent: it reports on the next block */
+            rt_source_play(cx, h, sl, true);
+            rt_commit(cx);
+            render_n(cx, 2);
+            rt_source_set_paused(cx, h, true);
+            render_n(cx, 2);
+            rt_source_stop(cx, h);
+            render_n(cx, 1);
+            CHECK(ended_of(cx, h, &tot) == 1 && tot == 1, "paused: stopping a paused voice reports");
+
+            /* (h) a stop does NOT chain the queue, and reports the play once */
+            rt_source_play(cx, h, sl, false);
+            rt_source_queue(cx, h, ssh, false);
+            rt_commit(cx);
+            render_n(cx, 2);
+            rt_source_stop(cx, h);
+            render_n(cx, 12);                                 /* past where A + B would both have ended */
+            CHECK(!rt_source_is_playing(cx, h), "queue: a stop does not chain the queued sound");
+            CHECK(ended_of(cx, h, &tot) == 1 && tot == 1, "queue: the stopped chain reports once");
+
+            /* (i) group stop and stop-all: every swept voice reports, nothing outside the sweep */
+            uint32_t g1 = rt_source_create(cx), g0 = rt_source_create(cx);
+            rt_source_set_pos(cx, g1, 1.f, 0.f, 1.f);
+            rt_source_set_pos(cx, g0, 1.f, 0.f, 1.f);
+            rt_source_set_group(cx, g1, 1);
+            rt_source_play(cx, g1, sl, true);
+            rt_source_play(cx, g0, sl, true);
+            rt_commit(cx);
+            render_n(cx, 2);
+            rt_group_stop(cx, 1);
+            render_n(cx, 2);
+            {
+                rt_commit(cx);
+                uint32_t ev[16]; const uint32_t n = rt_poll_ended(cx, ev, 16, NULL);
+                CHECK(n == 1 && ev[0] == g1, "group stop: the group's voice reports, the other does not");
+            }
+            CHECK(rt_source_is_playing(cx, g0), "group stop: the group-0 voice plays on");
+            rt_source_play(cx, g1, sl, true);
+            rt_commit(cx);
+            render_n(cx, 2);
+            rt_stop_all(cx);
+            render_n(cx, 2);
+            {
+                rt_commit(cx);
+                uint32_t ev[16]; const uint32_t n = rt_poll_ended(cx, ev, 16, NULL);
+                int s1 = 0, s0 = 0;
+                for (uint32_t i = 0; i < n; ++i) { if (ev[i] == g1) ++s1; if (ev[i] == g0) ++s0; }
+                CHECK(n == 2 && s1 == 1 && s0 == 1, "stop-all: every playing voice reports once");
+            }
+
+            /* (j) a oneshot stopped by stop-all is NOT reported (it has no caller handle) */
+            CHECK(rt_play_oneshot(cx, sl, 1.f, 0.f, 1.f, 1.f), "oneshot: accepted");
+            rt_commit(cx);
+            render_n(cx, 2);
+            rt_stop_all(cx);
+            render_n(cx, 3);
+            CHECK(ended_of(cx, 0, &tot) == 0 && tot == 0, "oneshot: a stopped oneshot is not reported");
+
+            /* (k) a source destroyed after its stop landed but before the drain is not reported:
+             *     its handle is dead */
+            uint32_t hd = rt_source_create(cx);
+            rt_source_set_pos(cx, hd, 1.f, 0.f, 1.f);
+            rt_source_play(cx, hd, sl, true);
+            rt_commit(cx);
+            render_n(cx, 2);
+            rt_source_stop(cx, hd);
+            render_n(cx, 2);                                  /* DONE in the ring, undrained */
+            rt_source_destroy(cx, hd);
+            CHECK(ended_of(cx, hd, &tot) == 0 && tot == 0, "destroy: a destroyed source's stop is not reported");
+
+            /* (l) streamed voice: a stop reports */
+            const uint32_t sst = rt_load_sound_streaming(cx, SW, err, sizeof err);
+            CHECK(sst != 0, err[0] ? err : "stop reports: streaming load");
+            if (sst) {
+                uint32_t hs = rt_source_create(cx);
+                rt_source_set_pos(cx, hs, 1.f, 0.f, 1.f);
+                rt_source_play(cx, hs, sst, true);
+                rt_commit(cx);
+                os_sleep_ms(60);                              /* let the streaming thread fill the ring */
+                render_n(cx, 2);
+                CHECK(rt_source_is_playing(cx, hs), "stream: playing before the stop");
+                rt_source_stop(cx, hs);
+                render_n(cx, 2);
+                CHECK(ended_of(cx, hs, &tot) == 1 && tot == 1, "stream: a stopped streamed voice reports once");
+                rt_source_destroy(cx, hs);
+                rt_commit(cx);
+            }
+
+            /* (m) push source: a stop reports once, and so (as before) does a drained push_end */
+            {
+                char perr[256] = {0};
+                float pblk[4 * N];
+                for (int i = 0; i < 4 * N; ++i) pblk[i] = 0.5f;
+                uint32_t hp = rt_source_create_stream(cx, perr, sizeof perr);
+                CHECK(hp != 0, perr[0] ? perr : "push: create");
+                if (hp) {
+                    rt_source_set_pos(cx, hp, 1.f, 0.f, 1.f);
+                    CHECK(rt_source_push(cx, hp, pblk, 4 * N) == 4 * N, "push: feed");
+                    rt_commit(cx);
+                    render_n(cx, 1);
+                    rt_source_stop(cx, hp);
+                    render_n(cx, 2);
+                    CHECK(ended_of(cx, hp, &tot) == 1 && tot == 1, "push: a stopped push source reports once");
+                    rt_source_destroy(cx, hp);
+                    render_n(cx, 1);
+                    rt_commit(cx);
+                }
+                uint32_t hq = rt_source_create_stream(cx, perr, sizeof perr);
+                if (hq) {
+                    rt_source_set_pos(cx, hq, 1.f, 0.f, 1.f);
+                    rt_source_push(cx, hq, pblk, N);
+                    rt_source_push_end(cx, hq);
+                    rt_commit(cx);
+                    render_n(cx, 3);
+                    CHECK(ended_of(cx, hq, &tot) == 1 && tot == 1, "push: a drained push_end reports once");
+                    rt_source_stop(cx, hq);
+                    render_n(cx, 2);
+                    CHECK(ended_of(cx, hq, NULL) == 0, "push: a stop after the drain adds nothing");
+                    rt_source_destroy(cx, hq);
+                    render_n(cx, 1);
+                    rt_commit(cx);
+                }
+            }
+
+            /* (n) bed: a stop reports through the same drain */
+            const uint32_t sb = rt_load_ambix(cx, SB, err, sizeof err);
+            CHECK(sb != 0, err[0] ? err : "bed: load");
+            if (sb) {
+                uint32_t hb = rt_source_create(cx);
+                rt_bed_play(cx, hb, sb, true);
+                rt_commit(cx);
+                render_n(cx, 2);
+                CHECK(rt_source_is_playing(cx, hb), "bed: playing before the stop");
+                rt_source_stop(cx, hb);
+                render_n(cx, 1);
+                CHECK(ended_of(cx, hb, NULL) == 0, "bed: not reported on the fade block");
+                render_n(cx, 1);
+                CHECK(ended_of(cx, hb, &tot) == 1 && tot == 1, "bed: a stopped bed reports once");
+                rt_source_destroy(cx, hb);
+                rt_commit(cx);
+            }
+        } else if (cx) CHECK(0, "stop reports: write fixtures");
+        if (cx) rt_destroy(cx);
+        remove(SW); remove(SW2); remove(SB);
+    }
+
+    /* (o) a STEAL is a completion: the stolen voice reports once its fade lands, under the handle
+     *     the caller held, before the ownership ack recycles the slot. Pool of 1 so the create must
+     *     steal. */
+    {
+        RtCore* cv = rt_create(1, 4, RATE, CH);
+        CHECK(cv != NULL, "rt_create (steal reported)");
+        if (cv) {
+            const uint32_t sv = rt_load_sound(cv, WAV, err, sizeof err);
+            uint32_t a = rt_source_create(cv);
+            rt_source_set_pos(cv, a, 1.f, 0.f, 1.f);
+            rt_source_play(cv, a, sv, true);
+            rt_source_set_priority(cv, a, 10);
+            rt_commit(cv);
+            render_n(cv, 2);
+            uint32_t b = rt_source_create(cv);                /* pool full: steals a */
+            CHECK(b != 0, "steal: create-on-full steals");
+            rt_commit(cv);
+            render_n(cv, 3);
+            uint32_t tot = 0;
+            CHECK(ended_of(cv, a, &tot) == 1 && tot == 1, "steal: a stolen voice reports once, as itself");
+            render_n(cv, 3);
+            CHECK(ended_of(cv, a, &tot) == 0 && tot == 0, "steal: and only once");
+            rt_destroy(cv);
+        }
+    }
+
+    /* (p) the HARD-CUT steal (fade reserve exhausted) recycles the victim at once, so its report comes
+     *     from the control side: once for a play that never reported, never for one that already did.
+     *     Pool of 2: the victim `a` (priority 50) plus fillers at priority 20 that the first
+     *     BWA_FADE_RESERVE creates steal one after another, each taking a reserve slot. The last
+     *     filler is protected, so the next create has to cut `a`. */
+    for (int already_ended = 0; already_ended < 2; ++already_ended) {
+        RtCore* ch = rt_create(2, 4, RATE, CH);
+        CHECK(ch != NULL, "rt_create (hard-cut steal)");
+        if (!ch) continue;
+        const uint32_t sh = rt_load_sound(ch, WAV, err, sizeof err);
+        uint32_t a = rt_source_create(ch);
+        rt_source_set_pos(ch, a, 1.f, 0.f, 1.f);
+        rt_source_set_priority(ch, a, 50);
+        rt_source_play(ch, a, sh, !already_ended);        /* the WAV is 8 blocks: a one-shot run ends */
+        uint32_t f = rt_source_create(ch);
+        rt_source_set_priority(ch, f, 20);
+        rt_commit(ch);
+        render_n(ch, already_ended ? 12 : 2);
+        uint32_t tot = 0;
+        CHECK(ended_of(ch, a, &tot) == (uint32_t)already_ended, "hard-cut: setup (natural end reported or not)");
+        for (int i = 0; i < BWA_FADE_RESERVE; ++i) {      /* no render: every fade steal keeps its reserve slot */
+            uint32_t bi = rt_source_create(ch);
+            CHECK(bi != 0, "hard-cut: a fade steal takes a reserve slot");
+            rt_source_set_priority(ch, bi, i + 1 < BWA_FADE_RESERVE ? 20 : 255);
+        }
+        uint32_t cut = rt_source_create(ch);              /* reserve gone: hard-cuts a */
+        CHECK(cut != 0, "hard-cut: the create still succeeds");
+        CHECK(!rt_source_is_playing(ch, a), "hard-cut: a was the victim");
+        CHECK(ended_of(ch, a, &tot) == (uint32_t)!already_ended,
+              already_ended ? "hard-cut: an already-reported play is not reported again"
+                            : "hard-cut: an unreported play reports once, as itself");
+        render_n(ch, 4);
+        CHECK(ended_of(ch, a, &tot) == 0, "hard-cut: nothing in flight reports it a second time");
+        rt_destroy(ch);
     }
 
     remove(WAV);

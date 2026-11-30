@@ -277,6 +277,8 @@ export class Engine {
   get backend() { return this.raw.get_audio_backend(this.ptr); }
   get sinkType() { return this.raw.get_sink_type(this.ptr); }
   get lastError() { return this.raw.last_error(this.ptr) || null; }
+  /** Why start() will refuse with BWA_ERR_LAYOUT, or null. Set at create; no later call moves it. */
+  get layoutError() { return this.raw.get_layout_error(this.ptr) || null; }
   get activeVoices() { return this.raw.get_active_voices(this.ptr); }
   get dspTimeFrames() { return this.raw.get_dsp_time_frames(this.ptr); }
   get dspTimeSeconds() { return this.dspTimeFrames / this.sampleRate; }

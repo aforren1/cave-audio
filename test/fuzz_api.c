@@ -1065,7 +1065,7 @@ static int do_op(Fz* z) {
         for (int i = 0; i < 6; ++i)
             faces[i] = (z->ntok && chance(z, 1, 2)) ? z->tok[rnd(z, z->ntok)]
                                                     : (chance(z, 1, 8) ? 9999u : 0u);
-        switch (rnd(z, 6)) {
+        switch (rnd(z, 7)) {
             case 0: {
                 float w = hfin(z, 0.5f, 20.f), hh = hfin(z, 0.5f, 10.f), dd = hfin(z, 0.5f, 20.f);
                 bwa_scene_set_box(e, w, hh, dd, chance(z, 1, 3) ? NULL : faces);
@@ -1088,6 +1088,7 @@ static int do_op(Fz* z) {
                 bwa_scene_set_mesh_mat(e, v, 4, t, 4, m);
                 break;
             }
+            case 5: bwa_scene_clear_room(e); break;   /* live, under any voice with early reflections on */
             default:    /* the documented all-NULL clear */
                 bwa_scene_set_mesh_mat(e, NULL, 0, NULL, 0, NULL);
                 break;

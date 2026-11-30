@@ -121,8 +121,11 @@ test("a layout the loader rejects survives create and refuses at start", async (
   assert.equal(host.info().channelCount, DEFAULT_GRID,
                "a refused layout should leave the default grid");
   assert.ok(host.info().lastError, "bwa_last_error says nothing about the refused layout");
+  const why = host.info().layoutError;
+  assert.ok(why && /gain_db/.test(why), `bwa_get_layout_error should name the bad field, got ${why}`);
   assert.throws(() => host.handle("start", {}), /layout/i,
                 "bwa_start accepted an engine whose explicit layout failed to load");
+  assert.equal(host.info().layoutError, why, "the layout reason moved across the failed start");
   host.handle("destroy", {});
 });
 
@@ -130,6 +133,16 @@ test("a missing layout path is refused the same way", async () => {
   const host = await openHost(
     { profile: PROFILE_CAVE_SIM, sink: SINK_NULL, blockSize: 256, layoutPath: "/nothing/here.json" }
   );
+  assert.ok(host.info().layoutError, "a missing layout reports no layout error");
   assert.throws(() => host.handle("start", {}), /layout/i);
+  host.handle("destroy", {});
+});
+
+test("a good layout reports no layout error", async () => {
+  const host = await openHost(
+    { profile: PROFILE_CAVE_SIM, sink: SINK_NULL, blockSize: 256, layoutPath: "/good8.json" },
+    { "/good8.json": layoutBytes(8) }
+  );
+  assert.equal(host.info().layoutError, null);
   host.handle("destroy", {});
 });

@@ -94,6 +94,31 @@ tcheck('a finished voice is reported as ended', any(ended == src3.handle), ...
        sprintf('%d handles reported', numel(ended)));
 tcheck('the drain empties the ring', isempty(e.pollEnded()));
 
+% An explicit stop is an end too: the engine reports it once its fade lands, and only once. A
+% looping sound, so the stop is the only thing that can end it.
+src4 = e.createSource();
+src4.setPos(0, 1.5, 2);
+src4.play(snd, true);
+for b = 1:3
+    e.render_block();
+end
+e.commit();
+tcheck('a looping voice has not ended', ~any(e.pollEnded() == src4.handle));
+src4.stop();
+for b = 1:3
+    e.render_block();
+end
+e.commit();
+ended = e.pollEnded();
+tcheck('a stopped voice is reported as ended, once', sum(ended == src4.handle) == 1, ...
+       sprintf('%d handles reported', numel(ended)));
+src4.stop();
+for b = 1:3
+    e.render_block();
+end
+e.commit();
+tcheck('stopping a stopped voice reports nothing', isempty(e.pollEnded()));
+
 % output_latency_frames is 0 with no physical output, and the seconds twin derives from the rate.
 tcheck('no physical output means no reported latency', e.output_latency_frames == 0);
 tcheck('the seconds twin agrees', e.output_latency_seconds == 0);

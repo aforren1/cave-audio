@@ -1,15 +1,17 @@
 /* Acoustic geometry authored in the scene tree.
  *
  * Three nodes, and one constraint that shapes all of them: bwa_scene_set_mesh_mat REPLACES
- * the whole static mesh, and bwa_scene_set_box is a convenience that calls it. So per-node
- * calls would silently clobber each other, last writer winning, and a scene with a room box
- * plus a pillar would lose one of them with no error anywhere.
+ * the whole static mesh it set before. So per-node calls would silently clobber each other,
+ * last writer winning, and a scene with two pillars would lose one of them with no error
+ * anywhere.
  *
  * The binding therefore COLLECTS. Every static piece registers itself in _enter_tree — which
  * Godot runs top-down, before any _ready — and BwaEngine merges the lot into ONE call before
  * bwa_start. The room box captures the shoebox for the image-source reflections through
- * scene_set_ism_room (with or without the Steam Audio SDK), which leaves the ray-traced mesh
- * alone, and then contributes its own walls to that merged mesh.
+ * scene_set_ism_room (with or without the Steam Audio SDK), which puts no walls in the
+ * ray-traced scene, and then contributes its own walls to that merged mesh. It does not use
+ * bwa_scene_set_box's engine-held walls (which would sit beside the merge just as well) because
+ * those are anchored at the room origin, and the merged walls follow this node's transform.
  *
  * After start the static set keeps following the tree: entering, leaving and a visibility
  * change bump revision(), and BwaEngine re-merges at most once per frame, only when the set of

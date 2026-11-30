@@ -40,11 +40,39 @@ typedef struct {
     int              live;       /* instance built + added to the main scene */
 } DynMesh;
 
+/* The static scene is the UNION of two independently-set parts, each its own IPLStaticMesh in the
+ * one IPLScene: the caller's geometry (bwa_scene_set_mesh_mat) and the engine-held room
+ * (bwa_scene_set_box's walls or bwa_scene_set_ground's quad). Two meshes rather than one
+ * concatenation, so setting either part never needs a copy of the other: phonon builds a BVH per
+ * static mesh at create time, so a change re-meshes only its own part, and one iplSceneCommit
+ * publishes it. Each part also keeps its OWN material array, snapshotted at its set time, so a token
+ * released and reused after one part was set cannot recolor that part when the other one changes. */
+enum { MESH_USER = 0, MESH_ROOM = 1, MESH_PARTS = 2 };
+
+typedef struct {
+    /* staged: written by the control thread, claimed by an applier, both under `lock` */
+    int           dirty;
+    int           clear;          /* the staged change is an explicit CLEAR, not a replacement */
+    uint32_t      gen;            /* generation of the latest staged change to THIS part */
+    uint32_t      applied;        /* raised to a claimed gen once it is COMMITTED: steam_scene_flush
+                                   * waits on it, so "flushed" means "committed" even when the sim
+                                   * thread claimed the change first */
+    IPLVector3*   pv; int pnv;
+    IPLTriangle*  pt; int pnt;
+    IPLMaterial*  pm; int pnm;
+    IPLint32*     pmi;
+    /* committed: touched only by an applier holding the exclusive scene lock */
+    IPLStaticMesh mesh;           /* NULL = this part contributes nothing */
+    IPLVector3*   verts;          /* kept alive for the mesh's lifetime (phonon may reference, not copy) */
+    IPLTriangle*  tris;
+    IPLint32*     mi;
+    IPLMaterial*  mats;
+} MeshPart;
+
 struct SteamScene {
     IPLContext    context;
     IPLScene      scene;
     IPLSimulator  simulator;
-    IPLStaticMesh mesh;            /* current committed geometry (sim-thread-owned; NULL = none) */
     IPLEmbreeDevice embree;        /* Embree ray tracer (NULL unless opted in + available); released last */
     IPLSceneType  scene_type;      /* DEFAULT or EMBREE; the reflection sim must match it (shares this scene) */
     RtCore*       rt;
@@ -58,22 +86,11 @@ struct SteamScene {
      * occluded; an IPLSource exists iff features != 0. fwd is the source's forward axis (unit). */
     struct { uint32_t handle; float pos[3]; uint8_t features;
              float dir_weight, dir_power, fwd[3]; } *shadow;          /* [voice_cap] by voice slot */
-    int           mesh_dirty;
-    int           pend_clear;   /* the staged change is an explicit CLEAR, not a replacement */
-    uint32_t      mesh_gen;         /* bumped per staged mesh (under `lock`) ... */
-    uint32_t      mesh_gen_applied; /* ... and raised to the taken gen once that mesh is COMMITTED —
-                                     * steam_scene_flush waits on this, so "flushed" really means
-                                     * "committed", even when the sim thread claimed the mesh first */
-    IPLVector3*   pend_verts; int pend_nverts;     /* pending mesh (control thread) */
-    IPLTriangle*  pend_tris;  int pend_ntris;
-    IPLMaterial*  pend_mats;   int pend_nmat;       /* pending materials + per-triangle index */
-    IPLint32*     pend_tri_mat;
+    MeshPart      part[MESH_PARTS];
+    uint32_t      mesh_gen;        /* bumped per staged change to ANY part (under `lock`); one counter so
+                                    * every part's generations stay comparable */
 
     IPLSource*    srcs;            /* [voice_cap], sim-thread-only IPLSource per slot (NULL = none) */
-    IPLVector3*   mesh_verts;      /* kept alive for the committed mesh's lifetime */
-    IPLTriangle*  mesh_tris;
-    IPLint32*     mesh_mi;
-    IPLMaterial*  mesh_mats;
 
     /* dynamic (instanced) movers. dyn is sim-thread-only (the phonon objects); dyn_shadow is the
      * control thread's DESIRED state, reconciled by the sim thread each tick (like the IPLSources). */
@@ -136,68 +153,89 @@ static void oriented_cs(IPLCoordinateSpace3* cs, const float origin[3], const fl
 static void scene_w_lock(SteamScene* s)   { os_rwlock_lock(&s->scene_srw); }
 static void scene_w_unlock(SteamScene* s) { os_rwlock_unlock(&s->scene_srw); }
 
-/* (sim thread) rebuild the committed static mesh from the pending arrays */
-/* Adopt the pending mesh buffers (verts/tris/tri_mat/mats, all heap, ownership transferred) as the
- * committed geometry. iplStaticMeshCreate reads them all during the call; we keep them alive for the
- * mesh's lifetime (freed on the next apply_mesh / destroy) to stay robust to phonon referencing
- * rather than copying. The whole remove/create/add/commit runs under the exclusive scene lock (a rare
- * event — a full static-mesh swap — so holding the lock across the BVH build is fine). */
-static void mesh_mark_applied(SteamScene* s, uint32_t gen) {
-    os_mutex_lock(&s->lock);
-    if ((int32_t)(gen - s->mesh_gen_applied) > 0) s->mesh_gen_applied = gen;
-    os_mutex_unlock(&s->lock);
-}
+/* One applier's take of the staged parts: everything that was dirty at claim time, with ownership
+ * of the staged buffers. */
+typedef struct {
+    int          take, clear;
+    uint32_t     gen;
+    IPLVector3*  v; int nv;
+    IPLTriangle* t; int nt;
+    IPLMaterial* m; int nm;
+    IPLint32*    mi;
+} MeshClaim;
 
-/* (either applier, called UNDER the exclusive scene lock) TRUE when a mesh of this generation or
- * newer already committed. Two appliers claim staged meshes independently (the sim thread's tick
- * and steam_scene_flush), and a PREEMPTED sim thread could otherwise commit OLD geometry over the
- * flush's newer commit — after the bakes traced the new one. Race-free because every commit marks
- * its generation before releasing the scene lock (scene_w_lock -> s->lock nesting is the
- * established order here; see reconcile_dynamic's live_ack updates). */
-static int mesh_gen_stale(SteamScene* s, uint32_t gen) {
-    os_mutex_lock(&s->lock);
-    int stale = (int32_t)(gen - s->mesh_gen_applied) <= 0;
-    os_mutex_unlock(&s->lock);
-    return stale;
-}
-
-/* (sim thread) Drop the committed static mesh and commit the now-empty scene. Same lock discipline as
- * apply_mesh. This is what an explicit clear resolves to; without it the only way to "remove" geometry
- * was to replace it with something harmless, and a caller really did ship a degenerate triangle parked
- * far off-scene to fake it. */
-static void clear_mesh(SteamScene* s, uint32_t gen) {
-    scene_w_lock(s);
-    if (mesh_gen_stale(s, gen)) { scene_w_unlock(s); return; }   /* a newer commit already landed */
-    if (s->mesh) { iplStaticMeshRemove(s->mesh, s->scene); iplStaticMeshRelease(&s->mesh); s->mesh = NULL; }
-    free(s->mesh_verts); free(s->mesh_tris); free(s->mesh_mi); free(s->mesh_mats);
-    s->mesh_verts = NULL; s->mesh_tris = NULL; s->mesh_mi = NULL; s->mesh_mats = NULL;
-    iplSceneCommit(s->scene);
-    mesh_mark_applied(s, gen);     /* under the scene lock: commit + mark are one ordered event */
-    scene_w_unlock(s);
-}
-
-static void apply_mesh(SteamScene* s, IPLVector3* verts, int nverts, IPLTriangle* tris, int ntris,
-                       IPLMaterial* mats, int nmat, IPLint32* tri_mat, uint32_t gen) {
-    scene_w_lock(s);
-    if (mesh_gen_stale(s, gen)) {  /* a newer commit already landed: dropping this one keeps
-                                    * generation order (a preempted sim tick vs steam_scene_flush) */
-        scene_w_unlock(s);
-        free(verts); free(tris); free(mats); free(tri_mat);
-        return;
+/* (caller holds s->lock) Move every dirty part's staged change into `c`. Two appliers claim
+ * independently (the sim thread's tick and steam_scene_flush), so a change is applied exactly once,
+ * by whichever thread takes it first. Returns 1 if anything was taken. */
+static int claim_parts(SteamScene* s, MeshClaim c[MESH_PARTS]) {
+    int any = 0;
+    for (int k = 0; k < MESH_PARTS; ++k) {
+        MeshPart* p = &s->part[k];
+        memset(&c[k], 0, sizeof c[k]);
+        if (!p->dirty) continue;
+        c[k].take = 1; c[k].clear = p->clear; c[k].gen = p->gen;
+        c[k].v = p->pv; c[k].nv = p->pnv; c[k].t = p->pt; c[k].nt = p->pnt;
+        c[k].m = p->pm; c[k].nm = p->pnm; c[k].mi = p->pmi;
+        p->dirty = 0; p->clear = 0;
+        p->pv = NULL; p->pt = NULL; p->pm = NULL; p->pmi = NULL;
+        any = 1;
     }
-    if (s->mesh) { iplStaticMeshRemove(s->mesh, s->scene); iplStaticMeshRelease(&s->mesh); s->mesh = NULL; }
-    free(s->mesh_verts); free(s->mesh_tris); free(s->mesh_mi); free(s->mesh_mats);
-    s->mesh_verts = verts; s->mesh_tris = tris; s->mesh_mi = tri_mat; s->mesh_mats = mats;
+    return any;
+}
 
-    IPLStaticMeshSettings ms; memset(&ms, 0, sizeof ms);
-    ms.numVertices = nverts; ms.numTriangles = ntris; ms.numMaterials = nmat;
-    ms.vertices = verts; ms.triangles = tris; ms.materialIndices = tri_mat; ms.materials = mats;
-    if (iplStaticMeshCreate(s->scene, &ms, &s->mesh) == IPL_STATUS_SUCCESS) {
-        iplStaticMeshAdd(s->mesh, s->scene);
-        iplSceneCommit(s->scene);
+static void claim_free(MeshClaim* c) {
+    free(c->v); free(c->t); free(c->m); free(c->mi);
+    c->v = NULL; c->t = NULL; c->m = NULL; c->mi = NULL;
+}
+
+/* (sim thread or steam_scene_flush) Apply a claim: every taken part is swapped (or dropped, for a
+ * clear) and the scene is committed ONCE, all under the exclusive scene lock, so a borrowing sim never
+ * traces a half-swapped scene. Rare by design (a static-geometry change), so holding the lock across
+ * the BVH build is fine.
+ *
+ * Generation order is per PART. A preempted sim tick can hold an OLD claim while steam_scene_flush
+ * commits a newer one; the old claim must then be dropped, or it would commit stale geometry after
+ * the bakes traced the new one. But only for the part the newer claim touched: a claim of the user
+ * mesh says nothing about the room, so one global "a newer commit landed" test would throw away a
+ * room change that nothing else carries. Race-free because every commit marks its generations before
+ * releasing the scene lock (scene_w_lock -> s->lock nesting is the established order here; see
+ * reconcile_dynamic's live_ack updates). */
+static void apply_parts(SteamScene* s, MeshClaim c[MESH_PARTS]) {
+    scene_w_lock(s);
+    int changed = 0;
+    for (int k = 0; k < MESH_PARTS; ++k) {
+        if (!c[k].take) continue;
+        MeshPart* p = &s->part[k];
+        os_mutex_lock(&s->lock);
+        const int stale = (int32_t)(c[k].gen - p->applied) <= 0;
+        os_mutex_unlock(&s->lock);
+        if (stale) { claim_free(&c[k]); continue; }
+        const int complete = c[k].v && c[k].t && c[k].m && c[k].mi;
+        if (!c[k].clear && !complete) { claim_free(&c[k]); continue; }   /* partial set: keep the old part */
+        if (p->mesh) { iplStaticMeshRemove(p->mesh, s->scene); iplStaticMeshRelease(&p->mesh); p->mesh = NULL; changed = 1; }
+        free(p->verts); free(p->tris); free(p->mi); free(p->mats);
+        p->verts = NULL; p->tris = NULL; p->mi = NULL; p->mats = NULL;
+        if (c[k].clear) { claim_free(&c[k]); continue; }
+        p->verts = c[k].v; p->tris = c[k].t; p->mi = c[k].mi; p->mats = c[k].m;   /* ownership -> the part */
+        c[k].v = NULL; c[k].t = NULL; c[k].mi = NULL; c[k].m = NULL;
+        IPLStaticMeshSettings ms; memset(&ms, 0, sizeof ms);
+        ms.numVertices = c[k].nv; ms.numTriangles = c[k].nt; ms.numMaterials = c[k].nm;
+        ms.vertices = p->verts; ms.triangles = p->tris; ms.materialIndices = p->mi; ms.materials = p->mats;
+        if (iplStaticMeshCreate(s->scene, &ms, &p->mesh) == IPL_STATUS_SUCCESS) {
+            iplStaticMeshAdd(p->mesh, s->scene);
+            changed = 1;
+        } else {
+            p->mesh = NULL;
+        }
     }
-    mesh_mark_applied(s, gen);     /* under the scene lock, after the commit: flush's wait means
-                                    * COMMITTED, and no older applier can slip in past the mark */
+    if (changed) iplSceneCommit(s->scene);
+    /* Mark AFTER the commit and under the scene lock: flush's wait means COMMITTED, and no older
+     * applier can slip in past the mark. A dropped stale or partial claim is marked too, so flush
+     * never waits on a generation nothing will apply. */
+    os_mutex_lock(&s->lock);
+    for (int k = 0; k < MESH_PARTS; ++k)
+        if (c[k].take && (int32_t)(c[k].gen - s->part[k].applied) > 0) s->part[k].applied = c[k].gen;
+    os_mutex_unlock(&s->lock);
     scene_w_unlock(s);
 }
 
@@ -331,20 +369,10 @@ static void sim_thread(void* arg) {
     os_thread_lower_priority();  /* never preempt the audio callback */
 
     while (!atomic_load_explicit(&s->stop, memory_order_acquire)) {
-        /* 1. snapshot the shadow + take the pending mesh */
-        IPLVector3* verts = NULL; IPLTriangle* tris = NULL; int nverts = 0, ntris = 0;
-        IPLMaterial* mats = NULL; int nmat = 0; IPLint32* tri_mat = NULL; uint32_t mgen = 0;
-        int do_clear = 0;
+        /* 1. snapshot the shadow + take the pending mesh parts */
+        MeshClaim claim[MESH_PARTS];
         os_mutex_lock(&s->lock);
-        if (s->mesh_dirty) {
-            s->mesh_dirty = 0;
-            do_clear = s->pend_clear; s->pend_clear = 0;
-            mgen = s->mesh_gen;                            /* the taken buffers ARE this staged gen */
-            verts = s->pend_verts; tris = s->pend_tris; nverts = s->pend_nverts; ntris = s->pend_ntris;
-            mats = s->pend_mats; nmat = s->pend_nmat; tri_mat = s->pend_tri_mat;
-            s->pend_verts = NULL; s->pend_tris = NULL;     /* ownership moves to the sim thread */
-            s->pend_mats = NULL; s->pend_tri_mat = NULL;
-        }
+        const int got = claim_parts(s, claim);
         os_mutex_unlock(&s->lock);
         /* Chunked snapshot: this thread runs BELOW_NORMAL, so holding the CS across the whole
          * shadow while preempted stalls the control thread's per-frame set_pos (a priority
@@ -365,12 +393,9 @@ static void sim_thread(void* arg) {
             os_mutex_unlock(&s->lock);
         }
 
-        /* 2. apply geometry change: the static mesh, then reconcile the instanced movers. Both mutate +
-         * commit the main scene under the exclusive scene lock (scene_w_lock/unlock). */
-        if (do_clear) { free(verts); free(tris); free(mats); free(tri_mat); clear_mesh(s, mgen); }
-        else if (verts && tris && mats && tri_mat) apply_mesh(s, verts, nverts, tris, ntris, mats, nmat, tri_mat, mgen);
-        else { free(verts); free(tris); free(mats); free(tri_mat);     /* partial set: drop it intact... */
-               if (mgen) mesh_mark_applied(s, mgen); }                 /* ...but never leave flush waiting */
+        /* 2. apply geometry change: the static mesh parts, then reconcile the instanced movers. Both
+         * mutate + commit the main scene under the exclusive scene lock (scene_w_lock/unlock). */
+        if (got) apply_parts(s, claim);
         reconcile_dynamic(s);
 
         /* 3. reconcile IPLSources against the snapshot: a source exists iff it has any feature. */
@@ -513,21 +538,22 @@ fail:
 }
 
 /* Copy the caller's geometry + materials into freshly-allocated pending buffers and publish them to
- * the sim thread under the lock. nmat materials come as flat float arrays; tri_material may be NULL
- * (all triangles -> material 0) and out-of-range indices clamp to 0. All-or-nothing: a partial
- * allocation frees what it got and leaves the prior mesh in place. */
-static void set_mesh_internal(SteamScene* s, const float* verts, int nverts, const int* tris, int ntris,
+ * the sim thread under the lock, as part `k`'s next change. nmat materials come as flat float arrays;
+ * tri_material may be NULL (all triangles -> material 0) and out-of-range indices clamp to 0.
+ * All-or-nothing: a partial allocation frees what it got and leaves the prior part in place. */
+static void set_mesh_internal(SteamScene* s, int k, const float* verts, int nverts, const int* tris, int ntris,
                               int nmat, const float* absorption, const float* scattering,
                               const float* transmission, const int* tri_material) {
     if (!s) return;
+    MeshPart* p = &s->part[k];
     /* Explicit CLEAR: no vertices, no triangles, no arrays. Distinguished from a malformed partial set
      * (dropped intact below) by requiring BOTH pointers null AND both counts non-positive. */
     if (!verts && !tris && nverts <= 0 && ntris <= 0) {
         os_mutex_lock(&s->lock);
-        free(s->pend_verts); free(s->pend_tris); free(s->pend_mats); free(s->pend_tri_mat);
-        s->pend_verts = NULL; s->pend_tris = NULL; s->pend_mats = NULL; s->pend_tri_mat = NULL;
-        s->pend_nverts = s->pend_ntris = s->pend_nmat = 0;
-        s->pend_clear = 1; s->mesh_dirty = 1; s->mesh_gen++;
+        free(p->pv); free(p->pt); free(p->pm); free(p->pmi);
+        p->pv = NULL; p->pt = NULL; p->pm = NULL; p->pmi = NULL;
+        p->pnv = p->pnt = p->pnm = 0;
+        p->clear = 1; p->dirty = 1; p->gen = ++s->mesh_gen;
         os_mutex_unlock(&s->lock);
         return;
     }
@@ -540,10 +566,10 @@ static void set_mesh_internal(SteamScene* s, const float* verts, int nverts, con
     if (!v || !t || !m || !mi) { free(v); free(t); free(m); free(mi); return; }
     for (int i = 0; i < nverts; ++i) v[i] = (IPLVector3){ verts[i*3+0], verts[i*3+1], verts[i*3+2] };
     for (int i = 0; i < ntris;  ++i) { t[i].indices[0] = tris[i*3+0]; t[i].indices[1] = tris[i*3+1]; t[i].indices[2] = tris[i*3+2]; }
-    for (int k = 0; k < nmat;   ++k) {
-        memset(&m[k], 0, sizeof m[k]);
-        for (int b = 0; b < 3; ++b) { m[k].absorption[b] = absorption[k*3+b]; m[k].transmission[b] = transmission[k*3+b]; }
-        m[k].scattering = scattering[k];
+    for (int j = 0; j < nmat;   ++j) {
+        memset(&m[j], 0, sizeof m[j]);
+        for (int b = 0; b < 3; ++b) { m[j].absorption[b] = absorption[j*3+b]; m[j].transmission[b] = transmission[j*3+b]; }
+        m[j].scattering = scattering[j];
     }
     for (int i = 0; i < ntris;  ++i) {
         int idx = tri_material ? tri_material[i] : 0;
@@ -551,65 +577,60 @@ static void set_mesh_internal(SteamScene* s, const float* verts, int nverts, con
     }
 
     os_mutex_lock(&s->lock);
-    free(s->pend_verts); free(s->pend_tris); free(s->pend_mats); free(s->pend_tri_mat);   /* drop un-consumed prior */
-    s->pend_verts = v; s->pend_nverts = nverts;
-    s->pend_tris = t;  s->pend_ntris = ntris;
-    s->pend_mats = m;  s->pend_nmat = nmat;
-    s->pend_tri_mat = mi; s->mesh_dirty = 1;
-    s->pend_clear = 0;                             /* a real set SUPERSEDES a staged clear; leaving the
+    free(p->pv); free(p->pt); free(p->pm); free(p->pmi);   /* drop an un-consumed prior change */
+    p->pv = v;   p->pnv = nverts;
+    p->pt = t;   p->pnt = ntris;
+    p->pm = m;   p->pnm = nmat;
+    p->pmi = mi; p->dirty = 1;
+    p->clear = 0;                                  /* a real set SUPERSEDES a staged clear; leaving the
                                                     * flag set would clear this very mesh instead */
-    s->mesh_gen++;                                 /* steam_scene_flush waits for THIS gen to commit */
+    p->gen = ++s->mesh_gen;                        /* steam_scene_flush waits for THIS gen to commit */
     os_mutex_unlock(&s->lock);
 }
 
-/* Synchronously drive any STAGED static mesh through to a committed scene, from the CALLING thread.
- * For create-time consumers that ray-trace the scene immediately (probe generation, the reflection/
- * path bakes): without this they'd race the sim thread's deferred commit — or trace the room before
- * it exists (a set_box -> bwa_start gap smaller than one 33 ms sim tick). Safe alongside the running
- * sim thread: the pending buffers are claimed under the shadow lock (each staged mesh is applied
+/* Synchronously drive every STAGED static-mesh part through to a committed scene, from the CALLING
+ * thread. For create-time consumers that ray-trace the scene immediately (probe generation, the
+ * reflection/path bakes): without this they'd race the sim thread's deferred commit, or trace the
+ * room before it exists (a set_box -> bwa_start gap smaller than one 33 ms sim tick). Safe alongside
+ * the running sim thread: the staged changes are claimed under the shadow lock (each is applied
  * exactly once, by whichever thread takes it first) and the commit runs under the exclusive scene
- * lock like every other commit. If the sim thread claimed the mesh first, this WAITS until that
- * commit lands (bounded by ~one sim tick), so on return the latest staged mesh is committed either
- * way. Dynamic (instanced) movers stay sim-thread-owned and are not flushed — bakes don't track
+ * lock like every other commit. If the sim thread claimed a part first, this WAITS until that commit
+ * lands (bounded by ~one sim tick), so on return the latest staged change to EVERY part is committed
+ * either way. Dynamic (instanced) movers stay sim-thread-owned and are not flushed: bakes don't track
  * them anyway (docs/materials.md). Control thread; may block briefly (load-time use). */
 void steam_scene_flush(SteamScene* s) {
     if (!s) return;
-    IPLVector3* verts = NULL; IPLTriangle* tris = NULL; int nverts = 0, ntris = 0;
-    IPLMaterial* mats = NULL; int nmat = 0; IPLint32* tri_mat = NULL;
-    uint32_t target, mgen = 0;
-    int do_clear = 0;
+    MeshClaim claim[MESH_PARTS];
+    uint32_t target[MESH_PARTS];
     os_mutex_lock(&s->lock);
-    target = s->mesh_gen;
-    if (s->mesh_dirty) {
-        s->mesh_dirty = 0;
-        do_clear = s->pend_clear; s->pend_clear = 0;   /* part of the staged tuple, not a side flag */
-        mgen = s->mesh_gen;
-        verts = s->pend_verts; tris = s->pend_tris; nverts = s->pend_nverts; ntris = s->pend_ntris;
-        mats = s->pend_mats; nmat = s->pend_nmat; tri_mat = s->pend_tri_mat;
-        s->pend_verts = NULL; s->pend_tris = NULL; s->pend_mats = NULL; s->pend_tri_mat = NULL;
-    }
+    for (int k = 0; k < MESH_PARTS; ++k) target[k] = s->part[k].gen;
+    const int got = claim_parts(s, claim);
     os_mutex_unlock(&s->lock);
-    /* A staged CLEAR carries null buffers, so it MUST be recognised here. Falling through to the wait
-     * below blocks on a generation the sim thread can no longer apply (mesh_dirty was just consumed
-     * here), which hung bwa_start outright. */
-    if (do_clear) { free(verts); free(tris); free(mats); free(tri_mat); clear_mesh(s, mgen); }
-    else if (verts && tris && mats && tri_mat) apply_mesh(s, verts, nverts, tris, ntris, mats, nmat, tri_mat, mgen);
-    else {
-        free(verts); free(tris); free(mats); free(tri_mat);
-        for (;;) {                                 /* sim thread claimed it: wait for its commit */
-            os_mutex_lock(&s->lock);
-            int done = (int32_t)(s->mesh_gen_applied - target) >= 0;
-            os_mutex_unlock(&s->lock);
-            if (done) break;
-            os_sleep_ms(1);
-        }
+    /* A staged CLEAR carries null buffers and is applied here like any other change. Leaving it to
+     * the wait below blocks on a generation the sim thread can no longer apply (the claim just
+     * consumed it), which hung bwa_start outright. */
+    if (got) apply_parts(s, claim);
+    for (;;) {                                     /* the sim thread claimed some part: wait for its commit */
+        int done = 1;
+        os_mutex_lock(&s->lock);
+        for (int k = 0; k < MESH_PARTS; ++k)
+            if ((int32_t)(s->part[k].applied - target[k]) < 0) done = 0;
+        os_mutex_unlock(&s->lock);
+        if (done) break;
+        os_sleep_ms(1);
     }
 }
 
 void steam_scene_set_mesh_mat(SteamScene* s, const float* verts, int nverts, const int* tris, int ntris,
                               int nmat, const float* absorption, const float* scattering,
                               const float* transmission, const int* tri_material) {
-    set_mesh_internal(s, verts, nverts, tris, ntris, nmat, absorption, scattering, transmission, tri_material);
+    set_mesh_internal(s, MESH_USER, verts, nverts, tris, ntris, nmat, absorption, scattering, transmission, tri_material);
+}
+
+void steam_scene_set_room_mesh_mat(SteamScene* s, const float* verts, int nverts, const int* tris, int ntris,
+                                   int nmat, const float* absorption, const float* scattering,
+                                   const float* transmission, const int* tri_material) {
+    set_mesh_internal(s, MESH_ROOM, verts, nverts, tris, ntris, nmat, absorption, scattering, transmission, tri_material);
 }
 
 /* (caller holds s->lock) adopt `handle` as the slot's occupant; if it changed (slot reused, or first
@@ -755,15 +776,19 @@ void steam_scene_destroy(SteamScene* s) {
     }
     if (s->dyn_shadow)
         for (int i = 0; i < BWA_MAX_DYN_MESH; ++i) { free(s->dyn_shadow[i].verts); free(s->dyn_shadow[i].tris); }
-    if (s->mesh)      iplStaticMeshRelease(&s->mesh);
+    for (int k = 0; k < MESH_PARTS; ++k)
+        if (s->part[k].mesh) iplStaticMeshRelease(&s->part[k].mesh);
     if (s->simulator) iplSimulatorRelease(&s->simulator);
     if (s->scene)     iplSceneRelease(&s->scene);
     if (s->embree)    iplEmbreeDeviceRelease(&s->embree);   /* after the scene that referenced it */
     if (s->context)   iplContextRelease(&s->context);
     os_mutex_destroy(&s->lock);
     os_rwlock_destroy(&s->scene_srw);
-    free(s->mesh_verts); free(s->mesh_tris); free(s->mesh_mi); free(s->mesh_mats);
-    free(s->pend_verts); free(s->pend_tris); free(s->pend_mats); free(s->pend_tri_mat);
+    for (int k = 0; k < MESH_PARTS; ++k) {
+        MeshPart* p = &s->part[k];
+        free(p->verts); free(p->tris); free(p->mi); free(p->mats);
+        free(p->pv); free(p->pt); free(p->pm); free(p->pmi);
+    }
     free(s->dyn); free(s->dyn_shadow);
     free(s->shadow); free(s->srcs);
     free(s);

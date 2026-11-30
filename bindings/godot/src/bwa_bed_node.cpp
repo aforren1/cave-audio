@@ -165,8 +165,8 @@ void BwaBed::play_loop(const String &p, int64_t loop_beg, int64_t loop_end) {
 
 void BwaBed::stop_at(int64_t stop_sample) {
 	/* Deliberately NOT on_stopped_externally(): a scheduled stop is an arranged ending and
-	 * fires `finished`. It takes the same click-free path as stop(), which posts no completion
-	 * event, so the is-playing edge in post_commit() is what reports it. */
+	 * fires `finished`. The core reports it through bwa_poll_ended once its fade lands, and
+	 * nothing arms the latch, so the report goes straight through notify_ended. */
 	if (!bwa_guard_nonneg(this, "stop_at", "stop_sample", stop_sample)) {
 		return;
 	}
@@ -210,7 +210,7 @@ void BwaBed::notify_ended() {
 		state = IDLE;
 		playing_snd = 0;
 	}
-	if (end_fired) { /* the halt path already accounted for this end - see the header */
+	if (end_fired) { /* the report of a stop()/fade_out()/group stop - see the header */
 		end_fired = false;
 		return;
 	}
@@ -218,8 +218,8 @@ void BwaBed::notify_ended() {
 }
 
 /* A loop WRAP. No state change and no `end_fired` interaction: the bed is still playing, and
- * both feeds of `finished` are about a voice going quiet. One signal per wrap, so a loop
- * region shorter than a frame emits several times in one frame. */
+ * `finished` is about a voice going quiet. One signal per wrap, so a loop region shorter than a
+ * frame emits several times in one frame. */
 void BwaBed::notify_looped() { emit_signal("looped"); }
 
 void BwaBed::post_commit() {
@@ -254,7 +254,7 @@ void BwaBed::post_commit() {
 					end_fired = false;
 				}
 			} else if (now) {
-				state = PLAYING; // the audio thread picked the play up; the halt edge is armed now
+				state = PLAYING; // the audio thread picked the play up: the play window is over
 			} else if (++pending_frames > PENDING_GRACE) {
 				/* Never observed playing and no completion event arrived either: a dropped play
 				 * or a voice stolen at onset. Stop CLAIMING it, but emit nothing - a soundfield
@@ -263,14 +263,11 @@ void BwaBed::post_commit() {
 			}
 			break;
 		case PLAYING:
-			/* The explicit-HALT fallback, and only that: a natural end has already run through
-			 * notify_ended above (the drain precedes this pass), which left state IDLE, so the
-			 * silence it left behind is not an edge any more. What still reaches here is
-			 * stop_at. `end_fired` keeps a straggling completion event from doubling it. */
+			/* Gone quiet. Emit NOTHING here: every end and every stop reaches notify_ended through
+			 * the core's own event (stop_at and steals included). An edge that emitted here would
+			 * report one end twice. */
 			if (!now) {
 				state = IDLE;
-				end_fired = true;
-				emit_signal("finished");
 			}
 			break;
 		case IDLE:
@@ -290,8 +287,9 @@ bool BwaBed::is_loading() const {
 }
 
 void BwaBed::stop() {
-	/* An explicit stop is not an end (see the header). It also cancels a play still waiting on
-	 * an async decode: the core drops that hold on the same call, so the detector must too. */
+	/* `finished` stays silent for an explicit stop (see the header). It also cancels a play still
+	 * waiting on an async decode: the core drops that hold on the same call, so the detector must
+	 * too. */
 	on_stopped_externally();
 	if (LIVE) {
 		bwa_bed_stop(ENG, bed);
@@ -450,8 +448,8 @@ void BwaBed::_bind_methods() {
 	 * RAN OUT (a non-loop end, a region end) or that stop_at() landed - never that stop() or
 	 * fade_out() was called. */
 	ADD_SIGNAL(MethodInfo("finished"));
-	/* One per loop WRAP. A looping bed never finishes, so `finished` reports it never; this is
-	 * what paces a trial or cues a visual off an ambience loop. */
+	/* One per loop WRAP. A looping bed never finishes on its own (only a stop_at() reports it);
+	 * this is what paces a trial or cues a visual off an ambience loop. */
 	ADD_SIGNAL(MethodInfo("looped"));
 
 	BIND_ENUM_CONSTANT(FORMAT_AMBIX);

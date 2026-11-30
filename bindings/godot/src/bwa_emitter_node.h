@@ -76,10 +76,9 @@ public:
 	void set_region_frames(int64_t start_frame, int64_t end_frame);
 	void set_region_seconds(double start_seconds, double end_seconds);
 
-	/* An explicit halt is not an end: `finished` means the sound RAN OUT (a non-loop end, a
-	 * drained queue) — never that stop()/fade_out() was called. stop_at() deliberately DOES
-	 * fire it: a scheduled stop is an arranged ending, and the caller wants to know when it
-	 * landed. */
+	/* `finished` means the sound RAN OUT (a non-loop end, a drained queue) or a stop_at()
+	 * landed - never that stop()/fade_out() was called. stop_at() deliberately DOES fire it: a
+	 * scheduled stop is an arranged ending, and the caller wants to know when it landed. */
 	void stop() override;
 	void fade_out(float seconds) override;
 
@@ -103,28 +102,23 @@ private:
 	bool async_load = false; /* opt-in: decode on the loader thread, play when it lands */
 	float pitch = 1.0f;
 
-	/* `finished` has TWO feeds, because the core reports only one of the two ways a voice goes
-	 * quiet.
+	/* `finished` has ONE feed: the core's completion EVENT. BwaEngine drains it with
+	 * bwa_poll_ended and calls notify_ended() here. The core posts it once per play for both ways a
+	 * voice goes quiet: running out (a non-loop clip finished, a queue drained, a play region's
+	 * end) and an explicit stop landing (stop / stop_at / fade_out / group_stop / stop_all, once the
+	 * click-free fade is silent), and a STEAL once the stolen voice's fade lands. This class does
+	 * not guess: the old machine edge-detected bwa_source_is_playing, and a guess cannot tell a
+	 * sub-frame clip that really finished from a play the command ring dropped. The event knows
+	 * the difference.
 	 *
-	 * A voice that RAN OUT (a non-loop clip finished, a queue drained, a play region's end) posts
-	 * a completion EVENT the block it happens. BwaEngine drains that with bwa_poll_ended and calls
-	 * notify_ended() here. THAT is the authoritative feed, and it is the reason this class no
-	 * longer guesses: the old three-state machine edge-detected bwa_source_is_playing and, when a
-	 * clip never once read as playing, assumed after a few frames that it "came and went
-	 * unobserved" and emitted `finished`. A guess cannot tell a sub-frame clip that really finished
-	 * from a play the command ring dropped or a voice stolen at onset, so it could announce the end
-	 * of a sound that never played. The event knows the difference.
+	 * Godot's contract keeps stop() / fade_out() / a group stop silent, so those arm `end_fired`
+	 * below to eat the report the core now sends for them. stop_at() arms nothing and its report
+	 * goes straight through.
 	 *
-	 * An explicit HALT posts NO event at all (rt.c: stop / stop_at / fade_out / group_stop /
-	 * stop_all all take the click-free stop path, which finalizes in pause_gate with playing=false
-	 * and no completion; a STEAL posts only the ownership ack, which the drain deliberately does
-	 * not report). stop_at() is documented to fire `finished` - a scheduled stop is an arranged
-	 * ending - so the is-playing EDGE survives as the narrow fallback that covers exactly that.
-	 *
-	 * The three states are still needed for the play WINDOW, not for the end: bwa_source_play only
+	 * The three states are needed for the play WINDOW, not for the end: bwa_source_play only
 	 * ENQUEUES, and bwa_source_is_playing is a per-block republish, so for a frame or two after a
 	 * play the voice honestly reads "not playing". A two-state flag would read that as an end.
-	 * PENDING absorbs the window; only a voice actually SEEN playing can take the fallback.
+	 * PENDING absorbs the window.
 	 *
 	 * play_at needs no special case: the core sets the voice playing at the play command and the
 	 * scheduled start only holds its OUTPUT (rt.c: start_sample gates rendering, while the play_pub
@@ -133,16 +127,13 @@ private:
 	enum State { IDLE, PENDING, PLAYING };
 	State state = IDLE;
 	int pending_frames = 0;
-	/* ONE end can still reach both feeds. rt.c's mix seam takes `ended = true` for a voice that is
-	 * already `stopping` and whose clip runs out in the same block (queue_pop_valid is skipped, not
-	 * the end), so a halt can be followed by a genuine completion event for the same play. This
-	 * latch makes whichever feed reports first the only one that does. It is cleared by the next
-	 * play that BINDS, so a swallowed straggler can never eat a LATER end - including the sub-frame
-	 * clip the event feed exists to catch. A play still HELD on an async decode has NOT bound, so it
-	 * does not clear it: the core only bumps play_seq at source_bind, so until then the previous
-	 * play's completion still passes the drain's gate and this latch is the only thing standing in
-	 * its way. on_stopped_externally() arms it too: `finished` must not fire for a scene change, and
-	 * that interleaving is exactly how it could. */
+	/* The silent-stop latch. stop() / fade_out() / a group stop (on_stopped_externally) arm it, and
+	 * it eats the ONE report the core sends for that play: the stop's own, or the natural end the
+	 * stop's fade met in the same block. It is cleared by the next play that BINDS, so it can never
+	 * eat a LATER end - including the sub-frame clip the event feed exists to catch. A play still
+	 * HELD on an async decode has NOT bound, so it does not clear it: the core only bumps play_seq
+	 * at source_bind, so until then the stopped play's report still passes the drain's gate and
+	 * this latch is the only thing standing in its way. */
 	bool end_fired = false;
 	/* The async play's handle, and whether the core is HOLDING that play. A held play did not
 	 * bind, so the voice honestly reads "not playing" until the decode lands. Both non-binding
@@ -154,8 +145,7 @@ private:
 	bwa_sound pending_snd = 0;
 	bool pending_async = false;
 	String pending_path; /* what begin() was handed, for the failure message */
-	/* A play can be DROPPED (a full command ring) or its voice STOLEN at onset, and neither posts
-	 * a completion. Such a voice would sit in PENDING forever and is_playing() would keep claiming
+	/* A play can be DROPPED (a full command ring), and that posts no completion. Such a voice would sit in PENDING forever and is_playing() would keep claiming
 	 * it plays. Past this many frames the readback is taken at its word and the claim is dropped -
 	 * silently. It emits nothing: not knowing whether a sound ended is not the same as knowing it
 	 * did, and the event feed is what answers that. A genuinely sub-frame clip's completion event

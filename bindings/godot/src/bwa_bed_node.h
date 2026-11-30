@@ -125,12 +125,11 @@ public:
 	 * engine keeps a second registry for beds rather than pretend one is a source. */
 	void notify_ended();
 	void notify_looped();
-	/* Run by BwaEngine after the commit AND after both drains, for the same reason
-	 * BwaSource::post_commit is: the halt fallback below reads bwa_bed_is_playing, and that
-	 * read must not race the event describing the same end. */
+	/* Run by BwaEngine after the commit AND after both drains: it closes the play window (see
+	 * the states below) from bwa_bed_is_playing, which then describes the same frame. */
 	void post_commit();
-	/* BwaEngine::group_stop / stop_all stopped this bed. Same rule as stop(): an explicit halt
-	 * is not an end, so drop the edge rather than let the silence read as one. */
+	/* BwaEngine::group_stop / stop_all stopped this bed. Same rule as stop(): `finished` stays
+	 * silent for it, so arm the latch that eats the core's report of that stop. */
 	void on_stopped_externally();
 	/* The native handle, for BwaEngine's handle -> node route. 0 when the create failed. */
 	bwa_bed native_handle() const { return bed; }
@@ -159,22 +158,18 @@ private:
 	Vector3 pushed_orientation;
 	uint32_t pushed_reg_gen = 0; /* the registration the last push went through */
 
-	/* `finished` has the SAME two feeds as BwaEmitter's, and for the same reason: the core
-	 * reports only one of the two ways a voice goes quiet. A bed that RAN OUT (a non-loop
-	 * soundfield finished, a region's end) posts a completion EVENT the block it happens, which
-	 * BwaEngine drains and routes to notify_ended(). An explicit HALT posts nothing at all
-	 * (rt.c takes the click-free stop path for stop / stop_at / fade_out / group_stop /
-	 * stop_all), so the is-playing EDGE below survives as the narrow fallback covering exactly
-	 * stop_at, which is documented to fire `finished`.
+	/* `finished` has BwaEmitter's ONE feed: the core's completion EVENT, which BwaEngine drains
+	 * and routes to notify_ended(). The core posts it once per play whether the soundfield ran
+	 * out (a non-loop end, a region's end) or a stop landed (stop / stop_at / fade_out /
+	 * group_stop / stop_all). stop() / fade_out() / a group stop arm `end_fired` to keep
+	 * Godot's silent-stop contract; stop_at() arms nothing, so its report goes through.
 	 *
 	 * The three states are BwaEmitter's, and they are load-bearing in both directions. PENDING
 	 * absorbs the play WINDOW: bwa_bed_play only ENQUEUES and bwa_bed_is_playing is a per-block
 	 * republish, so for a frame or two after a play the bed honestly reads "not playing", and a
-	 * bare seen-it-playing flag would read that as an end. IDLE absorbs the HALT window, which
-	 * is the same problem mirrored: a stop is enqueued too, so the bed keeps reading as playing
-	 * for a block after stop() was told about it. A flag cleared by the halt would simply be set
-	 * again by the next post_commit and then fall to silence as a spurious `finished`. IDLE does
-	 * not re-arm; only a fresh play leaves it. */
+	 * bare seen-it-playing flag would read that as an end. IDLE absorbs the HALT window: a stop
+	 * is enqueued too, so the bed keeps reading as playing for a block after stop() was told
+	 * about it, and only a fresh play leaves IDLE. */
 	enum State { IDLE, PENDING, PLAYING };
 	State state = IDLE;
 	int pending_frames = 0;
@@ -186,19 +181,15 @@ private:
 	 * every frame for an answer that is always true. */
 	bool pending_async = false;
 	String pending_path; /* what begin() was handed, for the failure message */
-	/* A play can be DROPPED (a full command ring) or its voice STOLEN at onset, and neither
-	 * posts a completion. Past this many frames the readback is taken at its word and the claim
+	/* A play can be DROPPED (a full command ring), and that posts no completion. Past this many frames the readback is taken at its word and the claim
 	 * dropped, silently: not knowing whether a bed ended is not knowing that it did. */
 	static constexpr int PENDING_GRACE = 4;
-	/* ONE end can still reach both feeds. rt.c's mix seam takes `ended = true` for a voice that
-	 * is already `stopping` and whose asset runs out in the same block, so a halt can be
-	 * followed by a genuine completion event for the same play. This latch makes whichever feed
-	 * reports first the only one that does. Cleared by the next play that BINDS, so a swallowed
-	 * straggler can never eat a LATER end - and a play still HELD on an async decode has not
-	 * bound, so it does not clear it (see begin(): the core has not bumped play_seq for a held
-	 * play, so the straggler is still deliverable and the latch is all that stands in its way).
-	 * on_stopped_externally() arms it too: `finished` must not fire for a scene change, and that
-	 * interleaving is exactly how it could. */
+	/* The silent-stop latch. stop() / fade_out() / a group stop (on_stopped_externally) arm it,
+	 * and it eats the ONE report the core sends for that play: the stop's own, or the natural
+	 * end the stop's fade met in the same block. Cleared by the next play that BINDS, so it can
+	 * never eat a LATER end - and a play still HELD on an async decode has not bound, so it does
+	 * not clear it (see begin(): the core has not bumped play_seq for a held play, so the stopped
+	 * play's report is still deliverable and the latch is all that stands in its way). */
 	bool end_fired = false;
 };
 

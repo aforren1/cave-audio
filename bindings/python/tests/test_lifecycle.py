@@ -76,11 +76,24 @@ def test_bad_layout_path_fails_start():
     e = bwa.Engine(sink=bwa.SinkType.NULL, layout_path="no/such/layout.json")
     try:
         assert e.last_error
+        reason = e.layout_error
+        assert reason
+        # A later failure overwrites last_error. The layout reason must not move.
+        with pytest.raises(bwa.BwaError):
+            e.load_sound("no/such/sound.wav")
+        assert e.layout_error == reason
         with pytest.raises(bwa.BwaError) as exc:
             e.start()
         assert exc.value.result == bwa.Result.ERR_LAYOUT
+        assert e.layout_error == reason
     finally:
         e.close()
+
+
+def test_good_layout_has_no_layout_error(null_engine):
+    assert null_engine.layout_error is None
+    null_engine.start()
+    assert null_engine.layout_error is None
 
 
 def test_manual_sink_creates_no_thread(manual_engine):

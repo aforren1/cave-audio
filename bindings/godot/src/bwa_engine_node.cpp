@@ -129,8 +129,9 @@ void BwaEngine::_ready() {
 	}
 	/* A failed layout load is NOT fatal — the core falls back to the 26-speaker default
 	 * grid and only records why. On a smaller rig that silently changes the channel count,
-	 * so surface it; bwa_start refuses the fallback anyway when a path was given. */
-	if (const char *err = bwa_last_error(eng)) {
+	 * so surface it; bwa_start refuses the fallback anyway when a path was given. Asked of
+	 * bwa_get_layout_error, not bwa_last_error, so the warning is exactly the start refusal. */
+	if (const char *err = bwa_get_layout_error(eng)) {
 		UtilityFunctions::push_warning(String("BwaEngine: ") + String(err));
 	}
 
@@ -269,16 +270,14 @@ void BwaEngine::_process(double delta) {
 	 * draining before it reads a frame-old picture and delays every signal by a frame. */
 	drain_events();
 
-	/* The per-source POST-COMMIT pass, after both drains. An emitter's explicit-halt fallback reads
-	 * bwa_source_is_playing here, and it has to read it AFTER the ended drain or one end reaches
-	 * both feeds with nothing to say which arrived first. By index for the same reason the push
-	 * loop above is: a `finished` handler is user code and may free a source. */
+	/* The per-source POST-COMMIT pass, after both drains, so the bwa_source_is_playing an emitter
+	 * reads to close its play window describes the same frame the drain did. By index for the same
+	 * reason the push loop above is: a `finished` handler is user code and may free a source. */
 	for (size_t i = 0; i < sources.size(); i++) {
 		sources[i]->post_commit();
 	}
-	/* Beds take the same pass, for the same reason: a bed's halt fallback reads
-	 * bwa_bed_is_playing and must read it AFTER the ended drain. By index for the same reason
-	 * too - a `finished` handler is user code and may free a bed. */
+	/* Beds take the same pass, for the same reason. By index for the same reason too - a
+	 * `finished` handler is user code and may free a bed. */
 	for (size_t i = 0; i < beds.size(); i++) {
 		beds[i]->post_commit();
 	}
@@ -425,9 +424,10 @@ void BwaEngine::build_static_scene() {
 	}
 
 	/* Capture the shoebox for the image-source early reflections. That half works with or without
-	 * the Steam Audio SDK, so it matters even in a phonon-free build. Uses the ISM-ONLY call, so it
-	 * does not clobber the static mesh. Its walls then join the merged mesh as ordinary geometry.
-	 * Without that, the commonest Godot setup (a box and nothing else) had an empty ray-traced
+	 * the Steam Audio SDK, so it matters even in a phonon-free build. Uses the ISM-ONLY call, which
+	 * puts no walls in the ray-traced scene: the walls join the merged mesh instead, because they
+	 * follow the BwaRoomBox node's transform and bwa_scene_set_box's engine-held walls could not.
+	 * Without them, the commonest Godot setup (a box and nothing else) had an empty ray-traced
 	 * scene: no occlusion from the room's own walls. */
 	box_faces.clear();
 	box_tri_mats.clear();
@@ -487,13 +487,9 @@ void BwaEngine::commit_static_scene() {
 		if (!static_mesh_up) {
 			return; /* nothing pushed, nothing to drop: an empty install pushes nothing */
 		}
-		/* The ground plane's own quad IS the static mesh when it is the room, so put it back.
-		 * Otherwise the ABI's documented clear: NULL arrays, zero counts. */
-		if (ground_pushed) {
-			push_ground();
-		} else {
-			bwa_scene_set_mesh_mat(eng, nullptr, 0, nullptr, 0, nullptr);
-		}
+		/* The ABI's documented clear: NULL arrays, zero counts. It drops only this mesh; the
+		 * ground plane's quad is the engine's room, held apart from it, so it stays. */
+		bwa_scene_set_mesh_mat(eng, nullptr, 0, nullptr, 0, nullptr);
 		static_mesh_up = false;
 		static_rebuilds++;
 		return;
@@ -518,8 +514,7 @@ void BwaEngine::refresh_static_scene() {
 	const bool moved = static_reg_dirty;
 	static_reg_dirty = false;
 	if (moved && ground_pushed) {
-		push_ground(); /* replaces the merged mesh with its quad; the commit below restores it */
-		static_mesh_up = false;
+		push_ground(); /* the plane's height follows the origin; the merged mesh is untouched */
 	}
 	/* A toggle and its undo in one frame leave the set as baked, and cost nothing. */
 	const bool baked_frame = !static_baked.empty() || !box_faces.is_empty();
@@ -1027,10 +1022,10 @@ void BwaEngine::group_set_paused(int group, bool p) {
 	}
 }
 
-/* The scene transition. The core does the stopping; the loop is only there to tell the
- * sources, because an emitter that is not told reads the voice going quiet as a natural end
- * and announces `finished` - and a scene change is the one moment every emitter would do it
- * at once. Same rule as BwaEmitter::stop(): an explicit halt is not an end. */
+/* The scene transition. The core does the stopping AND reports each stopped voice through
+ * bwa_poll_ended; the loop is there to tell the nodes, which arm their silent-stop latch so that
+ * report does not become a `finished` - a scene change is the one moment every emitter would
+ * announce one at once. Same rule as BwaEmitter::stop(). */
 void BwaEngine::group_stop(int group) {
 	if (!eng) {
 		return;
@@ -1287,8 +1282,9 @@ void BwaEngine::material_release(int token) {
 	}
 }
 
-/* The ISM shoebox only: does not touch the ray-traced static mesh, so the box composes with other
- * occluders instead of replacing them. scene_set_box remains for the box-IS-the-scene case. */
+/* The ISM shoebox only: puts no walls in the ray-traced scene, so a caller that merges the box's
+ * walls into its own mesh (build_static_scene does) has exactly one copy. scene_set_box is the
+ * one-call room: its walls sit beside the merged mesh instead of replacing it. */
 void BwaEngine::scene_set_ism_room(float w, float h, float d, const PackedInt32Array &faces) {
 	if (!eng) {
 		return;
@@ -1322,6 +1318,14 @@ void BwaEngine::scene_set_ground(float y, int material, bool pressure_release) {
 	const float room_y = (float)to_room_position(Vector3(0, y, 0)).y;
 	bwa_scene_set_ground(eng, room_y, (bwa_material)material, pressure_release);
 	press_mask_set = false;
+}
+
+void BwaEngine::scene_clear_room() {
+	if (!eng) {
+		return;
+	}
+	bwa_scene_clear_room(eng);
+	press_mask_set = false; /* the mask went with the room */
 }
 
 void BwaEngine::scene_set_pressure_release(int face_mask) {
@@ -1930,6 +1934,7 @@ void BwaEngine::_bind_methods() {
 	M(scene_set_box, "width", "height", "depth", "faces");
 	M(scene_set_ism_room, "width", "height", "depth", "faces");
 	M(scene_set_ground, "y", "material", "pressure_release");
+	M0(scene_clear_room);
 	M(scene_set_pressure_release, "face_mask");
 	M(set_ground_enabled, "on"); M0(get_ground_enabled);
 	M(set_ground_height, "y"); M0(get_ground_height);

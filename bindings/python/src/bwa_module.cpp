@@ -386,6 +386,14 @@ NB_MODULE(_bwa, m) {
        "The most recent failure or degradation on this engine, or None when clean. Accepts None "
        "for the engine, which is how a failed create() reports its reason.");
 
+    m.def("get_layout_error", [](Engine& e) -> std::optional<std::string> {
+        const char* s = bwa_get_layout_error(live(e));
+        if (!s) return std::nullopt;
+        return std::string(s);
+    }, "e"_a,
+       "Why start() will refuse with ERR_LAYOUT, or None when it will not. Settled at create and "
+       "never overwritten, unlike last_error.");
+
     m.def("get_version", &bwa_get_version,
           "The BWA_VERSION the LIBRARY was built with. Compare against _bwa.VERSION, which is the "
           "header this extension compiled against.");
@@ -643,10 +651,17 @@ NB_MODULE(_bwa, m) {
         bwa_engine* p = live(e); nb::gil_scoped_release rel;
         bwa_scene_set_box(p, w, h, d, faces.data());
     }, "e"_a, "w"_a, "h"_a, "d"_a, "faces"_a,
-       "A floor-based shoebox with one material per face, in the order (-x,+x,-y,+y,-z,+z).");
+       "The room: a floor-based shoebox with one material per face, in the order "
+       "(-x,+x,-y,+y,-z,+z). Its walls join scene_set_mesh_mat's geometry; neither replaces the other.");
     m.def("scene_set_ism_room", [](Engine& e, float w, float h, float d, std::array<bwa_material,6> faces) {
         bwa_scene_set_ism_room(live(e), w, h, d, faces.data());
-    }, "e"_a, "w"_a, "h"_a, "d"_a, "faces"_a, "The image-source shoebox only; phonon-free.");
+    }, "e"_a, "w"_a, "h"_a, "d"_a, "faces"_a,
+       "The image-source shoebox only, with no walls in the ray-traced scene; phonon-free.");
+    m.def("scene_clear_room", [](Engine& e) {
+        bwa_engine* p = live(e); nb::gil_scoped_release rel;
+        bwa_scene_clear_room(p);
+    }, "e"_a, "Remove the room (the image-source room and set_box/set_ground's walls). "
+              "The scene_set_mesh_mat geometry stays.");
     m.def("box_mesh", [](float w, float h, float d, std::array<bwa_material,6> faces)
           -> std::optional<std::tuple<OutF32, OutI32, OutU32>> {
         std::vector<float> v(24); std::vector<int32_t> t(36); std::vector<uint32_t> mt(12);

@@ -46,13 +46,14 @@ namespace BwAudio
         [Range(-180f, 180f)] public float rollDegrees = 0f;
 
         [Header("Events")]
-        [Tooltip("Fires when the bed stops producing audio — a non-looping soundfield finished, a play " +
-                 "region ended, or Stop().")]
+        [Tooltip("Fires when the bed stops producing audio: a non-looping soundfield finished, a play " +
+                 "region ended, or an explicit stop (Stop, StopAt, FadeOut, Engine.StopGroup/StopAll) " +
+                 "landed. Once per play.")]
         public UnityEvent onFinished = new UnityEvent();
         [Tooltip("Fires each time a LOOPING bed wraps back to its loop start. A looping bed never " +
-                 "finishes, so onFinished reports it never — this is the event to pace experimental " +
-                 "trials or cue visuals from. One call per wrap, so a loop shorter than a frame fires " +
-                 "several times in one frame.")]
+                 "finishes on its own, so onFinished reports it only once you stop it — this is the " +
+                 "event to pace experimental trials or cue visuals from. One call per wrap, so a loop " +
+                 "shorter than a frame fires several times in one frame.")]
         public UnityEvent onLoop = new UnityEvent();
 
         uint _bed;
@@ -65,17 +66,10 @@ namespace BwAudio
         bool _paused;                          // SourceBase._paused, same life: kept across the create, cleared by a play and by OnDisable
         int _roomRevision;                     // the Room.Revision the orientation was last pushed for
 
-        // onFinished has the same two feeds as Emitter's, because a bed IS a voice and the engine
-        // reports only one of the two ways one goes quiet. A bed that RAN OUT (a non-looping
-        // soundfield finished, a play region's end) posts an ended EVENT the block it happens, which
-        // Engine drains with bwa_poll_ended and routes to NotifyEnded — that path cannot miss a
-        // soundfield shorter than a frame. An explicit HALT (Stop, StopAt, FadeOut,
-        // Engine.StopGroup/StopAll) posts no event at all, so the IsPlaying edge below covers it,
-        // exactly as it does for an Emitter. `_endFired` keeps the two from both reporting one end.
-        // `_endFired` is cleared by the next play that BINDS. A play held on an async decode has not
-        // bound, so it does not clear it - see Resolve and WatchLoop.
-        bool _wasPlaying;     // we have seen the CURRENT play as playing, so a fall to silence is an end
-        bool _endFired;       // the edge fallback already reported this end; swallow the event if one follows
+        // onFinished has Emitter's one feed, because a bed IS a voice: the engine's ended event,
+        // which Engine drains with bwa_poll_ended and routes to NotifyEnded. The engine posts it once
+        // per play, whether the soundfield ran out or an explicit stop landed, so it cannot miss a
+        // soundfield shorter than a frame and needs no IsPlaying edge beside it.
 
         // Valid only while the CREATING Engine is still the live instance (SourceBase's guard, same
         // reason): bed handles are slot+generation like source handles, so a destroyed+recreated
@@ -128,8 +122,6 @@ namespace BwAudio
             _owner = engine;
             _bed = Bwa.bwa_bed_create(engine.Handle);
             _created = true;
-            _wasPlaying = false;                 // a recycled component never inherits a stale play edge
-            _endFired = false;
             if (_bed == 0)
             {
                 Debug.LogWarning("[AmbisonicBed] bed create failed on " + name + ": " + Bwa.LastError(engine.Handle));
@@ -177,27 +169,12 @@ namespace BwAudio
         internal uint NativeHandle => _bed;
 
         /// <summary>The engine reported this bed's voice as ENDED (Engine drained it from
-        /// bwa_poll_ended after the commit). Fires onFinished unless the halt fallback already did.
-        /// </summary>
-        internal void NotifyEnded()
-        {
-            // The fallback runs a hair earlier in the frame than the event describing the same end can
-            // be drained, so ONE end can reach both feeds. Whichever reports first wins; this latch
-            // eats the straggler. Cleared by the next play, so a swallowed straggler can never eat a
-            // LATER end — including the sub-frame soundfield this path exists to catch.
-            if (_endFired) { _endFired = false; return; }
-            _wasPlaying = false;
-            onFinished.Invoke();
-        }
+        /// bwa_poll_ended after the commit), whether it ran out or a stop landed.</summary>
+        internal void NotifyEnded() => onFinished.Invoke();
 
         /// <summary>The engine reported this bed's voice as having WRAPPED at a loop point (Engine
         /// drained it from bwa_poll_looped after the commit). Called once per wrap.</summary>
-        internal void NotifyLooped()
-        {
-            // No latch and no _wasPlaying touch: a wrap is not an end. The bed is still playing, both
-            // feeds of onFinished are about a voice going quiet, and neither can produce a wrap.
-            onLoop.Invoke();
-        }
+        internal void NotifyLooped() => onLoop.Invoke();
 
         /// <summary>Called once per frame by Engine, after the commit and both event drains.</summary>
         internal void PostCommit()
@@ -207,15 +184,6 @@ namespace BwAudio
             // A moved Room Origin turns the scene inside the room, so a world-locked field must turn
             // with it. Revision moves only on a registration change, so a still origin costs nothing.
             if (_roomRevision != Room.Revision) ApplyOrientation();
-
-            // The explicit-halt fallback. Reading AFTER the drain is what keeps a natural end from
-            // being reported twice: NotifyEnded has already cleared _wasPlaying by the time this runs,
-            // so the fall to silence it left behind is not an edge any more. A play held on an async
-            // decode never arms this: it honestly reads "not playing" while it waits, and _wasPlaying
-            // only latches on a bed actually observed playing.
-            bool now = Bwa.bwa_bed_is_playing(Eng, _bed);
-            if (now) _wasPlaying = true;
-            else if (_wasPlaying) { _wasPlaying = false; _endFired = true; onFinished.Invoke(); }
         }
 
         // Unity degrees -> the engine's room-frame radians. Yaw goes through Room.YawRad (the X mirror
@@ -329,12 +297,6 @@ namespace BwAudio
             else snd = engine.Acquire(path, LoadFlags);                // blocking decode; rejects mono
             if (snd == 0) return false;
             _paused = false;                    // a play restarts un-paused, as Emitter.Play does
-            // Only a play that BINDS voids the previous end's duplicate suppression. A play HELD on an
-            // async decode has not bound: the engine bumps its per-slot play counter at bind time, and
-            // that counter is the gate that drops a completion straggling in from the PREVIOUS play, so
-            // until it moves the straggler is still deliverable and this latch is all that stands in its
-            // way. WatchLoop clears it instead, on the frame the data lands - which is the bind.
-            if (!held) _endFired = false;
             // Always overwrite: a second play that resolved READY supersedes a still-pending first one,
             // and leaving the watch on the old handle would later warn that the bed "stays silent" while
             // the new clip is audibly playing.
@@ -358,11 +320,7 @@ namespace BwAudio
                 // and the helper resolves Engine.Instance fresh, so an ungated probe would ask the
                 // SUCCESSOR engine about this engine's handle. Drop the watch instead.
                 if (!Live) { _pending = 0; break; }
-                _pending = Engine.WatchPendingLoad(_pending, this, "bed", out bool landed);
-                // That probe is a pump point, so it is the call that adopted the decode and released the
-                // held play into the engine: the play binds HERE, and only here may a held play void the
-                // previous end's suppression. See Resolve.
-                if (landed) _endFired = false;
+                _pending = Engine.WatchPendingLoad(_pending, this, "bed");
             }
             _watching = false;
         }
@@ -458,8 +416,6 @@ namespace BwAudio
         {
             StopAllCoroutines();                 // cancel a running WatchPendingLoad or init retry
             _pending = 0; _watching = false;    // StopAllCoroutines never runs its exit line
-            _wasPlaying = false;                 // never carry a stale play edge into a re-enable
-            _endFired = false;
             _autoPlayDone = false;               // a re-enable auto-plays again
             _paused = false;                     // and starts un-paused
             if (_created && Eng != IntPtr.Zero)  // owner gone (engine destroyed/replaced) -> Eng is Zero:

@@ -400,7 +400,7 @@ namespace BwAudio
         readonly Dictionary<MaterialAsset, uint> _matCache = new();
         readonly Dictionary<BwaMaterialPreset, uint> _presetCache = new();
         bool _rebakeStatic;      // static AcousticGeometry changed: re-collect it in the next LateUpdate
-        bool _staticHasGeometry; // the static mesh holds AcousticGeometry, which bakes the registration (the box does not)
+        bool _staticHasGeometry; // the static mesh holds AcousticGeometry, which bakes the registration
         bool _hasStaticMesh;     // whether a non-empty static mesh is currently pushed (so we know to clear it)
 
         // Awake does only what must not wait and depends on nobody else: the singleton and the room.
@@ -572,16 +572,19 @@ namespace BwAudio
             // The layout resolves inside bwa_create, so the channel count is known before start — and it is
             // the LAYOUT's speaker count, not a constant. A failed EXPLICIT load leaves bwa_create usable
             // on the default 26-grid, but bwa_start then REFUSES the session with BWA_ERR_LAYOUT — only an
-            // empty Layout File (layout_path = NULL) runs the default grid. bwa_last_error carries the load
-            // failure (bwa_create sets it for nothing else), so report it HERE, where the message can name
-            // the layout file and the fix, instead of letting the start failure below say only "layout".
+            // empty Layout File (layout_path = NULL) runs the default grid. Report it HERE, where the
+            // message can name the layout file and the fix, instead of letting the start failure below say
+            // only "layout". bwa_get_layout_error, not bwa_last_error: the same refusal covers Bed Decoder =
+            // Layout on a file with no bed_decode block, where the file DID load, and "did not load" would
+            // send the user to the wrong fix.
             _channels = Bwa.bwa_get_channel_count(_eng);
-            var loadErr = Bwa.LastError(_eng);
-            if (loadErr != null)
-                Debug.LogError($"[bw_audio] layout '{cfg.layoutPath}' did not load, so bwa_start will REFUSE " +
-                               $"to run this session (BWA_ERR_LAYOUT). Fix the file, or clear 'Layout File' " +
-                               $"to run the built-in default {_channels}-speaker grid deliberately. " +
-                               $"Reason: {loadErr}");
+            var layoutErr = Bwa.LayoutError(_eng);
+            if (layoutErr != null)
+                Debug.LogError($"[bw_audio] layout '{cfg.layoutPath}' cannot run this session, so bwa_start " +
+                               "will REFUSE it (BWA_ERR_LAYOUT). Fix the file" +
+                               (bedDecoder == BwaBedDecoder.Layout ? ", or pick another Bed Decoder" : "") +
+                               ", or clear 'Layout File' to run the built-in default speaker grid " +
+                               $"deliberately. Reason: {layoutErr}");
 
             ApplyLoadTimeSettings();
             SetupScene();   // acoustic geometry + optional room box -> the engine's scene (load-time)
@@ -1039,22 +1042,15 @@ namespace BwAudio
         /// <summary>Poll a handle a component is waiting on and report a decode that FAILED, once.
         /// Returns the handle while the load is still in flight (keep watching) and 0 once it has
         /// resolved either way, so the caller assigns the result back over its pending field.
-        /// <para><c>landed</c> separates the two ways it resolves: true means the data ARRIVED, which is
-        /// also the moment the engine adopted it and bound the play that was waiting (this call is one
-        /// of the pump points that does the adopting). False with a 0 return means the decode failed and
-        /// the play will never bind. Callers that latch anything on "has this play bound yet" need that
-        /// distinction; a bare 0 cannot give it.</para>
         /// <para>Shared by every component that opts into async loading (Emitter, AmbisonicBed), because
         /// the two silences it tells apart — "still decoding" and "the decode failed" — are the same
         /// distinction for all of them, and two copies of it would drift.</para></summary>
-        internal static uint WatchPendingLoad(uint pending, MonoBehaviour owner, string subject,
-                                              out bool landed)
+        internal static uint WatchPendingLoad(uint pending, MonoBehaviour owner, string subject)
         {
-            landed = false;
             if (pending == 0 || !owner) return 0;
             var engine = Instance;
             if (!engine) return 0;
-            if (engine.IsSoundReady(pending, out var error)) { landed = true; return 0; }
+            if (engine.IsSoundReady(pending, out var error)) return 0;
             if (error == null) return pending;                 // still decoding
             Debug.LogWarning("[" + owner.GetType().Name + "] async load failed on " + owner.name +
                              ", the " + subject + " stays silent: " + error);
@@ -1626,7 +1622,7 @@ namespace BwAudio
         }
 
         // ---- acoustic scene baking (load-time bake + per-scene re-bake) ---------------------------
-        // Collect every AcousticGeometry (+ the optional room box) into ONE static mesh and hand it to
+        // Collect every AcousticGeometry into ONE static mesh and hand it to
         // the engine. Done once at start and again whenever a Unity scene loads/unloads (below), since
         // bwa_scene_set_mesh_mat is now runtime-safe.
         /// <summary>Mint a MaterialAsset once and reuse it for the engine's lifetime (across scene loads).
@@ -1681,28 +1677,19 @@ namespace BwAudio
             if (ReadyFor("SceneSetPressureRelease")) Bwa.bwa_scene_set_pressure_release(_eng, faceMask);
         }
 
-        // Load-time (Start) scene bake. The box-ONLY case uses the engine's own box helper, which also
-        // seeds the ISM early-reflection room. The ABI takes it live too, but Engine only calls it here,
-        // so it stays on this path. Any acoustic geometry goes through RebuildSceneMesh, which is
-        // runtime-safe and shared with the live re-bake below. RebuildSceneMesh bakes the box walls as
-        // plain mesh and never seeds the ISM room, so a box WITH geometry must seed it here, or the
-        // image-source early reflections get no room at all (Godot's build_static_scene does the same).
+        // Load-time (Start) scene bake. bwa_scene_set_box is the whole room in one call: the ISM
+        // early-reflection shoebox AND its walls in the ray-traced scene, which the engine holds apart
+        // from the static mesh RebuildSceneMesh pushes, so the two never clobber each other in either
+        // order. The room box is authored in room meters, so a moved Room Origin leaves it alone.
         void SetupScene()
         {
-            var geos = CollectStaticGeometry();
             if (enableRoomBox)
             {
                 uint mb = ResolvePreset(roomMaterial);
                 var faces = new[] { mb, mb, mb, mb, mb, mb };
-                if (geos.Count == 0)
-                {
-                    Bwa.bwa_scene_set_box(_eng, roomSizeMeters.x, roomSizeMeters.y, roomSizeMeters.z, faces);
-                    _hasStaticMesh = true;
-                    return;
-                }
-                Bwa.bwa_scene_set_ism_room(_eng, roomSizeMeters.x, roomSizeMeters.y, roomSizeMeters.z, faces);
+                Bwa.bwa_scene_set_box(_eng, roomSizeMeters.x, roomSizeMeters.y, roomSizeMeters.z, faces);
             }
-            RebuildSceneMesh(geos);
+            RebuildSceneMesh(CollectStaticGeometry());
         }
 
         // Every AcousticGeometry that should occlude right now: on an active object, component enabled.
@@ -1730,17 +1717,16 @@ namespace BwAudio
             if (_bakedGeometry.Contains(g) != enabled) _rebakeStatic = true;
         }
 
-        // Collect the static geometry (+ the optional box, baked as geometry) into ONE mesh and push it.
-        // Uses bwa_scene_set_mesh_mat only: runtime-safe, and it never touches bwa_scene_set_box's ISM
-        // path. The control-thread cost is this managed copy (each mesh's vertices and triangles, and
-        // the three arrays handed over) plus the engine's own copy; the BVH rebuild runs on the
-        // engine's sim thread. Rare by design: at load, on a geometry enable or disable, and on a
-        // moved Room Origin.
+        // Collect the static AcousticGeometry into ONE mesh and push it. The room box is NOT in it:
+        // bwa_scene_set_box's walls are a separate part of the engine's scene, so adding them here
+        // would put them in twice. Uses bwa_scene_set_mesh_mat only: runtime-safe, and it never
+        // touches the room (box or ground). The control-thread cost is this managed copy (each mesh's
+        // vertices and triangles, and the three arrays handed over) plus the engine's own copy; the
+        // BVH rebuild runs on the engine's sim thread. Rare by design: at load, on a geometry enable or
+        // disable, and on a moved Room Origin.
         void RebuildSceneMesh(List<AcousticGeometry> geos)
         {
             var verts = new List<float>(); var tris = new List<int>(); var triMat = new List<uint>();
-            if (enableRoomBox)
-                AddBox(verts, tris, triMat, roomSizeMeters, ResolvePreset(roomMaterial));
             foreach (var g in geos)
             {
                 var mesh = g.ResolveMesh();
@@ -1761,8 +1747,9 @@ namespace BwAudio
         public int StaticRebuilds { get; private set; }
 
         // Drop the static geometry when none is left. Only when a mesh is actually up, so an empty
-        // install pushes nothing. NULL arrays with zero counts are the ABI's documented clear (an
-        // engine older than this binding refused it, so pair the binding with its own engine build).
+        // install pushes nothing. NULL arrays with zero counts are the ABI's documented clear, and it
+        // leaves the room box's walls standing (an engine older than this binding refused the clear,
+        // or took the box with it, so pair the binding with its own engine build).
         void ClearStaticMesh()
         {
             if (!_hasStaticMesh) return;
@@ -1787,35 +1774,6 @@ namespace BwAudio
                 if (reverse) { tris.Add(a); tris.Add(c); tris.Add(b); } else { tris.Add(a); tris.Add(b); tris.Add(c); }
                 triMat.Add(mat);
             }
-        }
-
-        // Append a FLOOR-based box (room meters: x/z centered, y from 0 up to size.y — matching
-        // bwa_scene_set_box), inward-facing normals (the listener is inside).
-        static void AddBox(List<float> verts, List<int> tris, List<uint> triMat, Vector3 size, uint mat)
-        {
-            float hw = size.x * 0.5f, hd = size.z * 0.5f, h = size.y;
-            var v = new[] {
-                new Vector3(-hw, 0,-hd), new Vector3(hw, 0,-hd), new Vector3(hw, h,-hd), new Vector3(-hw, h,-hd),
-                new Vector3(-hw, 0, hd), new Vector3(hw, 0, hd), new Vector3(hw, h, hd), new Vector3(-hw, h, hd) };
-            int baseIdx = verts.Count / 3;
-            foreach (var p in v) { verts.Add(p.x); verts.Add(p.y); verts.Add(p.z); }   // already room space
-            int[][] quad = { new[]{0,4,7,3}, new[]{1,2,6,5}, new[]{0,1,5,4}, new[]{3,7,6,2}, new[]{0,3,2,1}, new[]{4,5,6,7} };
-            var ctr = new Vector3(0, h * 0.5f, 0);
-            foreach (var qd in quad)
-            {
-                EmitInward(v, ctr, tris, baseIdx, qd[0], qd[1], qd[2]); triMat.Add(mat);
-                EmitInward(v, ctr, tris, baseIdx, qd[0], qd[2], qd[3]); triMat.Add(mat);
-            }
-        }
-
-        // Emit a box triangle, flipping the last two indices so its normal points toward the box
-        // center (toward the ORIGIN would degenerate: a floor-based box's bottom face contains it).
-        static void EmitInward(Vector3[] v, Vector3 ctr, List<int> tris, int baseIdx, int i0, int i1, int i2)
-        {
-            Vector3 n = Vector3.Cross(v[i1] - v[i0], v[i2] - v[i0]);
-            Vector3 c = (v[i0] + v[i1] + v[i2]) / 3f;
-            if (Vector3.Dot(n, ctr - c) < 0f) { var t = i1; i1 = i2; i2 = t; }   // normal points outward -> flip
-            tris.Add(baseIdx + i0); tris.Add(baseIdx + i1); tris.Add(baseIdx + i2);
         }
 
         readonly List<SourceBase> _pushBuf = new();   // reusable snapshot (a FrameSync callback may unregister mid-loop)
@@ -2003,9 +1961,8 @@ namespace BwAudio
             Bwa.bwa_commit(_eng);                                    // ...then one atomic snapshot
             // ...and only THEN the event drains. bwa_commit is what runs the pass that fills both rings,
             // so polling before it reads a frame-old picture and delays every callback by a frame for no
-            // reason. Ended before looped is not load-bearing (the two rings are independent), but the
-            // post-commit pass must come after BOTH: it is where an emitter's halt fallback reads
-            // IsPlaying, and that read must not race the event describing the same end.
+            // reason. Ended before looped is not load-bearing (the two rings are independent). The
+            // post-commit pass comes after both, so whatever it reads describes the same frame.
             DrainEnded();
             DrainLooped();
             PostCommitPass();
@@ -2159,15 +2116,13 @@ namespace BwAudio
             }
         }
 
-        // The per-source post-commit pass, after BOTH drains, so a natural end is reported by its event
-        // and not by an emitter's own IsPlaying edge (Emitter.PostCommit). _pushBuf still holds this
-        // frame's snapshot; a handler above may have disabled entries, which the null + Live guards absorb.
+        // The per-component post-commit pass, after BOTH drains. _pushBuf still holds this frame's
+        // snapshot; a handler above may have disabled entries, which the null + Live guards absorb.
         void PostCommitPass()
         {
             if (!Ready) return;
             foreach (var s in _pushBuf) if (s) s.PostCommit();
-            // Beds take the same pass, for the same reason: a bed's halt fallback reads
-            // bwa_bed_is_playing, and that read must not race the event describing the same end.
+            // Beds take the same pass (it re-turns a bed whose Room Origin moved).
             // Snapshotted like the sources are — an onFinished handler may disable a bed, which runs
             // OnDisable -> UnregisterBed -> _beds.Remove mid-loop.
             _bedBuf.Clear();

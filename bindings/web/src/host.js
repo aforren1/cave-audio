@@ -57,6 +57,7 @@ export class Host {
       sinkType: e.sinkType,
       outputLatencyFrames: e.outputLatencyFrames,
       lastError: e.lastError,
+      layoutError: e.layoutError,
       abi: this.raw.get_version(),
     };
   }

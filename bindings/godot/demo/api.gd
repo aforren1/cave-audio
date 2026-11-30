@@ -323,9 +323,10 @@ func _test_emitter() -> void:
 ## clip never once read as playing, GUESS after a few frames that it "came and went
 ## unobserved". A guess cannot tell a real sub-frame clip from a dropped play or a voice
 ## stolen at onset, so it could announce the end of a sound that never played. It is driven
-## by bwa_poll_ended now. The explicit-halt cases stay on the edge, because the core posts no
-## completion for a halt at all - so both feeds are asserted here, and so is the rule that
-## neither fires twice for one end.
+## by bwa_poll_ended now, and so is every stop: the core reports a stop once its fade lands.
+## Godot keeps stop() / fade_out() / a group stop SILENT (the node's latch eats that report) and
+## lets stop_at() through, so both halves are asserted here, and so is the rule that nothing
+## fires twice for one end.
 ##
 ## A dedicated emitter keeps all of this away from _test_emitter's voice, which carries a
 ## manual-occlusion publish, an attenuation override and a spread.
@@ -439,9 +440,8 @@ func _test_events_and_region() -> void:
 	_check(fin[0] == 1, "a region end must finish a one-shot early, finished fired %d times" % fin[0])
 	_check(not ev.is_playing(), "the voice should have ended at the region end")
 
-	# 4b. A natural end AFTER the voice has been observed playing. This is the case where both
-	#     feeds are live at once: the drain reports the completion, and the is-playing edge sees
-	#     the same silence. Exactly one signal, or the ordering and the latch are wrong.
+	# 4b. A natural end AFTER the voice has been observed playing: the post-commit pass sees the
+	#     silence AND the drain reports the completion. Exactly one signal.
 	fin[0] = 0
 	ev.loop = false
 	ev.play_clip(loopclip)
@@ -454,8 +454,7 @@ func _test_events_and_region() -> void:
 		"a natural end must report finished exactly once even after the voice was seen playing, got %d"
 			% fin[0])
 
-	# 5. An explicit stop() is not an end. The core posts no completion for it, and the node
-	#    drops its own edge detector, so NEITHER feed may speak.
+	# 5. An explicit stop() is silent. The core DOES report the stop; the node's latch must eat it.
 	fin[0] = 0
 	ev.loop = true
 	ev.play_clip(loopclip)
@@ -466,10 +465,11 @@ func _test_events_and_region() -> void:
 	await _frames(2)
 	_check(fin[0] == 0, "stop() must not report finished, got %d" % fin[0])
 
-	# 5b. The one interleaving where a halt and a real completion describe the SAME end. rt.c's
-	#     mix seam takes `ended = true` for a voice that is already stopping and whose clip runs
-	#     out in that same block, so a stop can be followed by a genuine completion event. Only
-	#     the manual sink can place a stop on that seam: 8 blocks in, 100 frames short of the end.
+	# 5b. A stop whose fade meets the natural end. rt.c's mix seam takes `ended = true` for a
+	#     voice that is already stopping and whose clip runs out in that same block, so the core
+	#     reports it as a completion rather than as the stop. Still ONE report, and still the
+	#     stopped play's, so the latch eats it. Only the manual sink can place a stop on that
+	#     seam: 8 blocks in, 100 frames short of the end.
 	if _manual:
 		var seam := Tone.write_ping("api_seam", 660.0, 2148.0 / 48000.0)
 		fin[0] = 0
@@ -482,9 +482,9 @@ func _test_events_and_region() -> void:
 		_check(fin[0] == 0,
 			"a stop landing on the clip's last block must not report finished, got %d" % fin[0])
 
-	# 6. ...but a SCHEDULED stop is an arranged ending and still does. It takes the same
-	#    click-free path, which posts no completion either, so this is the narrow is-playing
-	#    fallback and nothing else. Exactly one: the fallback and the event must not double up.
+	# 6. ...but a SCHEDULED stop is an arranged ending and does fire. The core reports it like
+	#    any stop and nothing arms the latch. Exactly one: the post-commit pass sees the same
+	#    silence and must not add a second.
 	fin[0] = 0
 	ev.play_clip(loopclip)
 	await _pump(4)
@@ -1007,9 +1007,8 @@ func _test_bed_events_and_region() -> void:
 	_check(fin[0] == 1, "a bed region end must finish a one-shot bed, finished fired %d times" % fin[0])
 	_check(not b.is_playing(), "the bed should have ended at its region end")
 
-	# 7. A natural end AFTER the bed has been observed playing: the case where both feeds are
-	#    live at once (the drain reports the completion, and the is-playing edge sees the same
-	#    silence). Exactly one signal, or the ordering and the latch are wrong.
+	# 7. A natural end AFTER the bed has been observed playing: the post-commit pass sees the
+	#    silence AND the drain reports the completion. Exactly one signal.
 	fin[0] = 0
 	b.play_clip(field)
 	await _pump(8)
@@ -1021,8 +1020,7 @@ func _test_bed_events_and_region() -> void:
 		"a natural bed end must report finished exactly once even after it was seen playing, got %d"
 			% fin[0])
 
-	# 8. An explicit stop() is not an end. The core posts no completion for it, and the node
-	#    drops its own edge detector, so NEITHER feed may speak.
+	# 8. An explicit stop() is silent. The core DOES report the stop; the bed's latch must eat it.
 	fin[0] = 0
 	b.loop = true
 	b.play_clip(longfield)
@@ -1034,8 +1032,8 @@ func _test_bed_events_and_region() -> void:
 	_check(fin[0] == 0, "a bed stop() must not report finished, got %d" % fin[0])
 
 	# 9. Nor is a group stop, which is the same rule reached from BwaEngine instead of the node.
-	#    A bed carries a mix group like any voice, and a bed that is not told reads the silence
-	#    as a natural end.
+	#    A bed carries a mix group like any voice, and a bed that is not told would let the
+	#    core's stop report through as a `finished`.
 	fin[0] = 0
 	b.set_group(3)
 	b.play_clip(longfield)
@@ -1047,9 +1045,8 @@ func _test_bed_events_and_region() -> void:
 	_check(fin[0] == 0, "a group stop must not report finished on a bed, got %d" % fin[0])
 	b.set_group(0)
 
-	# 10. ...but a SCHEDULED stop is an arranged ending and still does. It takes the same
-	#     click-free path, which posts no completion either, so this is the narrow is-playing
-	#     fallback and nothing else. Exactly one: the fallback and the event must not double up.
+	# 10. ...but a SCHEDULED stop is an arranged ending and does fire. The core reports it like
+	#     any stop and nothing arms the latch. Exactly one.
 	fin[0] = 0
 	b.play_clip(longfield)
 	await _pump(4)
@@ -1059,11 +1056,10 @@ func _test_bed_events_and_region() -> void:
 	await _frames(2)
 	_check(fin[0] == 1, "a bed stop_at must report finished exactly once, got %d" % fin[0])
 
-	# 11. The one interleaving where a halt and a real completion describe the SAME end. rt.c's
-	#     mix seam takes `ended = true` for a voice already stopping whose asset runs out in that
-	#     same block, so a stop can be followed by a genuine completion event. A bed rides the
-	#     same seam, so it inherits the same latch - verified, not assumed. Only the manual sink
-	#     can place a stop there: 8 blocks in, 100 frames short of the end.
+	# 11. A stop whose fade meets the natural end. rt.c's mix seam reports that as a completion
+	#     rather than as the stop: still ONE report of the stopped play, so the latch eats it. A
+	#     bed rides the same seam, so it inherits the same latch - verified, not assumed. Only the
+	#     manual sink can place a stop there: 8 blocks in, 100 frames short of the end.
 	if _manual:
 		var seam := Tone.write_ambix("api_bed_seam", Vector3(0, 1, 0), 660.0, 2148.0 / 48000.0)
 		fin[0] = 0

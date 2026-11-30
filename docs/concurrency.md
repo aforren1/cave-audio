@@ -117,7 +117,7 @@ sampled is ramped in, never slammed.
 | generation-counted handles         | reuse source slots safely with no round-trip                 |
 | retire-ack via event ring          | free sound buffers only after the audio thread lets go       |
 | seqlock pose slot                  | a 7-float pose is too wide for one atomic store; bounded reader retry |
-| seqlock ISM-room slot              | a live room change (`bwa_scene_set_box`/`_set_ground`) must never tear under the mixer |
+| seqlock ISM-room slot              | a live room change (`bwa_scene_set_box`/`_set_ground`/`_clear_room`) must never tear under the mixer |
 | handle-gated atomic publish        | the occlusion sim may publish for a since-recycled voice     |
 | per-voice double buffer (pathing)  | a 16-float SH set must be read consistently, wait-free       |
 | per-stream SPSC ring               | file decode off the audio thread; underrun ≠ EOF             |
@@ -208,9 +208,9 @@ producer.)
 
 The ring carries two KINDS of event, and the difference is the whole sizing argument. The first two
 types are **ownership acks**: the audio thread is handing a slot or a buffer back, and losing one
-leaks. The other two are **notices**: `EVT_VOICE_DONE` (a caller-owned voice finished, read by
-`bwa_poll_ended`) and `EVT_VOICE_LOOPED` (a voice wrapped at its loop point, read by
-`bwa_poll_looped`). A notice needs no control-side action, so nothing bounds how many the audio
+leaks. The other two are **notices**: `EVT_VOICE_DONE` (a caller-owned voice finished, or an
+explicit stop's fade landed, read by `bwa_poll_ended`) and `EVT_VOICE_LOOPED` (a voice wrapped at
+its loop point, read by `bwa_poll_looped`). A notice needs no control-side action, so nothing bounds how many the audio
 thread can emit between two drains: a voice re-arms with a bare `CMD_PLAY`, and a loop region
 shorter than a block wraps several times in one block. So notices YIELD. `evt_push_notice` posts
 one only while `voice_cap + sound_cap` slots remain free, and counts the refusal in that notice
@@ -550,8 +550,13 @@ Resume then continues exactly where pause landed. Seek is click-free: a pending
 `CMD_SEEK` lands only while the gate is silent, so seeking a running voice is
 ramp-out → jump → ramp-in (two blocks, ~10 ms at 256/48k). Streamed sounds
 ignore seek: the ring can't jump. `CMD_STOP` rides the same gate: fade out,
-*then* `playing = false`. `CMD_STOP_AT` is the scheduled form: `rt_render` fires
-that same fade once a block reaches `stop_at` (block-granular, so it can't pop).
+*then* `playing = false`, and, for a caller-owned voice, an `EVT_VOICE_DONE`
+notice carrying the play's sequence, so `bwa_poll_ended` reports a stop exactly
+as it reports a natural end. A voice whose fade block also runs out of sound
+ends in the mixer first, posts that end's notice, and never reaches the
+finalize, so one play gives one notice. `CMD_STOP_AT` is the scheduled form:
+`rt_render` fires that same fade once a block reaches `stop_at` (block-granular,
+so it can't pop).
 **Starts** are symmetric: `CMD_PLAY` zeroes `gcur` (the final per-channel gain),
 so the first block ramps up from silence. A fresh voice is already zero (create
 memset), so this only fades in a *replayed* slot that would otherwise reuse the

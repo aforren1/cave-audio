@@ -134,6 +134,9 @@ struct bwa_engine {
     bwa_reflections_desc refl_cfg;  /* set via bwa_reflections_config before bwa_start */
     IsmRoom       ism_room;       /* the shoebox for the image-source early reflections (bwa_scene_set_box;
                                    * captured with or without the Steam build — ism.c is phonon-free) */
+    int           room_mesh;      /* the scene's ROOM part holds the walls of the current room (set_box's
+                                   * box or set_ground's quad), so a room call that brings no mesh knows
+                                   * it has one to drop. Control-thread only; always 0 without a scene */
     int           ism_warned;     /* the "ISM + Steam bed = double early reflections" warning, once */
     Fdn*          fdn;            /* directional FDN reverb bed (bwa_fdn_config; created at bwa_start) */
     bwa_fdn_desc   fdn_cfg;        /* staged pre-start (zeros normalized to defaults in bwa_fdn_config);
@@ -464,9 +467,10 @@ bwa_engine* bwa_create(const bwa_desc* cfg) {
     layout_default(&e->layout);                     /* kept for the Steam decoder, built at bwa_start */
     if (e->cfg.layout_path && e->cfg.layout_path[0]) {
         if (!layout_load(e->cfg.layout_path, e->cfg.sample_rate, &e->layout, e->errbuf, sizeof e->errbuf)) {
-            set_error(e, e->errbuf[0] ? e->errbuf : "bwa_create: layout load failed");
+            snprintf(e->layout_errbuf, sizeof e->layout_errbuf, "%s",
+                     e->errbuf[0] ? e->errbuf : "bwa_create: layout load failed");
+            set_error(e, e->layout_errbuf);
             e->layout_failed = 1;
-            snprintf(e->layout_errbuf, sizeof e->layout_errbuf, "%s", e->errbuf);
             layout_default(&e->layout);             /* a failed load can leave out half-written: re-seed the grid */
         }
     }
@@ -580,28 +584,35 @@ static int layout_has_room_eq(const bwa_engine* e) {
     return 0;
 }
 
+/* EVERY reason bwa_start refuses with BWA_ERR_LAYOUT, and the only place they are decided, so
+ * bwa_get_layout_error cannot disagree with the start it predicts. Each input is fixed at create,
+ * which is what lets the getter promise a stable answer for the engine's life. */
+static const char* layout_refusal(const bwa_engine* e) {
+    /* An explicitly-requested layout that failed to load must not start: the engine sits on the
+     * 26-grid fallback, very likely the WRONG channel count for the install. An imported decoder
+     * the layout does not carry must not quietly become AllRAD. */
+    if (e->layout_failed || e->bed_import_missing)
+        return e->layout_errbuf[0] ? e->layout_errbuf : "bwa_start: layout_path failed to load at bwa_create";
+    /* every sink, capture and monitor is sized from e->layout.count while the mixer writes
+     * rt_channels() planes. They agree by construction (rt_create takes e->layout.count); this
+     * keeps it that way. */
+    if (rt_channels(e->rt) != e->layout.count)
+        return "bwa_start: render core channel count differs from the layout's speaker count";
+    return NULL;
+}
+
+const char* bwa_get_layout_error(bwa_engine* e) {
+    return e ? layout_refusal(e) : NULL;
+}
+
 bwa_result bwa_start(bwa_engine* e) {
     if (!e) return BWA_ERR_CONFIG;
     if (e->started) return BWA_OK;
     e->errbuf[0] = 0; e->last_error = NULL;
 
-    /* An explicitly-requested layout that failed to load at create must not start: the engine sits
-     * on the 26-grid fallback, i.e. very likely the WRONG channel count for the install. The reason
-     * was preserved from create (start's error clear above would have eaten it). */
-    if (e->layout_failed) {
-        set_error(e, e->layout_errbuf[0] ? e->layout_errbuf : "bwa_start: layout_path failed to load at bwa_create");
-        return BWA_ERR_LAYOUT;
-    }
-    if (e->bed_import_missing) {
-        set_error(e, e->layout_errbuf);
-        return BWA_ERR_LAYOUT;
-    }
-    /* The rt core's channel count and the engine's layout must agree: every sink, capture and
-     * monitor below is sized from e->layout.count while the mixer writes rt_channels() planes. They
-     * agree by construction today (rt_create takes e->layout.count); this keeps it that way. */
-    if (rt_channels(e->rt) != e->layout.count) {
-        set_error(e, "bwa_start: render core channel count differs from the layout's speaker count");
-        return BWA_ERR_LAYOUT;
+    {
+        const char* why = layout_refusal(e);
+        if (why) { set_error(e, why); return BWA_ERR_LAYOUT; }
     }
 
     /* room_eq guard: a moving-listener session — the DBAP panner and/or a connected tracker — with
@@ -1969,21 +1980,12 @@ static bool mesh_geometry_ok(const float* verts, int nverts, const int* tris, in
         if (tris[i] < 0 || tris[i] >= nverts) return false;
     return true;
 }
-#endif
 
-void bwa_scene_set_mesh_mat(bwa_engine* e, const float* verts, int nverts, const int* tris, int ntris,
-                           const bwa_material* tri_material) {
-#ifdef BWA_HAVE_STEAMAUDIO
-    if (scene_locked(e)) return;
-    /* The header's documented CLEAR (both pointers NULL, both counts <= 0) goes straight through:
-     * steam_scene recognizes the same shape and drops the static mesh. The check below would refuse
-     * it as an empty mesh, which left the old geometry occluding after its last owner went away. */
-    const bool clear = !verts && !tris && nverts <= 0 && ntris <= 0;
-    if (!clear && !mesh_geometry_ok(verts, nverts, tris, ntris)) {
-        set_error(e, "bwa_scene_set_mesh_mat: every triangle index must be in [0, nverts), and the "
-                     "mesh must be non-empty");
-        return;
-    }
+/* Stage one part of the static scene: the caller's mesh (room = false) or the engine-held room
+ * walls (room = true). The material table is flattened into the part at THIS call, so each part keeps
+ * the coefficients its tokens had when it was set. */
+static void scene_part_set(bwa_engine* e, bool room, const float* verts, int nverts, const int* tris,
+                           int ntris, const bwa_material* tri_material) {
     uint32_t nmat = e->num_materials;                    /* flatten the table to the arrays steam_scene wants */
     float absorption[BWA_MAX_MATERIALS*3], transmission[BWA_MAX_MATERIALS*3], scattering[BWA_MAX_MATERIALS];
     for (uint32_t k = 0; k < nmat; ++k) {
@@ -1991,8 +1993,40 @@ void bwa_scene_set_mesh_mat(bwa_engine* e, const float* verts, int nverts, const
         scattering[k] = e->materials[k].scattering;
     }
     /* bwa_material tokens ARE the indices (uint32 -> int, small values); steam_scene clamps any out-of-range. */
-    steam_scene_set_mesh_mat(e->scene, verts, nverts, tris, ntris, (int)nmat,
-                             absorption, scattering, transmission, (const int*)tri_material);
+    if (room) steam_scene_set_room_mesh_mat(e->scene, verts, nverts, tris, ntris, (int)nmat,
+                                            absorption, scattering, transmission, (const int*)tri_material);
+    else      steam_scene_set_mesh_mat(e->scene, verts, nverts, tris, ntris, (int)nmat,
+                                       absorption, scattering, transmission, (const int*)tri_material);
+}
+#endif
+
+/* Drop the engine-held room walls, if there are any: bwa_scene_clear_room must not leave the OLD
+ * room's walls occluding.
+ * Skipped when nothing is held, so a caller who never used set_box/set_ground pays no scene commit. */
+static void room_mesh_drop(bwa_engine* e) {
+#ifdef BWA_HAVE_STEAMAUDIO
+    if (!e->room_mesh || scene_locked(e)) return;
+    steam_scene_set_room_mesh_mat(e->scene, NULL, 0, NULL, 0, 0, NULL, NULL, NULL, NULL);
+    e->room_mesh = 0;
+#else
+    (void)e;
+#endif
+}
+
+void bwa_scene_set_mesh_mat(bwa_engine* e, const float* verts, int nverts, const int* tris, int ntris,
+                           const bwa_material* tri_material) {
+#ifdef BWA_HAVE_STEAMAUDIO
+    if (scene_locked(e)) return;
+    /* The header's documented CLEAR (both pointers NULL, both counts <= 0) goes straight through:
+     * steam_scene recognizes the same shape and drops the caller's part. The check below would refuse
+     * it as an empty mesh, which left the old geometry occluding after its last owner went away. */
+    const bool clear = !verts && !tris && nverts <= 0 && ntris <= 0;
+    if (!clear && !mesh_geometry_ok(verts, nverts, tris, ntris)) {
+        set_error(e, "bwa_scene_set_mesh_mat: every triangle index must be in [0, nverts), and the "
+                     "mesh must be non-empty");
+        return;
+    }
+    scene_part_set(e, false, verts, nverts, tris, ntris, tri_material);
 #else
     (void)e; (void)verts; (void)nverts; (void)tris; (void)ntris; (void)tri_material;
 #endif
@@ -2064,18 +2098,15 @@ bool bwa_box_mesh(float w, float h, float d, const bwa_material faces[6],
     return true;
 }
 
-/* The shoebox for the IMAGE-SOURCE reflections (ism.c) ONLY. Phonon-free, so it works in a no-SDK
- * build, and it does NOT touch the ray-traced static mesh. Use this plus bwa_box_mesh when you are
- * composing a scene out of the box AND your own geometry; use bwa_scene_set_box when the box IS the
- * scene. Splitting the two is why neither is order-dependent any more. */
-void bwa_scene_set_ism_room(bwa_engine* e, float w, float h, float d, const bwa_material faces[6]) {
-    if (!e) return;
+/* Capture the shoebox for the IMAGE-SOURCE reflections (ism.c). Phonon-free. Returns false, with the
+ * reason set, when the dimensions are refused; any room already set then stands. */
+static bool ism_room_capture(bwa_engine* e, float w, float h, float d, const bwa_material faces[6]) {
     if (!ism_dims_ok(w, h, d)) {
         char msg[96];   /* formatted, not a literal, so the message cannot drift from the macro */
         snprintf(msg, sizeof msg, "scene box: w/h/d must be positive and at most %g m",
                  (double)BWA_MAX_ROOM_DIM);
         set_error(e, msg);          /* named for the caller, who may have reached here via set_box */
-        return;
+        return false;
     }
     e->ism_room.w = w; e->ism_room.h = h; e->ism_room.d = d;
     e->ism_room.plane_only = 0; e->ism_room.ground_y = 0.f;     /* a box replaces any prior ground plane */
@@ -2087,30 +2118,43 @@ void bwa_scene_set_ism_room(bwa_engine* e, float w, float h, float d, const bwa_
     }
     e->ism_room.valid = 1;
     rt_set_ism_room(e->rt, &e->ism_room);          /* seqlock publish — live-safe (rt.h) */
+    return true;
 }
 
-/* The box AS the whole scene: the ISM shoebox plus a ray-traced static mesh of the same box. This
- * REPLACES the static mesh, which is fine when the box is all the geometry there is. To keep the box
- * alongside your own, call bwa_scene_set_ism_room and compose bwa_box_mesh into one set_mesh_mat. */
+/* The shoebox for the IMAGE-SOURCE reflections ONLY: it neither registers nor drops walls, so a
+ * caller composing the box into their own bwa_scene_set_mesh_mat (with bwa_box_mesh) gets exactly one
+ * copy, and a caller who set walls with set_box keeps them. Touching the ray-traced scene here would
+ * make an ISM-only call silently change occlusion (bench_situations sets a box, then this). */
+void bwa_scene_set_ism_room(bwa_engine* e, float w, float h, float d, const bwa_material faces[6]) {
+    if (!e) return;
+    (void)ism_room_capture(e, w, h, d, faces);
+}
+
+/* The box as a room: the ISM shoebox plus the box's walls in the ray-traced scene. The walls are the
+ * engine-held ROOM part of the static scene, beside the caller's bwa_scene_set_mesh_mat part rather
+ * than in place of it, so the order of the two calls does not matter. One staged change, so a live
+ * call costs one scene commit (the box's own 12-triangle BVH). */
 void bwa_scene_set_box(bwa_engine* e, float w, float h, float d, const bwa_material faces[6]) {
     if (!e) return;
-    bwa_scene_set_ism_room(e, w, h, d, faces);
-    if (!ism_dims_ok(w, h, d)) return;             /* set_ism_room rejected the dims and said why.
+    if (!ism_room_capture(e, w, h, d, faces)) return;
+    if (!ism_dims_ok(w, h, d)) return;             /* the capture refused the dims and said why.
                                                     * Test the ARGUMENTS, not ism_room.valid: a
                                                     * refused set leaves an EARLIER good room valid,
                                                     * and the mesh below would then be built from
-                                                    * the refused dimensions. bwa_box_mesh now tests
-                                                    * the SAME predicate, so this line is the
-                                                    * backstop rather than the only defense - keep
-                                                    * both, because the two calls are independently
-                                                    * reachable and either could be loosened. */
+                                                    * the refused dimensions. bwa_box_mesh tests the
+                                                    * SAME predicate, so this line is the backstop
+                                                    * rather than the only defense - keep both,
+                                                    * because the capture's return and bwa_box_mesh
+                                                    * could each be loosened on their own. */
 #ifdef BWA_HAVE_STEAMAUDIO
     if (scene_locked(e)) return;
     /* floor-based: x/z centered on the origin, y from 0 (the floor, where the room origin
      * canonically sits) up to h — so a listener at ear height stands inside the box */
     float verts[8*3]; int tris[12*3]; bwa_material tri_mat[12];
-    if (bwa_box_mesh(w, h, d, faces, verts, tris, tri_mat))
-        bwa_scene_set_mesh_mat(e, verts, 8, tris, 12, tri_mat);
+    if (bwa_box_mesh(w, h, d, faces, verts, tris, tri_mat)) {
+        scene_part_set(e, true, verts, 8, tris, 12, tri_mat);
+        e->room_mesh = 1;
+    }
 #endif
 }
 
@@ -2140,13 +2184,27 @@ void bwa_scene_set_ground(bwa_engine* e, float y, bwa_material mat, bool pressur
     rt_set_ism_room(e->rt, &e->ism_room);          /* seqlock publish — live-safe (rt.h) */
 #ifdef BWA_HAVE_STEAMAUDIO
     if (scene_locked(e)) return;
-    /* a large finite quad for the ray tracer (occlusion sees the ground too), normal up */
+    /* a large finite quad for the ray tracer (occlusion sees the ground too), normal up. It is the
+     * ROOM part, like set_box's walls, so it replaces a box's walls and leaves the caller's mesh. */
     const float H = 100.f;                          /* half-extent (m): far past any tracked volume */
     float verts[4*3] = { -H, y, -H,   H, y, -H,   H, y, H,   -H, y, H };
     int tris[2*3] = { 0, 2, 1,  0, 3, 2 };
     bwa_material tri_mat[2] = { mat, mat };
-    bwa_scene_set_mesh_mat(e, verts, 4, tris, 2, tri_mat);
+    scene_part_set(e, true, verts, 4, tris, 2, tri_mat);
+    e->room_mesh = 1;
 #endif
+}
+
+/* Remove the room, both halves: the image-source room (box or ground) and the walls set_box or
+ * set_ground put in the ray-traced scene. The caller's bwa_scene_set_mesh_mat part stays. Without
+ * this the only way to drop a room was to replace it, and a box's walls could not be removed at all
+ * once the mesh clear stopped reaching them. Live-safe: voices with early reflections on ramp their
+ * images out (rt.c treats an invalid room like a source outside it). */
+void bwa_scene_clear_room(bwa_engine* e) {
+    if (!e) return;
+    memset(&e->ism_room, 0, sizeof e->ism_room);   /* valid = 0, and no stale pressure-release mask */
+    rt_set_ism_room(e->rt, &e->ism_room);          /* seqlock publish — live-safe (rt.h) */
+    room_mesh_drop(e);
 }
 
 void bwa_scene_set_pressure_release(bwa_engine* e, uint32_t face_mask) {

@@ -1,6 +1,5 @@
-// CompletionTests.cs — the completion and loop feeds on an Emitter: bwa_poll_ended -> onFinished,
-// bwa_poll_looped -> onLoop, and the explicit-halt fallback that covers the one end the engine does
-// not report as an event.
+// CompletionTests.cs — the completion and loop feeds on an Emitter: bwa_poll_ended -> onFinished
+// (a natural end AND an explicit stop, both reported by the engine) and bwa_poll_looped -> onLoop.
 //
 // Several tests here turn the Engine component OFF for a stretch. That is the ordering trick the
 // suite is built on, not a shortcut. bwa_source_play reaches the audio thread on its own (cmd_push
@@ -109,11 +108,11 @@ namespace BwAudio.Tests
 
         // ---- 2. a natural end fires once, not twice ----------------------------------------------
 
-        // Both feeds are live here and both are ARMED: the pump runs long enough for the halt
-        // fallback to latch _wasPlaying, then goes off across the clip's end so the completion event
-        // is waiting when it comes back. One pump, both feeds able to fire, exactly one callback.
+        // The voice is SEEN playing first (an IsPlaying edge detector, if one came back, would arm
+        // here), then the pump goes off across the clip's end so the completion event is waiting when
+        // it comes back. One pump, exactly one callback.
         [UnityTest]
-        public IEnumerator NaturalEndFiresOnceWithBothFeedsArmed()
+        public IEnumerator NaturalEndSeenPlayingFiresOnce()
         {
             var em = Arm(Harness.Short, loop: false);             // 256 ms
             yield return Harness.Frames(3);
@@ -121,8 +120,8 @@ namespace BwAudio.Tests
 
             bool sawPlaying = false;
             yield return Harness.Until(() => em.IsPlaying, 1.0, v => sawPlaying = v);
-            Assert.IsTrue(sawPlaying, "the voice never read as playing, so the halt fallback never armed " +
-                                      "and this test would pass without the duplicate suppression");
+            Assert.IsTrue(sawPlaying, "the voice never read as playing, so this test cannot tell one " +
+                                      "feed from two");
             yield return Harness.Frames(2);                       // ... and let a pump SEE it playing
 
             _eng.enabled = false;                                 // the end happens with nobody watching
@@ -134,14 +133,13 @@ namespace BwAudio.Tests
             Assert.AreEqual(1, _finished, "a natural end did not reach onFinished");
 
             yield return Harness.Frames(20);
-            Assert.AreEqual(1, _finished, "a natural end was reported TWICE - the event feed and the " +
-                                          "halt fallback both fired for the same end");
+            Assert.AreEqual(1, _finished, "a natural end was reported TWICE");
         }
 
         // ---- 3. an explicit Stop still finishes ---------------------------------------------------
 
-        // Unity's documented contract, and the reason the halt fallback survives the event feed: the
-        // engine posts NO completion for a click-free stop, so only the is-playing edge can report it.
+        // Unity's documented contract. The engine reports a stop through bwa_poll_ended once its
+        // click-free fade lands, so this rides the same event feed as a natural end.
         [UnityTest]
         public IEnumerator ExplicitStopFiresFinished()
         {
@@ -163,15 +161,57 @@ namespace BwAudio.Tests
             Assert.AreEqual(1, _finished, "Stop() fired onFinished more than once");
         }
 
+        // The stop's report is the ENGINE's event, not an is-playing read: the stop lands with the
+        // pump off, so no post-commit pass ever sees the voice go quiet, and ONE pump must still
+        // deliver it, once.
+        [UnityTest]
+        public IEnumerator StopWithPumpOffFiresOnceFromTheEvent()
+        {
+            var em = Arm(Harness.Long, loop: false);              // 2 s, so nothing ends on its own
+            yield return Harness.Frames(3);
+            em.Play();
+
+            bool sawPlaying = false;
+            yield return Harness.Until(() => em.IsPlaying, 1.0, v => sawPlaying = v);
+            Assert.IsTrue(sawPlaying, "the voice never read as playing");
+            yield return Harness.Frames(2);
+
+            _eng.enabled = false;                                 // no commit, no drain, no is-playing read
+            em.Stop();                                            // bwa_source_stop reaches the audio thread now
+            yield return Harness.Wall(0.30);                      // >> the one-block fade
+            Assert.AreEqual(0, _finished, "onFinished fired with the pump off");
+
+            _eng.enabled = true;
+            yield return null;                                    // exactly ONE pump
+            Assert.AreEqual(1, _finished, "the engine's stop report never reached onFinished");
+
+            yield return Harness.Frames(20);
+            Assert.AreEqual(1, _finished, "the stop was reported more than once");
+        }
+
+        // Engine.StopAll is a stop too: a playing emitter reports, once.
+        [UnityTest]
+        public IEnumerator StopAllFiresFinished()
+        {
+            var em = Arm(Harness.Long, loop: true);               // looping: only the stop can end it
+            yield return Harness.Frames(3);
+            em.Play();
+
+            bool sawPlaying = false;
+            yield return Harness.Until(() => em.IsPlaying, 1.0, v => sawPlaying = v);
+            Assert.IsTrue(sawPlaying, "the voice never read as playing");
+            _eng.StopAll();
+            yield return Harness.Frames(10);
+            Assert.AreEqual(1, _finished, "StopAll did not fire onFinished");
+            yield return Harness.Frames(20);
+            Assert.AreEqual(1, _finished, "StopAll fired onFinished more than once");
+        }
+
         // ---- 4. a stop landing on the clip's final block ------------------------------------------
 
-        // rt.c's seam: a voice that is STOPPING and runs out of asset in the same block still posts a
-        // completion, so both feeds can describe one end. Scheduled on the dsp clock so the two land
-        // together by construction rather than by luck.
-        //
-        // What this test can and cannot say: it pins "exactly one callback", which is the contract. It
-        // cannot say WHICH feed reported - that depends on where the audio thread was when the pump
-        // read is-playing, and the binding exposes no way to tell them apart.
+        // rt.c's seam: a voice that is STOPPING and runs out of asset in the same block is ONE end,
+        // whichever path reaches it. Scheduled on the dsp clock so the two land together by
+        // construction rather than by luck. Exactly one callback is the contract.
         [UnityTest]
         public IEnumerator StopOnFinalBlockFiresOnce()
         {
@@ -191,11 +231,10 @@ namespace BwAudio.Tests
             Assert.AreEqual(1, _finished, "a second callback arrived after the stop-on-final-block end");
         }
 
-        // The duplicate-suppression latch must not eat a LATER end. A Stop arms it (the fallback
-        // reports, and sets the latch); the next play must clear it, or the sub-frame completion that
-        // follows is swallowed and onFinished never fires again for this source.
+        // A stop's report must not cost the NEXT play its own: a sub-frame clip played after a Stop
+        // ends unseen and still fires.
         [UnityTest]
-        public IEnumerator LatchDoesNotEatTheNextEnd()
+        public IEnumerator StopThenNextEndBothFire()
         {
             var em = Arm(Harness.Long, loop: false);
             yield return Harness.Frames(3);
@@ -206,55 +245,37 @@ namespace BwAudio.Tests
             Assert.IsTrue(sawPlaying, "the voice never read as playing");
             yield return Harness.Frames(2);
 
-            em.Stop();                                            // -> the halt fallback fires and latches
+            em.Stop();
             yield return Harness.Frames(10);
-            Assert.AreEqual(1, _finished, "Stop() did not fire onFinished, so the latch was never armed " +
-                                          "and the rest of this test proves nothing");
+            Assert.AreEqual(1, _finished, "Stop() did not fire onFinished");
 
-            em.clip = Harness.SubFrame;                           // a second end, reported by the EVENT feed
+            em.clip = Harness.SubFrame;                           // a second end, nobody watching
             _eng.enabled = false;
             em.Play();
             yield return Harness.Wall(0.30);
             _eng.enabled = true;
             yield return null;
 
-            Assert.AreEqual(2, _finished, "the latch armed by Stop() swallowed the NEXT end - a fresh " +
-                                          "play must clear it");
+            Assert.AreEqual(2, _finished, "the Stop() swallowed the NEXT end");
         }
 
-        // A play the engine is still HOLDING has not bound, so it must not void the suppression the
-        // last end armed - and it must void it the moment it DOES bind, or the clip it eventually
-        // plays reports no end at all. This pins the second half, which is the half a fix gets wrong.
+        // A Stop, then a play HELD on an async decode whose clip comes and goes unseen: both ends
+        // fire, once each. The held play has not bound when it is issued, so the engine's per-slot play
+        // counter has not moved yet; the Stop's report and the held play's own end are still two ends.
         //
-        // The ordering is what makes the claim decidable, and every step of it matters:
+        // The ordering is what makes the claim decidable:
         //
-        //   * Stop() with the pump ON arms the latch (the halt fallback reports, and latches).
+        //   * Stop() with the pump ON reports the first end.
         //   * The pump then goes OFF, so nothing commits, drains, or reads is-playing.
         //   * The play issued there is HELD by construction: bwa_sound_acquire_async only QUEUES the
         //     decode, and nothing between it and the play is a pump point that could adopt one this
-        //     young. The assertion right after says so out loud - a play that resolved READY would
-        //     take the ordinary bind path and this test would pass without exercising the hold.
+        //     young. The assertion right after says so out loud.
         //   * Engine.Find is a pump point (a pure by-path probe), so it adopts the decode and releases
         //     the held play WITHOUT turning a frame. The sub-frame clip then plays and ends with
-        //     nobody watching, exactly as SubFrameClipFiresFinishedExactlyOnce arranges.
-        //   * Turning the pump back on gives ONE pump. Push resolves the pending handle (and voids the
-        //     latch), then the drain reports the end. The halt fallback cannot cover for it: the pump
-        //     was off for the whole life of this play, so no post-commit pass ever saw it playing and
-        //     _wasPlaying never latched. That is what makes the event feed the only feed here, and the
-        //     latch the only thing standing in its way. It is also what the falsification shows: pin
-        //     _endFired on and the count stops at 1, where an armed fallback would have carried it to
-        //     2 regardless and the test would have proved nothing.
-        //
-        // What this suite does NOT claim to cover is the double-fire the FIRST half prevents. Unity
-        // arms the latch only inside Emitter.PostCommit, which Engine runs AFTER the ended drain in
-        // the same LateUpdate, so for the halt fallback to report an end whose completion event is
-        // still undrained, the engine has to post that event in the microseconds BETWEEN those two
-        // calls. No ordering this harness can impose widens that window - turning the pump off delays
-        // both halves together, and the drain then wins every time - so the gap is stated here rather
-        // than papered over with a test that would pass either way. Godot's demo/api.gd covers that
-        // half deterministically, because BwaEmitter.stop() arms its latch synchronously.
+        //     nobody watching.
+        //   * Turning the pump back on gives ONE pump, and the drain reports the end.
         [UnityTest]
-        public IEnumerator HeldPlayVoidsSuppressionOnceItBinds()
+        public IEnumerator StopThenHeldPlayBothFire()
         {
             var em = Arm(Harness.Long, loop: false);              // 2 s, so nothing ends on its own
             yield return Harness.Frames(3);
@@ -262,14 +283,12 @@ namespace BwAudio.Tests
 
             bool sawPlaying = false;
             yield return Harness.Until(() => em.IsPlaying, 1.0, v => sawPlaying = v);
-            Assert.IsTrue(sawPlaying, "the voice never read as playing, so the halt fallback never armed " +
-                                      "and the latch this test is about was never set");
+            Assert.IsTrue(sawPlaying, "the voice never read as playing");
             yield return Harness.Frames(2);
 
-            em.Stop();                                            // the fallback reports AND latches
+            em.Stop();
             yield return Harness.Frames(10);
-            Assert.AreEqual(1, _finished, "Stop() did not fire onFinished, so the latch was never armed " +
-                                          "and the rest of this test proves nothing");
+            Assert.AreEqual(1, _finished, "Stop() did not fire onFinished");
 
             _eng.enabled = false;                                 // no commit, no drain, no is-playing read
             em.loadAsync = true;
@@ -289,9 +308,7 @@ namespace BwAudio.Tests
 
             _eng.enabled = true;
             yield return null;                                    // exactly ONE pump
-            Assert.AreEqual(2, _finished, "the held play's own end was SWALLOWED: a play that binds must " +
-                                          "void the previous end's suppression, or onFinished never fires " +
-                                          "for this source again");
+            Assert.AreEqual(2, _finished, "the held play's own end was SWALLOWED");
 
             yield return Harness.Frames(20);
             Assert.AreEqual(2, _finished, "the held play's end was reported more than once");

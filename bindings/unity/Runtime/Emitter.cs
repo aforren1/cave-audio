@@ -32,39 +32,30 @@ namespace BwAudio
         [Range(0.25f, 4f)] public float pitch = 1f;
 
         [Header("Events")]
-        [Tooltip("Fires when the source stops producing audio — a non-looping clip finished, or Stop().")]
+        [Tooltip("Fires when the source stops producing audio: a non-looping clip finished, or an explicit " +
+                 "stop (Stop, StopAt, FadeOut, Engine.StopGroup/StopAll) landed. Once per play.")]
         public UnityEvent onFinished = new UnityEvent();
         [Tooltip("Fires each time a LOOPING clip wraps back to its loop start. A looping voice never " +
-                 "finishes, so onFinished reports it never — this is the event to pace experimental " +
-                 "trials or cue visuals from. One call per wrap, so a loop shorter than a frame fires " +
-                 "several times in one frame.")]
+                 "finishes on its own, so onFinished reports it only once you stop it — this is the " +
+                 "event to pace experimental trials or cue visuals from. One call per wrap, so a loop " +
+                 "shorter than a frame fires several times in one frame.")]
         public UnityEvent onLoop = new UnityEvent();
 
-        // onFinished has two feeds, because the engine reports only one of the two ways a voice goes
-        // quiet. A voice that RAN OUT (a non-loop clip finished, a queue drained, a push feed drained)
-        // posts an ended EVENT the block it happens, which Engine drains with bwa_poll_ended and routes
-        // here — that path cannot miss a clip shorter than a frame, which is the whole reason it exists.
-        // An explicit HALT (Stop, StopAt, FadeOut, Engine.StopGroup/StopAll, a voice steal) posts no
-        // event at all: the engine's position is that a halt is not a completion. Unity's onFinished has
-        // always fired for those, so the IsPlaying edge below stays as the narrow fallback that covers
-        // exactly that gap. `_endFired` keeps the two from both reporting the same end.
-        bool _wasPlaying;     // we have seen the CURRENT play as playing, so a fall to silence is an end
-        bool _endFired;       // the edge fallback already reported this end; swallow the event if one follows
+        // onFinished has ONE feed: the engine's ended event, which Engine drains with bwa_poll_ended
+        // and routes here. The engine posts it for both ways a voice goes quiet - running out (a
+        // non-loop clip, a drained queue or push feed) and an explicit stop landing - once per play,
+        // so it cannot miss a clip shorter than a frame and cannot report one end twice. Do not add an
+        // IsPlaying edge for stops on top of it: the event already covers them, and a second feed
+        // needs a latch to keep one end from firing twice. A voice STEAL reports through the same
+        // event once the stolen voice's fade lands.
         uint _pending;        // an async handle bound to this source but not yet decoded (0 = none)
-
-        // _endFired is cleared by the next play that BINDS, and a play HELD on an async decode has not
-        // bound. The engine only bumps its per-slot play counter at bind time, and that counter is the
-        // gate that drops a completion straggling in from the PREVIOUS play; until it moves, the
-        // straggler is still deliverable and this latch is the only thing standing in its way. Clearing
-        // it on a held play therefore lets one end reach onFinished twice. Push() clears it instead, on
-        // the frame the load lands — which is the frame the engine binds the play.
 
         // ---- SourceBase hooks ------------------------------------------------------------------------
 
         protected override uint CreateSource(IntPtr eng) => Bwa.bwa_source_create(eng);
 
-        // Resets the completion state so a recycled component never inherits a stale play edge.
-        protected override void ResetPlaybackState() { _wasPlaying = false; _endFired = false; _pending = 0; }
+        // A recycled component never inherits a stale async watch.
+        protected override void ResetPlaybackState() { _pending = 0; }
 
         // Pitch is a desc field, so the create-time bulk push carries it (SourceBase.TryInit) — there is
         // nothing left for this hook to do. The Pitch property is still the live, incremental path.
@@ -81,13 +72,6 @@ namespace BwAudio
 
         internal override void FrameSync() => Push();
 
-        protected override void OnDisable()
-        {
-            _wasPlaying = false;                 // never carry a stale play edge into a re-enable
-            _endFired = false;
-            base.OnDisable();
-        }
-
         /// <summary>Called once per frame by Engine (before the listener + commit).</summary>
         public void Push()
         {
@@ -97,52 +81,16 @@ namespace BwAudio
             // While an async load is in flight the source is bound and silent, which looks exactly like
             // a decode that FAILED — a failure never becomes ready. Engine.WatchPendingLoad polls it
             // until it resolves one way or the other and returns 0 once it has, so the watch stops.
-            _pending = Engine.WatchPendingLoad(_pending, this, "source", out bool landed);
-            // The probe above is a pump point, so `landed` is the very call that adopted the decode and
-            // released the held play into the engine — which makes this the moment the play BINDS, and
-            // the only moment a held play may void the previous end's duplicate suppression. See Play().
-            if (landed) _endFired = false;
+            _pending = Engine.WatchPendingLoad(_pending, this, "source");
         }
 
         /// <summary>The engine reported this source's voice as ENDED (Engine drained it from
-        /// bwa_poll_ended after the commit). Fires onFinished unless the halt fallback already did.
-        /// </summary>
-        internal override void NotifyEnded()
-        {
-            // The fallback runs a hair earlier in the frame than the event that describes the same end
-            // can be drained (the voice can end between this frame's drain and this frame's IsPlaying
-            // read), so ONE end can reach both feeds. Whichever reports first wins; this latch eats the
-            // straggler. It is cleared by the next play that BINDS, so a swallowed straggler can never
-            // eat a LATER end — including the sub-frame clip this whole path exists to catch.
-            if (_endFired) { _endFired = false; return; }
-            _wasPlaying = false;
-            onFinished.Invoke();
-        }
+        /// bwa_poll_ended after the commit), whether it ran out or a stop landed.</summary>
+        internal override void NotifyEnded() => onFinished.Invoke();
 
         /// <summary>The engine reported this source's voice as having WRAPPED at a loop point (Engine
         /// drained it from bwa_poll_looped after the commit). Called once per wrap.</summary>
-        internal override void NotifyLooped()
-        {
-            // Deliberately no latch and no _wasPlaying touch. A wrap is not an end: the voice is still
-            // playing, both feeds of onFinished are about a voice going quiet, and neither can produce a
-            // wrap — so there is nothing here to de-duplicate against and nothing to suppress.
-            onLoop.Invoke();
-        }
-
-        /// <summary>Called once per frame by Engine, after the commit and both event drains.</summary>
-        internal override void PostCommit()
-        {
-            if (!Live) return;
-
-            // The explicit-halt fallback (see the field comments). Reading AFTER the drain is what keeps
-            // a natural end from being reported twice: NotifyEnded has already cleared _wasPlaying by
-            // the time this runs, so the fall to silence it left behind is not an edge any more.
-            // A play held on an async decode never arms this: it honestly reads "not playing" while it
-            // waits, and _wasPlaying only latches on a voice actually observed playing.
-            bool now = Bwa.bwa_source_is_playing(Eng, _src);
-            if (now) _wasPlaying = true;
-            else if (_wasPlaying) { _wasPlaying = false; _endFired = true; onFinished.Invoke(); }
-        }
+        internal override void NotifyLooped() => onLoop.Invoke();
 
         // The clip handle for a play: async when opted in, which returns immediately and lets the engine
         // hold the play until the data lands. `held` is true when the handle is not playable YET, which
@@ -172,7 +120,6 @@ namespace BwAudio
             if (snd == 0) return;
             Bwa.bwa_source_play(Eng, _src, snd, loop);
             _paused = false;                                  // play restarts un-paused
-            if (!held) _endFired = false;   // only a play that BINDS voids the previous end's suppression
             _pending = held ? snd : 0;      // a READY play supersedes a still-pending earlier one
         }
 
@@ -192,7 +139,6 @@ namespace BwAudio
             if (snd == 0) return;
             Bwa.bwa_source_play_at(Eng, _src, snd, loop, startSample);
             _paused = false;
-            if (!held) _endFired = false;   // only a play that BINDS voids the previous end's suppression
             _pending = held ? snd : 0;      // a READY play supersedes a still-pending earlier one
         }
 
@@ -229,7 +175,6 @@ namespace BwAudio
             if (snd == 0) return;
             Bwa.bwa_source_play_loop(Eng, _src, snd, loopBeg, loopEnd);
             _paused = false;
-            if (!held) _endFired = false;   // only a play that BINDS voids the previous end's suppression
             _pending = held ? snd : 0;      // a READY play supersedes a still-pending earlier one
         }
 

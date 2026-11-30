@@ -119,8 +119,8 @@ and pathing sims take that scene's reader-writer lock **shared** around their ra
 
 What moves each frame is a **dynamic mesh** (`bwa_scene_add_dynamic_mesh` → an `IPLInstancedMesh` you reposition
 with `bwa_scene_set_dynamic_transform`), a cheap top-level BVH refit (not a geometry rebuild). It is
-the acoustic analogue of a physics collider with a transform. Replacing the whole *static* mesh at runtime
-also works but rebuilds the entire BVH, so it's for occasional swaps, not per-frame motion. The one
+the acoustic analogue of a physics collider with a transform. Replacing your *static* mesh at runtime
+also works but rebuilds that mesh's whole BVH, so it's for occasional swaps, not per-frame motion. The one
 thing runtime geometry does **not** move is a **baked** reverb/pathing result: the bake froze the
 geometry at `bwa_start`, so a mover changes nothing there. Use real-time reflections (the default) if
 the scene animates. `scene_locked` in `src/engine.c` means only "no scene" (no SDK, or a failed
@@ -170,33 +170,42 @@ arrive rotated/mirrored relative to the array, exactly the failure integration.m
 direct sources. Triangle **winding** must follow Steam Audio's inside/outside convention. The
 shoebox mode builds its mesh directly in room space.
 
-Two authoring modes, and they are **alternatives, not layers**:
+Two authoring modes, and they **layer**:
 
 1. **Shoebox room**: `bwa_scene_set_box(w, h, d)` + a material per face. The engine generates the
    12-triangle mesh in room space. Covers the common room-like space with no asset pipeline.
 2. **Arbitrary mesh**: vertices/triangles/material-tokens from the content scene, via
    `bwa_scene_set_mesh_mat`.
 
-Mode 1 is implemented *as* mode 2, so it replaces the static mesh the same way. Call
-`bwa_scene_set_box` and then `bwa_scene_set_mesh_mat` for a pillar, and the ray tracer loses the
-walls. The image-source room is separate state and survives, so early reflections keep working off
-a room the ray tracer no longer has.
+The ray tracer sees both. The engine holds the box's walls as their own static mesh, beside the
+one `bwa_scene_set_mesh_mat` sets, so a box plus a pillar is `bwa_scene_set_box` and
+`bwa_scene_set_mesh_mat` in either order. Each call replaces only its own part, and each part is
+its own phonon static mesh with its own BVH, so changing your mesh never rebuilds the walls.
+`bwa_scene_clear_room` removes the room (the image-source room and the walls) and leaves your mesh.
+The mesh clear (`bwa_scene_set_mesh_mat` with NULL arrays) removes your mesh and leaves the walls.
 
-Want a box plus your own geometry? Use the two calls `bwa_scene_set_box` is made of:
+Mode 1 used to be implemented *as* mode 2: `bwa_scene_set_box` replaced the static mesh with the
+box. A box plus a pillar then needed a hand-built merge, and two bindings got it wrong by never
+setting the image-source room once other geometry existed. That is why the walls are now the
+engine's.
+
+You can still merge the walls into your own mesh, which is what Godot does so the walls follow
+the `BwaRoomBox` node's transform:
 
 1. `bwa_scene_set_ism_room(w, h, d, faces)` captures the shoebox for the image-source reflections
-   only. It does not touch the ray-traced mesh, and it works without the SDK.
+   only. It puts no walls in the ray-traced scene, and it works without the SDK.
 2. `bwa_box_mesh(w, h, d, faces, ...)` returns the same box's 8 vertices, 12 inward-facing
    triangles and per-triangle materials. It is pure: no engine, no allocation.
 
-Concatenate the box triangles with yours and pass them to ONE `bwa_scene_set_mesh_mat`. Neither
-step depends on call order. The Godot binding does this (`BwaEngine::scene_set_ism_room` in
-`bindings/godot/src/bwa_engine_node.cpp`).
+Concatenate the box triangles with yours and pass them to ONE `bwa_scene_set_mesh_mat`. The walls
+then exist once, in your mesh. Do not also call `bwa_scene_set_box`, or they exist twice. See
+`BwaEngine::build_static_scene` in `bindings/godot/src/bwa_engine_node.cpp`.
 
 `bwa_scene_set_ground(y, mat, pressure_release)` is the outdoor case: one horizontal mirror plane
-instead of a box. It replaces any prior room. `bwa_scene_set_pressure_release` flips the
-image-source polarity of chosen box faces. Contracts: [api.md](./api.md) → "Materials and scene
-geometry".
+instead of a box, and a large ground quad as the room's walls. It replaces any prior room, walls
+included: there is one room at a time, whichever call set it. `bwa_scene_set_pressure_release`
+flips the image-source polarity of chosen box faces. Contracts: [api.md](./api.md) → "Materials
+and scene geometry".
 
 Set geometry before `bwa_start` if you use the reflection bed. The runtime-swap rule is under
 "Scene lifecycle" above.

@@ -114,3 +114,32 @@ def test_loop_events_report_every_wrap(manual_engine, tmp_path):
 def test_output_latency_is_zero_without_a_physical_output(manual_engine):
     assert manual_engine.output_latency_frames == 0
     assert manual_engine.output_latency_seconds == 0.0
+
+
+def test_stop_reports_through_poll_ended_once(manual_engine, tmp_path):
+    """An explicit stop is an end: the engine reports it once its fade lands, and only once."""
+    e = manual_engine
+    snd = e.load_sound(write_wav(tmp_path / "loop.wav", tone(SR // 4, amp=0.5)))
+    src = e.create_source()
+    src.set_pos(0.0, 1.5, 2.0)
+    src.play(snd, loop=True)  # looping: only the stop can end it
+    e.commit()
+    for _ in range(3):
+        e.render_block()
+    e.commit()
+    assert e.poll_ended()[0] == []
+
+    src.stop()
+    for _ in range(3):
+        e.render_block()
+    e.commit()
+    ended, dropped = e.poll_ended()
+    assert ended == [src.handle]
+    assert dropped == 0
+
+    src.stop()  # already stopped: adds nothing
+    for _ in range(3):
+        e.render_block()
+    e.commit()
+    assert e.poll_ended()[0] == []
+    snd.unload()

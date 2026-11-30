@@ -9,7 +9,7 @@ tcheck('commands returns a cell of names', iscell(cmds) && ischar(cmds{1}));
 % Every subcommand maps to a bw_audio.h entry point, except `constants`, which has no C twin.
 % The count is the pin: an entry point added to the header and not bound here shows up as a
 % number that stopped matching, which is the only way a binding gap is noticed at all.
-tcheck('the gateway binds 173 subcommands', numel(cmds) == 173, sprintf('%d', numel(cmds)));
+tcheck('the gateway binds 175 subcommands', numel(cmds) == 175, sprintf('%d', numel(cmds)));
 tcheck('constants is one of them', any(strcmp(cmds, 'constants')));
 tcheck('set_output_capture is listed even though it refuses', ...
        any(strcmp(cmds, 'set_output_capture')));
@@ -105,6 +105,22 @@ tcheck('the box is the size it was asked for', ...
 % get_speakers comes back as (n,3), not as the C side's flat triples.
 tcheck('get_speakers is (n,3)', size(spk, 2) == 3 && size(spk, 1) == e.channel_count);
 tcheck('get_speakers is single', isa(spk, 'single'));
+
+% get_layout_error is '' for a layout that will start, and for one that will not it is the reason,
+% held across the failed start that rewrites last_error.
+tcheck('a good engine has no layout error', isempty(e.layout_error));
+bad = bwa.Engine('profile', C.PROFILE_CAVE, 'sink', C.SINK_MANUAL, 'layout_path', 'no/such/layout.json');
+why = bad.layout_error;
+tcheck('a missing layout reports a layout error', ~isempty(why));
+try
+    bad.start();
+    started = true;
+catch
+    started = false;
+end
+tcheck('a reported layout error refuses start', ~started);
+tcheck('the layout error survives the failed start', strcmp(bad.layout_error, why));
+bad.close();
 
 e.close();
 end

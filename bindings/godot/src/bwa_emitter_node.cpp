@@ -28,11 +28,10 @@ void BwaEmitter::mirror_desc(const bwa_source_desc &d) {
 	pitch = d.pitch;
 }
 
-/* BwaEngine::group_stop / stop_all stopped this voice. Same rule as stop(): an explicit halt
- * is not an end, so drop the detector rather than let the silence read as one. `end_fired`
- * arms the one-shot suppression: a voice that was already stopping and whose clip runs out in
- * the SAME audio block still posts a real completion event (rt.c's mix seam), and that event
- * must not turn a scene change into a `finished`. */
+/* BwaEngine::group_stop / stop_all stopped this voice. Same rule as stop(): `finished` stays
+ * silent for a halt this node was told about. The core DOES report the stop (bwa_poll_ended
+ * carries every stop once its fade lands), so `end_fired` arms a one-shot suppression that eats
+ * that report, or the natural end it may meet in the same block. */
 void BwaEmitter::on_stopped_externally() {
 	state = IDLE;
 	pending_snd = 0;
@@ -54,7 +53,7 @@ void BwaEmitter::notify_ended() {
 		state = IDLE;
 		pending_snd = 0;
 	}
-	if (end_fired) { /* the halt path already accounted for this end - see the header */
+	if (end_fired) { /* the report of a stop()/fade_out()/group stop - see the header */
 		end_fired = false;
 		return;
 	}
@@ -62,8 +61,8 @@ void BwaEmitter::notify_ended() {
 }
 
 /* A loop WRAP. Deliberately no state change and no `end_fired` interaction: the voice is still
- * playing, and both feeds of `finished` are about a voice going quiet. One signal per wrap, so a
- * loop region shorter than a frame emits several times in one frame. */
+ * playing, and `finished` is about a voice going quiet. One signal per wrap, so a loop region
+ * shorter than a frame emits several times in one frame. */
 void BwaEmitter::notify_looped() {
 	emit_signal("looped");
 }
@@ -100,7 +99,7 @@ void BwaEmitter::post_commit() {
 					end_fired = false;
 				}
 			} else if (now) {
-				state = PLAYING; // the audio thread picked the play up; the halt edge is armed now
+				state = PLAYING; // the audio thread picked the play up: the play window is over
 			} else if (++pending_frames > PENDING_GRACE) {
 				/* Never observed playing and no completion event arrived either: a dropped play or
 				 * a voice stolen at onset. Stop CLAIMING it plays, but emit nothing - see the
@@ -109,15 +108,11 @@ void BwaEmitter::post_commit() {
 			}
 			break;
 		case PLAYING:
-			/* The explicit-HALT fallback, and only that: a natural end has already run through
-			 * notify_ended above (the drain precedes this pass), which left state IDLE, so the
-			 * silence it left behind is not an edge any more. What still reaches here is stop_at,
-			 * which is documented to fire `finished`, and any other halt this node was not told
-			 * about. `end_fired` keeps a straggling completion event from doubling it. */
+			/* Gone quiet. Emit NOTHING here: every end and every stop reaches notify_ended through
+			 * the core's own event (stop_at and steals included). An edge that emitted here would
+			 * report one end twice. */
 			if (!now) {
 				state = IDLE;
-				end_fired = true;
-				emit_signal("finished");
 			}
 			break;
 		case IDLE:
@@ -269,8 +264,9 @@ void BwaEmitter::set_region_seconds(double start_seconds, double end_seconds) {
 }
 
 void BwaEmitter::stop() {
-	/* An explicit stop is not an end (see the header). It also cancels a play still waiting on
-	 * an async decode: the core drops that hold on the same call, so the detector must too. */
+	/* `finished` stays silent for an explicit stop (see the header). It also cancels a play still
+	 * waiting on an async decode: the core drops that hold on the same call, so the detector must
+	 * too. */
 	on_stopped_externally();
 	BwaSource::stop();
 }
@@ -338,7 +334,7 @@ void BwaEmitter::_bind_methods() {
 			"set_pitch", "get_pitch");
 
 	ADD_SIGNAL(MethodInfo("finished"));
-	/* One per loop WRAP. A looping voice never finishes, so `finished` reports it never; this is
-	 * what paces a trial or cues a visual off the loop. */
+	/* One per loop WRAP. A looping voice never finishes on its own (only a stop_at() reports it);
+	 * this is what paces a trial or cues a visual off the loop. */
 	ADD_SIGNAL(MethodInfo("looped"));
 }

@@ -438,6 +438,10 @@ struct RtCore {
                                              * slot's current gen: rt_source_is_playing reads it until the audio
                                              * thread first PUBLISHES that gen, so a fresh play/create_stream never
                                              * reads not-playing in the one-block window before the next render. */
+    uint8_t*  done_seq;                     /* control-side: the play_seq of the last completion FILED for this slot's
+                                             * current gen (0 = none). The hard-cut steal reads it: that path recycles
+                                             * the victim at once, which drops any completion still in flight, so it
+                                             * must know whether the current play has already reported. */
     uint32_t* freelist;
     uint32_t  free_count;
     uint32_t  fade_reserve;                 /* physical slots beyond the user pool, kept free so a stolen voice can
@@ -793,6 +797,7 @@ static uint32_t alloc_handle(RtCore* c) {
                                                               * if the app destroyed a voice while it faded) */
     c->push_sound[idx] = 0;                                   /* a fresh slot is not push-fed */
     c->play_seq[idx] = 0;                                     /* no play enqueued for the new gen yet */
+    c->done_seq[idx] = 0;                                     /* ...and none reported */
     return BWA_MK_H(idx, g);
 }
 
@@ -955,7 +960,7 @@ static void drain_events(RtCore* c) {                          /* control thread
                  * this generation", which no real completion can carry. */
                 const uint16_t i2 = BWA_H_IDX(ev->handle);
                 if (ev->seq != 0 && c->inuse[i2] && c->gen[i2] == BWA_H_GEN(ev->handle)
-                    && c->play_seq[i2] == ev->seq) ended_note(c, ev->handle);
+                    && c->play_seq[i2] == ev->seq) { ended_note(c, ev->handle); c->done_seq[i2] = ev->seq; }
             }
             break;
         case EVT_VOICE_LOOPED:
@@ -968,13 +973,11 @@ static void drain_events(RtCore* c) {                          /* control thread
             }
             break;
         case EVT_VOICE_ENDED:    push_sound_release(c, ev->handle);   /* a stolen push source dies here */
-                                 /* NOT reported here. A naturally ending ONESHOT posts DONE as well,
-                                  * and reporting both surfaced it twice — with a handle the caller
-                                  * never held, since bwa_play_oneshot returns no handle. A STEAL
-                                  * posts only ENDED, and a stolen voice is not a completion either:
-                                  * the engine took the slot, the sound did not finish. */
-                                 /* Record BEFORE recycle_handle bumps the generation, so the handle
-                                  * handed to rt_poll_ended is the one the caller still holds. */
+                                 /* NOT reported here: ENDED is the slot-ownership ack, not a
+                                  * completion. A oneshot's handle was never the caller's. A steal's
+                                  * report is the EVT_VOICE_DONE pause_gate posts just ahead of this
+                                  * ENDED, so it was filed while the slot still held the caller's
+                                  * generation; recycle_handle bumps it only now. */
                                  recycle_handle(c, ev->handle); c->stealing[BWA_H_IDX(ev->handle)] = 0; break;
         case EVT_SOUND_RETIRED: {        /* audio dropped all refs: free pcm / close the stream + recycle the slot */
             SoundSlot* s = sound_slot_ctrl(c, ev->handle);
@@ -2112,6 +2115,20 @@ static int pause_gate(RtCore* c, Voice* v, uint16_t idx, uint32_t n, float* pg, 
              * recycles it — the natural-end path does exactly this. Before bwa_group_stop /
              * bwa_stop_all no public call could stop one, so how == 1 on a oneshot was unreachable;
              * the voice-table sweeps reach it, and without this the slot would leak forever. */
+            /* An explicit stop or a steal ends the play as surely as running off the end does, so
+             * it reports through the same completion with the same seq: a caller waiting on
+             * bwa_poll_ended must not have to rebuild "stopped" from an is_playing edge, and a
+             * stolen voice's owner has no other signal at all. Posted HERE, once the fade lands, so
+             * "ended" means silent. Exactly once: the voice is no longer playing, so no later stop
+             * can reach this, and a natural end inside the fade block already cleared playing and
+             * posted its own, so this never runs for it. A oneshot stays unreported, as at a
+             * natural end. For a steal the DONE goes BEFORE the ENDED below: the drain handles them
+             * in ring order, so the DONE still finds the slot in use at the generation the caller
+             * holds, and the ENDED recycles it after. */
+            if (!v->oneshot) {
+                Evt done = { .type = EVT_VOICE_DONE, .seq = v->play_seq, .handle = BWA_MK_H(idx, v->gen) };
+                evt_push_notice(c, &done, &c->done_dropped);
+            }
             if (how == 2 || v->oneshot) {
                 v->active = false;
                 Evt ev = { .type = EVT_VOICE_ENDED, .handle = BWA_MK_H(idx, v->gen) };
@@ -2415,7 +2432,11 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
      * is a real point source, with the panner's own distance attenuation and the listener-relative
      * direction (a walked reflection changes direction, as it must). Delays glide (BWA_ISM_TAU) and
      * gains ramp per sample: motion bends the reflections, never steps them. */
-    const int ism_want = v->ism_on && !dch && c->ism_room.valid && c->ism_ring;
+    /* NOT gated on c->ism_room.valid: a room cleared under an opted-in voice (bwa_scene_clear_room)
+     * must FADE its images like a source walking out of the room, and gating here skipped the whole
+     * block, which cut them mid-sample and stopped the ring, so a later room replayed stale audio.
+     * ism_images returns no image for an invalid room, so the slots below ramp to zero. */
+    const int ism_want = v->ism_on && !dch && c->ism_ring;
     const int ism_on   = ism_want || v->ism_tail;      /* a just-disabled voice ramps its reflections out */
     int   ism_n = 0;
     float ism_gtgt[ISM_IMAGES][BWA_CHANNELS], ism_gstep[ISM_IMAGES][BWA_CHANNELS];
@@ -2424,7 +2445,7 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
     float *iring = NULL; uint32_t imask = 0;
     if (ism_on) {
         IsmImage img[ISM_IMAGES];
-        const int nimg = ism_want ? ism_images(&c->ism_room, v->pos_active, img) : 0;   /* 0 = outside the room */
+        const int nimg = ism_want ? ism_images(&c->ism_room, v->pos_active, img) : 0;   /* 0 = outside the room, or none */
         const float scale = atomic_load_explicit(&c->ism_gain, memory_order_relaxed);
         ism_n = ISM_IMAGES;                                      /* every slot ramps: a dropped image fades out */
         ism_k = 1.f / (BWA_ISM_TAU * (float)c->sample_rate);      /* per-sample delay glide */
@@ -3852,14 +3873,15 @@ bool rt_source_is_playing(RtCore* c, uint32_t h) {
 }
 
 /* Control-thread: drain the handles whose voices have ENDED since the last call, oldest first.
- * Writes at most `cap` of them to `out` and returns how many. The events already existed (the audio
- * thread posts EVT_VOICE_ENDED and drain_events consumes it); this just stops throwing them away, so
+ * Writes at most `cap` of them to `out` and returns how many. The audio thread posts EVT_VOICE_DONE
+ * at a natural end (mix_voice / mix_bed) and when an explicit stop's fade lands (pause_gate), and
+ * drain_events files the ones that still belong to the slot's latest play; this hands them over, so
  * a client can react to completion instead of rebuilding it from is_playing polling.
  *
  * Handles are reported as the caller knew them, so a straight compare against a stored handle works.
  * A plain source's handle stays VALID and re-playing it is normal; only a oneshot's transient handle
- * is recycled, and those are not reported (the caller was never given one). Steals are not reported
- * either: the engine took the slot, the sound did not finish.
+ * is recycled, and those are not reported (the caller was never given one). A STOLEN source reports
+ * too, under the handle the caller held, which the steal has made stale.
  *
  * Fills from the same drain rt_commit runs, so poll after commit. Unpolled events are bounded and
  * drop OLDEST; `dropped_out` (optional) reports the running total so a client can tell "nothing
@@ -4039,7 +4061,15 @@ uint32_t rt_source_create(RtCore* c) {
                 else recycle_handle(c, nh);           /* ring full: undo, fall through to the hard-cut path */
             }
             if (!h) {                                 /* reserve exhausted (steal burst) / ring full: hard-cut + reuse */
+                /* A steal reports through bwa_poll_ended like the faded one does, but this path
+                 * recycles the victim NOW, and the bumped generation drops any completion still in
+                 * flight. So report here, from the control side, unless the drain already filed this
+                 * play's end. Exactly once either way: a completion posted after this is dropped. */
+                const uint16_t vi = (uint16_t)victim;
+                const int unreported = c->play_seq[vi] != 0 && c->done_seq[vi] != c->play_seq[vi];
                 rt_source_destroy(c, vh);
+                const int cut = !(c->inuse[vi] && c->gen[vi] == BWA_H_GEN(vh));   /* the destroy enqueued */
+                if (unreported && cut) ended_note(c, vh);
                 h = alloc_handle(c);
             }
         }
@@ -4918,6 +4948,7 @@ RtCore* rt_create(uint32_t req_voice_cap, uint32_t sound_cap, uint32_t sample_ra
     c->push_sound = (uint32_t*)calloc(voice_cap, sizeof(uint32_t));
     c->retire_park = (uint32_t*)calloc(sound_cap, sizeof(uint32_t));
     c->play_seq  = (uint8_t*)  calloc(voice_cap, sizeof(uint8_t));
+    c->done_seq  = (uint8_t*)  calloc(voice_cap, sizeof(uint8_t));
     c->ended_cap = voice_cap * 2u;   /* two generations of every slot between polls is ample */
     c->ended     = (uint32_t*)  calloc(c->ended_cap, sizeof(uint32_t));
     c->looped_cap = voice_cap * 4u;  /* deeper: a voice ENDS once, but a short region WRAPS repeatedly
@@ -5010,7 +5041,7 @@ RtCore* rt_create(uint32_t req_voice_cap, uint32_t sound_cap, uint32_t sample_ra
     if (!c->voices || !c->occ_handle || !c->occ_val || !c->occ_eq || !c->occ_dir || !c->dir_pub || !c->play_pub || !c->pos_pub || !c->aux ||
         !c->stream_scratch || !c->mix_scr || !c->streams || !c->path_accum || !c->path_pub || !c->path_idx ||
         !c->gen || !c->inuse || !c->priority || !c->group || !c->stealing || !c->push_sound || !c->retire_park ||
-        !c->play_seq || !c->ended || !c->looped || !c->freelist || !c->sounds || !c->sfreelist ||
+        !c->play_seq || !c->done_seq || !c->ended || !c->looped || !c->freelist || !c->sounds || !c->sfreelist ||
         !c->dop_ring || !c->dc_bus || !c->dc_hist || !c->para || !c->ism_ring) {
         rt_destroy(c); return NULL;
     }
@@ -5559,6 +5590,7 @@ void rt_destroy(RtCore* c) {
     free(c->push_sound);
     free(c->retire_park);
     free(c->play_seq);
+    free(c->done_seq);
     free(c->ended);
     free(c->looped);
     free(c->inuse);

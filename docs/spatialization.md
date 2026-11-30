@@ -1055,7 +1055,8 @@ engine has a complete acoustics path with no SDK at all.
 
 The geometry is trivial for a shoebox: mirroring the source across a face flips the
 one coordinate normal to it. `bwa_scene_set_box` or `bwa_scene_set_ism_room` sets the
-shoebox. `bwa_scene_set_ground` replaces it with a single horizontal mirror plane, and
+shoebox. `bwa_scene_set_ground` replaces it with a single horizontal mirror plane,
+`bwa_scene_clear_room` removes it (the images fade out), and
 `bwa_scene_set_pressure_release` inverts the polarity of chosen faces (the underside of a
 water surface). Contracts: [api.md](./api.md) → "Materials and scene geometry". The engine then renders each of the six images as **a point source at its mirrored
 position, through the engine's own listener-relative panner**. A reflection therefore
