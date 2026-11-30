@@ -4,6 +4,8 @@ All notable changes to `com.brainworks.bw_audio`.
 
 ## [Unreleased]
 
+## [0.24.0]
+
 ### Changed: the engine reports explicit stops and steals through `bwa_poll_ended`
 
 - A voice that an explicit stop brings to silence now reports through `bwa_poll_ended`, once,
