@@ -13,7 +13,7 @@
 ##   5 Blind A/B/X    - double-blind over live knobs, with a binomial p-value
 ##   6 Ambisonic bed  - a world-locked 3rd-order field; spin, tilt, renderer, max-rE
 ##   7 Reverb bed     - a shoebox + reverb; REBUILDS the engine on entry/exit
-##   8 Underwater     - the https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md "listener submerges" recipe: dive and the FDN retunes
+##   8 Underwater     - the https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md "listener submerges" recipe: dive and the FDN retunes
 ##                      LIVE, the speed of sound glides, crossing sources muffle, and the
 ##                      pressure-release surface throws the Lloyd's-mirror bounce. Rebuilds
 ##                      like scene 7 (its FDN is load-time), phonon-free.
@@ -291,6 +291,7 @@ func switch_scene(idx: int) -> void:
 	engine.panner = BwaEngine.PAN_DBAP        # the A/B/X scene may have left SPCAP or VBAP on
 	engine.spcap_focus = 0.0                  # ...and the localization scene a dialed SPCAP lobe
 	engine.spcap_density = 0.0
+	engine.dbap_direction_exponent = 1.0      # ...or a sharpened DBAP
 	engine.spread_mode = BwaEngine.SPREAD_LOBE
 	engine.decorrelation = false
 	bed.stop()

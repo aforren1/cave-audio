@@ -261,12 +261,13 @@ call lives as a method on whichever class owns the handle it operates on.
 listener and tracker wiring, the asset cache, master gain/pause and mix groups, the reverb
 configuration (Steam bed *or* FDN), materials and scene geometry, the clock, the
 diagnostics readbacks, and the live A/B knobs (panner, dual-band and its CAP, SPCAP focus
-and density, spread mode, decorrelation, near-spread, hole spread, speed of sound, max-rE
+and density, DBAP's direction exponent, spread mode, decorrelation, near-spread, hole spread, speed of sound, max-rE
 and its band split, bed renderer, tracked room EQ, tracked directivity, tracked alignment,
 master gain, limiter). Those are exported properties that also apply live, so the inspector
 *is* the A/B tool. `apply_setup(SETUP_SEATED)` or `apply_setup(SETUP_ROAMING)` sets them all
 from one engine preset; `get_setup_tuning()` returns a preset as a Dictionary without applying
-it, and `get_live_tuning()` reads back what the engine runs.
+it, and `get_live_tuning()` reads back what the engine runs. `dbap_direction_exponent` is the one
+knob outside the presets: 1 is DBAP as it always was, 4 is the value under trial against SPCAP.
 
 **`BwaSource : Node3D`** (abstract) - everything a spatial voice can do regardless of where
 its audio comes from: gain, priority, group, fades, pause, spread/extent/size, Doppler, air
@@ -406,6 +407,27 @@ engine unsigned, so a negative does not fail. It becomes an enormous positive: -
 1.8e19, about twelve million years of dsp clock, which schedules a start for never and leaves a
 voice that reads as playing and stays silent. All of them refuse a negative with a warning.
 
+### Onsets: the 5 ms envelope and verbatim playback
+
+Every play fades in over a fixed 5 ms raised cosine from its start sample. The shape is the same
+at any block size and wherever a `play_at` start falls in its block, so every onset is the same
+samples. `set_onset_ramp(false)` turns it off for verbatim playback: the asset's samples exactly,
+from the start sample. Use that for a stimulus with its own designed onset or for a sync probe.
+An asset that does not begin at zero clicks with it off, so leave it on for content. Only the
+onset changes. Stop, pause, seek and fades still ramp.
+
+The first block uses the position committed before the play. Pair verbatim playback with
+`set_channel(n)`, or `play_at` a few blocks ahead. It is a method for the same reason
+`set_channel` is, survives a play, and is replayed if the source is re-created.
+
+`BwaBed` takes the same envelope on every channel before the decode, so the whole field fades in
+together, and has the same `set_onset_ramp`.
+
+The new onset never clicks, but a play on a source that is still sounding cuts the old sound at
+the block boundary with no fade-out, and that does. To re-trigger cleanly, alternate between two
+sources. A `stop()` and a play a frame later also works, as long as they reach the engine in
+different audio blocks: in the same block they are just a play.
+
 ### Ends and loop boundaries are events
 
 `finished` and `looped` come from the engine's own event rings, not from watching a playing
@@ -500,7 +522,7 @@ print(BwaSource.get_preset(BwaSource.KIND_AMBIENCE))   # static: no engine neede
 
 The kinds are `KIND_DEFAULT`, `KIND_PROP`, `KIND_VOICE`, `KIND_AMBIENCE`, and `KIND_UI`. They
 name what a source **is**. Nothing in the table is measured: a kind differs from the default
-only where [docs/api.md](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md) argues the case, and every other field sits at the
+only where [docs/api.md](https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md) argues the case, and every other field sits at the
 engine default.
 
 Position, orientation, and playback state are deliberately **out**. Position and orientation
@@ -517,7 +539,7 @@ what the engine is rendering.
 value does rather than just naming it. The short version: **Binaural** is the direct
 headphone render (the default, and what you want at a desk), **CaveSim** auditions the
 speaker array over those same headphones, **Cave** drives the rig and nothing else. On a
-machine with no rig, Cave is correctly, deliberately silent. [docs/api.md](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md)
+machine with no rig, Cave is correctly, deliberately silent. [docs/api.md](https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md)
 has the full "pick by question, not habit" table.
 
 Whatever you pick, `get_audio_backend()` reports what actually happened, decode included:

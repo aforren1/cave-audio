@@ -64,6 +64,8 @@ class Localization extends Base:
 	var panner := BwaEngine.PAN_DBAP
 	var focus := 0.0
 	var density := 0.0
+	## DBAP's direction exponent: 1 is the engine default, 4 the sharper lobe under trial.
+	var dbap_p := 1.0
 	var _focus_def := 0.0   ## cached at enter(): the derivation is O(N^2), the layout is not live
 	var _t := 0.0
 	var _fly_t := 0.0
@@ -87,6 +89,7 @@ class Localization extends Base:
 		app.engine.panner = panner
 		app.engine.spcap_focus = focus
 		app.engine.spcap_density = density
+		app.engine.dbap_direction_exponent = dbap_p
 		_focus_def = app.engine.get_spcap_focus_default()
 
 	func key(code: int) -> void:
@@ -178,8 +181,8 @@ class Localization extends Base:
 				"set": func(v: float) -> void:
 					spread = v
 					app.source.spread = v},
-			{"kind": "option", "label": "panner", "items": ["DBAP (moving)", "SPCAP (fixed)",
-					"VBAP (fixed)"],
+			{"kind": "option", "label": "panner", "items": ["DBAP (default)", "SPCAP",
+					"VBAP (sharpest)"],
 				"get": func() -> int: return panner,
 				"set": func(i: int) -> void:
 					panner = i
@@ -198,6 +201,13 @@ class Localization extends Base:
 				"set": func(v: float) -> void:
 					density = v
 					app.engine.spcap_density = v},
+			# DBAP only. 1 = the default cardioid; 2 and 4 narrow the lobe toward the source.
+			{"kind": "slider", "label": "DBAP direction exponent (1 = default)", "min": 1.0,
+				"max": 8.0, "step": 0.5,
+				"get": func() -> float: return dbap_p,
+				"set": func(v: float) -> void:
+					dbap_p = v
+					app.engine.dbap_direction_exponent = v},
 		]
 
 
@@ -949,7 +959,7 @@ class ReverbBed extends Base:
 
 
 ## ============================ 8. Underwater (medium boundary) ============================
-## The https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md "listener submerges" recipe, live and phonon-free. SPACE dives: a source across
+## The https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md "listener submerges" recipe, live and phonon-free. SPACE dives: a source across
 ## the surface gets the interface loss + the water's transmission EQ (manual occlusion) and
 ## goes diffuse (spread), the FDN retunes LIVE (the tail keeps ringing, only its slope
 ## changes) and the speed of sound glides to the medium's — Doppler is what makes that
