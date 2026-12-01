@@ -1,0 +1,19 @@
+bw_audio for Unreal Engine 0.24.0
+commit 4a388da491988fd37d75e1487b6ca587dfd607fc
+engine 0.24.0 (bw_audio.dll, Windows x64, with Steam Audio linked statically inside it)
+
+Install: copy BwAudio/ and BwAudioNDisplay/ into your project's Plugins folder and build the
+project. Both plugins are source: Unreal compiles them with the project, so the project needs
+a C++ target and Visual Studio. BwAudio is on as soon as it is there. BwAudioNDisplay is off
+until you enable it (Edit > Plugins, or the Plugins list of the .uproject). Enable it in an
+nDisplay project only: it turns nDisplay on. BwAudio/README.md is the manual.
+
+Built and tested against Unreal Engine 5.8 on Windows x64. No other engine version and no other
+platform has been tried.
+
+Licensed GPLv3 (see LICENSE). bw_audio.dll links the ASIO SDK under its GPLv3 option.
+Internal use is not affected. Do NOT distribute an Unreal application that contains this
+DLL: GPLv3 requires the complete application to be offered under GPLv3, and the Unreal
+Engine EULA does not permit that for the engine. BwAudio/README.md, "Install", has the note.
+Complete corresponding source: https://github.com/aforren1/cave-audio at the commit above,
+plus the ASIO SDK and Steam Audio source zips on the same release.

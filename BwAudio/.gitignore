@@ -1,0 +1,9 @@
+# UnrealBuildTool writes its output beside the plugin's sources. Ignore that, and keep the native
+# engine: bw_audio.dll and bw_audio.lib are part of the plugin, and it does not build without them.
+/Intermediate/
+!/Binaries/
+/Binaries/*
+!/Binaries/ThirdParty/
+!/Binaries/ThirdParty/**
+!/Source/ThirdParty/BwAudioLibrary/Win64/
+!/Source/ThirdParty/BwAudioLibrary/Win64/bw_audio.lib

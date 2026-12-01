@@ -1,0 +1,3 @@
+# UnrealBuildTool writes its output beside the plugin's sources.
+/Binaries/
+/Intermediate/
