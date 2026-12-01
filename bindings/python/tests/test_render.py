@@ -47,7 +47,7 @@ def _render_golden_scenario():
 
         # The manual sink cannot observe a dropout, and must say so rather than report a clean
         # bill. This is the offline blind spot the counters exist to be honest about.
-        assert e.health is None
+        assert e.health.measured is False
 
         total = float(energy.sum())
         neg_x = float(energy[spk[:, 0] < -0.5].sum())

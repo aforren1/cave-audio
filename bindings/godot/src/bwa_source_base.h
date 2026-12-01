@@ -92,6 +92,16 @@ public:
 	void set_channel(int channel);
 	int get_channel() const { return channel; }
 
+	/* --- onset envelope ---
+	 * On (the default): every play fades in over a fixed 5 ms raised cosine from its start sample,
+	 * the same at any block size or start offset. Off: verbatim playback, the asset's samples exactly
+	 * from the start sample, so an asset that does not begin at zero clicks. Onset only: stop, pause,
+	 * seek and fades still ramp. The first block uses the position committed before the play: pair
+	 * verbatim playback with set_channel, or play_at a few blocks ahead. Methods, not a property, for
+	 * set_channel's reason; survives a play and is replayed if the source is re-created. */
+	void set_onset_ramp(bool on);
+	bool get_onset_ramp() const { return onset_ramp; }
+
 	/* --- extent --- */
 	void set_spread(float amount);
 	float get_spread() const { return spread; }
@@ -208,6 +218,7 @@ private:
 	bool paused = false;
 
 	int channel = CHANNEL_AUTO; /* direct output-channel route; see set_channel */
+	bool onset_ramp = true; /* the 5 ms onset envelope; see set_onset_ramp */
 	float spread = 0.0f;
 	Vector2 extent = Vector2(0.0f, 0.0f);
 	float size_m = 0.0f;

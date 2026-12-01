@@ -120,6 +120,24 @@ static int write_bed_sine_wav(const char* path, int nch, const float* amp, doubl
     free(buf); drwav_uninit(&wav);
     return wrote == frames;
 }
+/* Noise with every other sample tiny (about 1e-7 of the rest): a one-pole at a = 1 computed as
+ * y + (s - y) rounds a tiny s after a large y to 0, so this tells an exact pass-through from one. */
+static int write_spiky_noise_wav(const char* path, uint32_t frames) {
+    drwav_data_format fmt = { drwav_container_riff, DR_WAVE_FORMAT_IEEE_FLOAT, 1, RATE, 32 };
+    drwav wav;
+    if (!drwav_init_file_write(&wav, path, &fmt, NULL)) return 0;
+    float* buf = (float*)malloc((size_t)frames * sizeof(float));
+    if (!buf) { drwav_uninit(&wav); return 0; }
+    uint32_t r = 12345u;
+    for (uint32_t i = 0; i < frames; ++i) {
+        r = r * 1664525u + 1013904223u;
+        const float u = (float)(r >> 8) / 16777216.f * 2.f - 1.f;
+        buf[i] = (i & 1u) ? 0.5f * u : 1e-7f * u;
+    }
+    drwav_uint64 wrote = drwav_write_pcm_frames(&wav, frames, buf);
+    free(buf); drwav_uninit(&wav);
+    return wrote == frames;
+}
 /* imported decoder `d` (channel set `set` at `order`) routes the W channel (ACN 0) to speaker `spk`
  * only: HF, and LF when lf_spk >= 0 */
 static void imp_route_w(BedDecoder* d, int set, int order, int spk, int lf_spk, float xover_hz) {
@@ -153,6 +171,14 @@ static void splitter_resp(double fc, double f, double* lp2, double* hp2) {
 }
 static double chan_sumsq(int ch) {
     double e = 0; for (int i = 0; i < N; ++i) { const double v = bus[(size_t)ch * N + i]; e += v * v; } return e;
+}
+
+/* pathing tap for the onset replay-reset check: the peak |sample| over every accumulator channel and
+ * every sample (test_path_tap keeps only each channel's last sample, which a decaying tail can miss) */
+static float g_onset_path_peak;
+static void onset_path_tap(void* ud, float* bus, uint32_t n, const float* lp, const float* lq, const float* ambi, uint32_t ambi_ch) {
+    (void)ud; (void)bus; (void)lp; (void)lq;
+    for (size_t i = 0; i < (size_t)ambi_ch * n; ++i) g_onset_path_peak = fmaxf(g_onset_path_peak, fabsf(ambi[i]));
 }
 
 int main(void) {
@@ -499,6 +525,68 @@ int main(void) {
             } else CHECK(0, "write 100 Hz sine");
             rt_destroy(cg);
             remove("bwa_rt_sine100.wav");
+        }
+    }
+
+    /* static room_eq on the INTERNAL TRACKER path: the tracker overwrites p_active each block without
+     * passing through commit, so the bypass must judge the pose the block renders with, not a
+     * committed one. (a) tracked far while a seated pose is committed every block: bypassed on the
+     * 94th far block, engaged again on the 94th seated one. (b) pose prediction: the decision uses
+     * the PREDICTED position, so a steady walk flips when the rendered pose crosses 0.25 m, well
+     * before the raw tracker sample does. */
+    {
+        RtCore* cs = rt_create(8, 4, RATE, CH);
+        CHECK(cs != NULL, "rt_create (static room_eq, tracker)");
+        if (cs) {
+            static Layout S; layout_default(&S);
+            for (int k = 0; k < CH; ++k) {
+                S.speakers[k].room_eq_count = 1;
+                S.speakers[k].room_eq[0].fc = 100.f; S.speakers[k].room_eq[0].gain_db = -12.f; S.speakers[k].room_eq[0].q = 2.f;
+            }
+            CHECK(rt_set_layout(cs, &S), "rt_set_layout (static room_eq)");
+            static PoseSlot slot;                            /* single writer (this thread) */
+            memset(&slot, 0, sizeof slot);
+            rt_set_tracker(cs, &slot);
+            const float q[4] = { 0, 0, 0, 1 };
+            const float seat[3] = { S.ref[0], S.ref[1], S.ref[2] }, far[3] = { S.ref[0], S.ref[1], S.ref[2] + 1.f };
+            bwa_timestamp ts = { 0, 0 };
+            uint32_t byp = 0; uint64_t cnt = 0;
+            int on_at = -1, off_at = -1;
+            for (int b = 0; b < 300; ++b) {
+                rt_set_listener(cs, seat, q); rt_commit(cs); /* a pushed seat the tracker must override */
+                pose_write(&slot, b < 150 ? far : seat, q);
+                rt_render(cs, bus, N, &ts);
+                rt_room_eq_state(cs, &byp, &cnt);
+                if (byp && on_at < 0) on_at = b;
+                if (!byp && on_at >= 0 && off_at < 0) off_at = b;
+            }
+            printf("static room_eq (tracker): bypassed at block %d, engaged at %d, %llu bypass(es)\n",
+                   on_at, off_at, (unsigned long long)cnt);
+            CHECK(on_at == 93 && off_at == 150 + 93 && cnt == 1, "static room_eq: the tracked pose bypasses and re-engages after the hold");
+
+            /* (b) a 0.1 m/s walk along x from the seat, 200 ms lead: the rendered pose runs 2 cm ahead */
+            CHECK(rt_set_layout(cs, &S), "rt_set_layout (static room_eq, prediction)");
+            rt_set_pose_prediction(cs, 0.2f);
+            int cross_r = -1, cross_raw = -1, flip = -1;
+            for (int b = 0; b < 800 && flip < 0; ++b) {
+                const double t = (double)b * N / RATE;
+                const float p[3] = { seat[0] + (float)(0.1 * t), seat[1], seat[2] };
+                pose_write_t(&slot, p, q, (uint64_t)(t * 1e9) + 1000000ull);
+                rt_render(cs, bus, N, &ts);
+                float rp[3], rq[4];
+                rt_read_pose(cs, rp, rq);
+                if (cross_r < 0 && rp[0] - seat[0] > BWA_ROOM_EQ_BYPASS_M) cross_r = b;
+                if (cross_raw < 0 && p[0] - seat[0] > BWA_ROOM_EQ_BYPASS_M) cross_raw = b;
+                rt_room_eq_state(cs, &byp, NULL);
+                if (byp) flip = b;
+            }
+            printf("static room_eq (prediction): rendered pose crossed at block %d, raw at %d, bypassed at %d\n",
+                   cross_r, cross_raw, flip);
+            CHECK(cross_r >= 0 && flip == cross_r + 93 && cross_raw - cross_r > 20,
+                  "static room_eq: judged on the predicted pose the block renders");
+            rt_set_pose_prediction(cs, 0.f);
+            rt_set_tracker(cs, NULL);
+            rt_destroy(cs);
         }
     }
 
@@ -1109,6 +1197,107 @@ int main(void) {
             CHECK(back < 1e-3, "focus <= 0 reverts to the geometry-derived default");
             rt_source_destroy(cf, hf); rt_commit(cf);
             rt_destroy(cf);
+        }
+    }
+
+    /* DBAP direction exponent (rt_set_dbap_direction_exponent). Three pins:
+     * (1) p = 1 is bit-identical to never setting it: a scene with spread, an extra listener and a
+     *     moving source renders the same bus, sample for sample, on a core that set 1 (and on one
+     *     that went to 4 and back to 1, once the ramp block has passed);
+     * (2) p = 4 takes the energy off the speakers behind a near-wall listener, through the real
+     *     voice solve, and it takes LIVE on a static voice with no move and no commit (pan_gen);
+     * (3) the setter's sanitizing: NaN and Inf are dropped, <= 0 reverts to 1, the top clamps to 64.
+     * What a single-threaded test cannot catch: rt_render loading the exponent BEFORE it acquires
+     * pan_gen. That bites only when the setter runs between the two loads on another thread, so
+     * the ordering comment in rt_render is the guard (CLAUDE.md, "Publish-then-flag"). */
+    {
+        static float b0[CH * N], b1[CH * N], b2[CH * N];
+        RtCore* cd[3] = { rt_create(8, 4, RATE, CH), rt_create(8, 4, RATE, CH), rt_create(8, 4, RATE, CH) };
+        CHECK(cd[0] && cd[1] && cd[2], "rt_create (dbap exponent parity)");
+        if (cd[0] && cd[1] && cd[2]) {
+            uint32_t hv[3][2];
+            for (int j = 0; j < 3; ++j) {
+                rt_set_limiter(cd[j], 0);
+                const uint32_t sn = rt_load_sound(cd[j], WAV, err, sizeof err);
+                hv[j][0] = rt_source_create(cd[j]); hv[j][1] = rt_source_create(cd[j]);
+                rt_source_set_spread(cd[j], hv[j][1], 0.4f);
+                rt_source_set_pos(cd[j], hv[j][0], 0.7f, 1.2f, 1.1f);
+                rt_source_set_pos(cd[j], hv[j][1], -1.0f, 2.0f, -0.4f);
+                const float ex[3] = { 0.5f, 1.5f, -0.5f };
+                rt_set_extra_listeners(cd[j], ex, 1);
+                rt_source_play(cd[j], hv[j][0], sn, true); rt_source_play(cd[j], hv[j][1], sn, true);
+                rt_commit(cd[j]);
+            }
+            rt_set_dbap_direction_exponent(cd[1], 1.f);
+            int same = 1, same_back = 1;
+            bwa_timestamp tsd = { 0, 0 };
+            for (int b = 0; b < 12; ++b) {
+                if (b == 3) rt_set_dbap_direction_exponent(cd[2], 4.f);
+                if (b == 6) rt_set_dbap_direction_exponent(cd[2], 1.f);
+                for (int j = 0; j < 3; ++j) {   /* the moving source re-solves every block */
+                    rt_source_set_pos(cd[j], hv[j][0], 0.7f - 0.1f * (float)b, 1.2f, 1.1f);
+                    rt_commit(cd[j]);
+                }
+                tsd.sample_pos = (uint64_t)b * N;
+                rt_render(cd[0], b0, N, &tsd); rt_render(cd[1], b1, N, &tsd); rt_render(cd[2], b2, N, &tsd);
+                if (memcmp(b0, b1, sizeof b0) != 0) same = 0;
+                if (b >= 7 && memcmp(b0, b2, sizeof b0) != 0) same_back = 0;
+            }
+            CHECK(same, "dbap exponent: p = 1 renders bit-identical to never setting it");
+            CHECK(same_back, "dbap exponent: back to 1 after 4, the render is bit-identical again once the ramp lands");
+        }
+        for (int j = 0; j < 3; ++j) if (cd[j]) rt_destroy(cd[j]);
+
+        RtCore* cw = rt_create(8, 4, RATE, CH);
+        CHECK(cw != NULL, "rt_create (dbap exponent near wall)");
+        if (cw) {
+            rt_set_limiter(cw, 0);
+            /* the listener 0.3 m from the +z wall, facing a source 3 m out past the far (-z) wall.
+             * "Behind" = the speakers on the listener's side of the plane through it, normal to the
+             * source bearing: those are the ones a soft cardioid leaks onto. */
+            const float lis[3] = { 0.f, 1.5f, 1.2f }, q[4] = { 0, 0, 0, 1 }, src[3] = { 0.f, 1.5f, -4.5f };
+            rt_set_listener(cw, lis, q);
+            const uint32_t sw = rt_load_sound(cw, WAV, err, sizeof err);
+            const uint32_t hw = rt_source_create(cw);
+            rt_source_set_pos(cw, hw, src[0], src[1], src[2]);
+            rt_source_play(cw, hw, sw, true);
+            rt_commit(cw);
+            #define BEHIND_FRAC(out) do { double eb = 0, et = 0; \
+                for (int s = 0; s < CH; ++s) { \
+                    const float* sp = LD.speakers[s].pos; \
+                    const double dot = (sp[0]-lis[0])*(src[0]-lis[0]) + (sp[1]-lis[1])*(src[1]-lis[1]) + (sp[2]-lis[2])*(src[2]-lis[2]); \
+                    double e = 0; for (int i = 0; i < N; ++i) e += (double)bus[(size_t)s*N+i] * bus[(size_t)s*N+i]; \
+                    et += e; if (dot < 0) eb += e; } \
+                (out) = et > 0 ? eb / et : -1.0; } while (0)
+            render2(cw); render2(cw);
+            double f1; BEHIND_FRAC(f1);
+            rt_set_dbap_direction_exponent(cw, 4.f);         /* the ONLY call: no move, no commit */
+            render2(cw); render2(cw);
+            double f4; BEHIND_FRAC(f4);
+            rt_set_dbap_direction_exponent(cw, 0.f);         /* <= 0: back to the cardioid */
+            render2(cw); render2(cw);
+            double fb; BEHIND_FRAC(fb);
+            #undef BEHIND_FRAC
+            char msg[200];
+            snprintf(msg, sizeof msg, "dbap exponent: p = 4 takes the energy off the speakers behind a near-wall listener, live "
+                     "(behind share %.2f dB at p = 1, %.2f dB at p = 4, %.2f dB back at the default)",
+                     10.0 * log10(f1), 10.0 * log10(f4), 10.0 * log10(fb));
+            CHECK(f1 > 0.0 && f4 > 0.0 && 10.0 * log10(f1 / f4) > 6.0 && fabs(fb - f1) < 1e-9 * f1, msg);
+
+            /* the setter's own sanitizing, read back */
+            rt_set_dbap_direction_exponent(cw, 4.f);
+            rt_set_dbap_direction_exponent(cw, NAN);
+            const float pn = rt_get_dbap_direction_exponent(cw);
+            rt_set_dbap_direction_exponent(cw, INFINITY);
+            const float pi_ = rt_get_dbap_direction_exponent(cw);
+            rt_set_dbap_direction_exponent(cw, 3.0e38f);
+            const float pbig = rt_get_dbap_direction_exponent(cw);
+            rt_set_dbap_direction_exponent(cw, -2.f);
+            const float pneg = rt_get_dbap_direction_exponent(cw);
+            snprintf(msg, sizeof msg, "dbap exponent: NaN and Inf are dropped, 3e38 clamps to 64, <= 0 reverts to 1 "
+                     "(after NaN %g, after Inf %g, 3e38 -> %g, -2 -> %g)", pn, pi_, pbig, pneg);
+            CHECK(pn == 4.f && pi_ == 4.f && pbig == 64.f && pneg == 1.f, msg);
+            rt_destroy(cw);
         }
     }
 
@@ -1937,9 +2126,13 @@ int main(void) {
             } else CHECK(0, "write 8k sine wav");
 
             /* Doppler delay: a static source's signal arrives delayed by distance/c. At 3.43 m that's
-             * 480 samples (343 m/s, 48 kHz); an impulse peaks there with Doppler on, at ~0 with it off. */
+             * 480 samples (343 m/s, 48 kHz); an impulse peaks that far after its own frame with Doppler
+             * on, and on its own frame with it off. */
             const char* IW = "bwa_rt_impulse.wav";
-            if (write_impulse_wav(IW, 16 * N)) {
+            /* The impulse sits at frame IMP0, past the 5 ms onset envelope, which zeroes frame 0 of
+             * every play: at frame 0 it would never be heard at all. */
+            enum { IMP0 = 300 };
+            if (write_impulse_at_wav(IW, IMP0, 16 * N)) {
                 uint32_t si = rt_load_sound(cp, IW, err, sizeof err);
                 float cap[4 * N];
                 uint32_t hoff = rt_source_create(cp);
@@ -1957,8 +2150,8 @@ int main(void) {
                 rt_commit(cp);
                 render_capture_mono(cp, cap, 4);
                 int peak_on = argmax_abs(cap, 4 * N);
-                CHECK(peak_off < 4, "no Doppler -> impulse arrives immediately");
-                CHECK(peak_on >= 476 && peak_on <= 484, "Doppler -> impulse delayed by distance/c (~480 samples)");
+                CHECK(peak_off >= IMP0 && peak_off < IMP0 + 4, "no Doppler -> impulse arrives immediately");
+                CHECK(peak_on >= IMP0 + 476 && peak_on <= IMP0 + 484, "Doppler -> impulse delayed by distance/c (~480 samples)");
                 rt_source_destroy(cp, hon); rt_commit(cp);
                 remove(IW);
             } else CHECK(0, "write impulse wav");
@@ -2015,7 +2208,8 @@ int main(void) {
         CHECK(cs != NULL, "rt_create (speed of sound)");
         if (cs) {
             const char* IW2 = "bwa_rt_imp_sos.wav";
-            if (write_impulse_wav(IW2, 16 * N)) {
+            enum { IMP0S = 300 };                            /* past the onset envelope, as above */
+            if (write_impulse_at_wav(IW2, IMP0S, 16 * N)) {
                 uint32_t si2 = rt_load_sound(cs, IW2, err, sizeof err);
                 static float scap[8 * N];
                 rt_set_speed_of_sound(cs, 1480.f);           /* underwater */
@@ -2027,7 +2221,7 @@ int main(void) {
                 render_capture_mono(cs, scap, 4);
                 int peak_w = argmax_abs(scap, 4 * N);
                 printf("sos: underwater arrival %d samples (want ~111)\n", peak_w);
-                CHECK(peak_w >= 105 && peak_w <= 118, "c = 1480 -> the propagation delay shrinks 4.3x");
+                CHECK(peak_w >= IMP0S + 105 && peak_w <= IMP0S + 118, "c = 1480 -> the propagation delay shrinks 4.3x");
                 rt_source_destroy(cs, hw); rt_commit(cs);
 
                 rt_set_speed_of_sound(cs, 171.5f);           /* half air speed: slow-motion */
@@ -2039,7 +2233,7 @@ int main(void) {
                 render_capture_mono(cs, scap, 8);
                 int peak_s = argmax_abs(scap, 8 * N);
                 printf("sos: slow-motion arrival %d samples (want ~960)\n", peak_s);
-                CHECK(peak_s >= 950 && peak_s <= 972, "c = 171.5 -> the propagation delay doubles");
+                CHECK(peak_s >= IMP0S + 950 && peak_s <= IMP0S + 972, "c = 171.5 -> the propagation delay doubles");
                 rt_source_destroy(cs, hs); rt_commit(cs);
                 remove(IW2);
             } else CHECK(0, "write impulse wav (sos)");
@@ -2437,6 +2631,760 @@ int main(void) {
                   "direct channel: AUTO restores the spatial solve (position was remembered)");
             rt_destroy(cd);
         }
+    }
+
+    /* ONSET ENVELOPE (every play's 5 ms raised cosine) and its opt-out (rt_source_set_onset_ramp).
+     * A constant-1.0 asset routed dry to one channel makes each output sample exactly the onset
+     * gain, so the envelope reads off the bus directly. The reference is computed HERE in double
+     * from the formula, not read from the engine's table, so a wrong table cannot agree with itself.
+     * Run at two block sizes and three start offsets each: the envelope must be the same samples
+     * whatever the block size and wherever the start falls in its block (the old onset was a linear
+     * ramp from the start to the block end, so it failed both). Timestamps advance, so play_at
+     * offsets land where they say (block_start comes from sample_pos). */
+    {
+        static float ob[CH * 512];                       /* one block, either size */
+        static float ot[2 * 512];                        /* two consecutive blocks of one channel */
+        const uint32_t OL = (uint32_t)lround(0.005 * RATE);   /* 240 at 48 kHz */
+        #define ONSET_ENV(k) ((k) >= OL ? 1.0 : 0.5 - 0.5 * cos(3.14159265358979323846 * (double)(k) / (double)OL))
+        const char* ZWAV = "bwa_rt_fzero.wav";
+        CHECK(write_const_wav(ZWAV, 0.0f, 8 * N), "write zero wav (onset)");
+        const uint32_t sizes[2] = { 256u, 512u };
+        char msg[200];
+        for (int si = 0; si < 2; ++si) {
+            const uint32_t nb = sizes[si];
+            RtCore* oc = rt_create(8, 4, RATE, CH);
+            CHECK(oc != NULL, "rt_create (onset)");
+            if (!oc) continue;
+            rt_set_limiter(oc, 0);                       /* a constant 1.0 would otherwise be pulled down */
+            const uint32_t one = rt_load_sound(oc, WAV, err, sizeof err);
+            const uint32_t zero = rt_load_sound(oc, ZWAV, err, sizeof err);
+            const uint32_t h = rt_source_create(oc);
+            rt_source_set_channel(oc, h, 3);
+            uint64_t pos = 0;
+            /* render one block and append channel `ch` to ot at block index b */
+            #define ONSET_BLOCK(ch, b) do { bwa_timestamp tso = { pos, 0 }; rt_render(oc, ob, nb, &tso); pos += nb; \
+                                            memcpy(ot + (size_t)(b) * nb, ob + (size_t)(ch) * nb, nb * sizeof(float)); } while (0)
+            const uint32_t offs[3] = { 0u, nb / 2u, nb - 1u };
+
+            /* default ON: 0 before the start, the raised cosine from it, exactly 1 from k = L */
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t off = offs[k];
+                rt_source_play_at(oc, h, one, true, pos + off); rt_commit(oc);
+                ONSET_BLOCK(3, 0); ONSET_BLOCK(3, 1);
+                double worst = 0.0; int before_ok = 1;
+                for (uint32_t i = 0; i < 2 * nb; ++i) {
+                    if (i < off) { if (ot[i] != 0.f) before_ok = 0; continue; }
+                    const double d = fabs((double)ot[i] - ONSET_ENV(i - off));
+                    if (d > worst) worst = d;
+                }
+                snprintf(msg, sizeof msg, "onset ramp: block %u offset %u follows the 5 ms raised cosine (worst %.2g, first %.3g, at L %.7f)",
+                         nb, off, worst, ot[off], ot[off + OL]);
+                CHECK(before_ok && worst < 1e-6 && ot[off] == 0.f && ot[off + OL] == 1.f, msg);
+            }
+            /* a start two blocks out: skipped blocks are silent and the envelope still starts at k = 0 */
+            {
+                rt_source_play_at(oc, h, one, true, pos + 2 * nb + 37); rt_commit(oc);
+                float pk = 0.f;
+                for (int b = 0; b < 2; ++b) { ONSET_BLOCK(3, 0); for (uint32_t i = 0; i < nb; ++i) pk = fmaxf(pk, fabsf(ot[i])); }
+                ONSET_BLOCK(3, 0); ONSET_BLOCK(3, 1);
+                CHECK(pk == 0.f && ot[37] == 0.f && fabs(ot[37 + 100] - ONSET_ENV(100)) < 1e-6,
+                      "onset ramp: a start two blocks ahead is silent until its block, then starts the envelope");
+            }
+            /* only the onset changed: a stop still ramps out linearly across its block */
+            rt_source_stop(oc, h); rt_commit(oc);
+            ONSET_BLOCK(3, 0);
+            snprintf(msg, sizeof msg, "onset ramp: a stop still ramps out over a block (first %.3f mid %.3f last %.4f)",
+                     ot[0], ot[nb / 2], ot[nb - 1]);
+            CHECK(ot[0] > 0.99f && fabsf(ot[nb / 2] - 0.5f) < 0.01f && fabsf(ot[nb - 1]) < 0.01f, msg);
+
+            /* OFF: the asset verbatim from the start sample. Every trial is a REPLAY of the same
+             * source, so passing all three after one call is the "sticky across plays" pin. */
+            rt_source_set_onset_ramp(oc, h, false);
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t off = offs[k];
+                rt_source_play_at(oc, h, one, true, pos + off); rt_commit(oc);
+                ONSET_BLOCK(3, 0); ONSET_BLOCK(3, 1);
+                int ok = 1;
+                for (uint32_t i = 0; i < 2 * nb; ++i) if (ot[i] != (i < off ? 0.f : 1.f)) ok = 0;
+                snprintf(msg, sizeof msg, "onset ramp off: block %u offset %u is verbatim from the start sample (start %.3f)",
+                         nb, off, ot[off]);
+                CHECK(ok, msg);
+            }
+            /* toggled after the play, before its first block renders: applies to that play (both ways) */
+            rt_source_play_at(oc, h, one, true, pos + 11);
+            rt_source_set_onset_ramp(oc, h, true);
+            rt_commit(oc);
+            ONSET_BLOCK(3, 0);
+            CHECK(ot[11] == 0.f && fabs(ot[11 + 100] - ONSET_ENV(100)) < 1e-6,
+                  "onset ramp: turned on after the play but before its first block, the play still ramps");
+            rt_source_set_onset_ramp(oc, h, true);        /* ON going in, so the OFF below must take */
+            rt_source_play_at(oc, h, one, true, pos + 11);
+            rt_source_set_onset_ramp(oc, h, false);
+            rt_commit(oc);
+            ONSET_BLOCK(3, 0);
+            CHECK(ot[10] == 0.f && ot[11] == 1.f,
+                  "onset ramp: turned off after the play but before its first block, the play is verbatim");
+
+            /* GATE-CLOSED first block (opt-out still OFF here). CMD_PLAY opens the pause gate, so a
+             * scheduled start cancelled before it begins, or a play paused in the same frame, would
+             * mix its first block with the gate closing 1 -> 0; with the gains at target and no
+             * envelope that is a full-level onset. Such a play never sounds at all: the peak is
+             * EXACTLY 0. Run under both settings. */
+            for (int on = 0; on < 2; ++on) {
+                rt_source_set_onset_ramp(oc, h, on != 0);
+                float pk = 0.f;
+                rt_source_play_at(oc, h, one, true, pos + nb + 100);   /* starts in the NEXT block */
+                rt_source_stop(oc, h);                                 /* ...cancelled before it */
+                rt_commit(oc);
+                for (int b = 0; b < 3; ++b) { ONSET_BLOCK(3, 0); for (uint32_t i = 0; i < nb; ++i) pk = fmaxf(pk, fabsf(ot[i])); }
+                snprintf(msg, sizeof msg, "onset ramp %s: a scheduled start stopped before it begins never sounds (peak %.3f, block %u)",
+                         on ? "on" : "off", pk, nb);
+                CHECK(pk == 0.f && !rt_source_is_playing(oc, h), msg);
+                pk = 0.f;
+                rt_source_play_at(oc, h, one, true, pos + 50);
+                rt_source_set_paused(oc, h, true);                     /* paused in the same frame */
+                rt_commit(oc);
+                for (int b = 0; b < 2; ++b) { ONSET_BLOCK(3, 0); for (uint32_t i = 0; i < nb; ++i) pk = fmaxf(pk, fabsf(ot[i])); }
+                snprintf(msg, sizeof msg, "onset ramp %s: a play paused in the same frame stays silent (peak %.3f, block %u)",
+                         on ? "on" : "off", pk, nb);
+                CHECK(pk == 0.f && rt_source_get_position(oc, h) == 0, msg);
+                /* un-pause: the gate ramps in over the block, and the envelope runs with it EVEN
+                 * WITH THE OPT-OUT, because this first mixed block does not have the gate open */
+                rt_source_set_paused(oc, h, false); rt_commit(oc);
+                ONSET_BLOCK(3, 0);
+                double worst = 0.0;
+                for (uint32_t i = 0; i < nb; ++i) {
+                    const double d = fabs((double)ot[i] - ONSET_ENV(i) * ((double)i / (double)nb));
+                    if (d > worst) worst = d;
+                }
+                snprintf(msg, sizeof msg, "onset ramp %s: the un-pause of a never-heard play is gate ramp x envelope (worst %.2g, block %u)",
+                         on ? "on" : "off", worst, nb);
+                CHECK(worst < 1e-5, msg);
+            }
+            rt_source_set_onset_ramp(oc, h, true);
+
+
+            /* SCHEDULED STOPS near the start. A stop_at strictly AFTER the start sample is a short play,
+             * not a cancel: it must sound (the envelope times the stop's one-block fade), and with the
+             * opt-out too, because a first block whose gate is closing keeps the envelope. A stop_at at
+             * or before the start sample is a cancel: silent. And the stop fires in the block that
+             * CONTAINS stop_at, so one on the next block's first sample leaves this block whole. */
+            for (int on = 1; on >= 0; --on) {
+                rt_source_set_onset_ramp(oc, h, on != 0);
+                /* (1) stop_at = start + 1: this block is envelope x (1 - k/nr), the next one silent */
+                {
+                    const uint32_t off = 10, nr = nb - off;
+                    rt_source_play_at(oc, h, one, true, pos + off);
+                    rt_source_stop_at(oc, h, pos + off + 1);
+                    rt_commit(oc);
+                    ONSET_BLOCK(3, 0); ONSET_BLOCK(3, 1);
+                    double e = 0.0, worst = 0.0; int above = 0, before_ok = 1;
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        if (i < off) { if (ot[i] != 0.f) before_ok = 0; continue; }
+                        const uint32_t k = i - off;
+                        e += (double)ot[i] * ot[i];
+                        if ((double)ot[i] > ONSET_ENV(k) + 1e-6) above = 1;
+                        const double d = fabs((double)ot[i] - ONSET_ENV(k) * (1.0 - (double)k / (double)nr));
+                        if (d > worst) worst = d;
+                    }
+                    float pk1 = 0.f; for (uint32_t i = nb; i < 2 * nb; ++i) pk1 = fmaxf(pk1, fabsf(ot[i]));
+                    snprintf(msg, sizeof msg, "onset ramp %s: stop_at = start + 1 still sounds as envelope x stop fade "
+                             "(energy %.3g, worst %.2g, above-envelope %d, next block peak %.3g, block %u)",
+                             on ? "on" : "off", e, worst, above, pk1, nb);
+                    CHECK(e > 1.0 && !above && before_ok && worst < 1e-5 && pk1 == 0.f, msg);
+                }
+                /* (2) stop_at = the NEXT block's first sample: this block is untouched (envelope, or
+                 * verbatim when opted out), the next block takes the fade. The old `>=` boundary fired
+                 * it a block early, which put the fade on this block. */
+                {
+                    const uint32_t off = 10;
+                    rt_source_play_at(oc, h, one, true, pos + off);
+                    rt_source_stop_at(oc, h, pos + nb);
+                    rt_commit(oc);
+                    ONSET_BLOCK(3, 0); ONSET_BLOCK(3, 1);
+                    int shape_ok = 1;
+                    for (uint32_t i = off; i < nb; ++i) {
+                        const double want = on ? ONSET_ENV(i - off) : 1.0;
+                        if (fabs((double)ot[i] - want) > 1e-6) shape_ok = 0;
+                    }
+                    snprintf(msg, sizeof msg, "onset ramp %s: stop_at on the next block's first sample leaves the start block "
+                             "whole and fades the next (end of block %.4f, next %.4f .. %.4f, block %u)",
+                             on ? "on" : "off", ot[nb - 1], ot[nb], ot[2 * nb - 1], nb);
+                    CHECK(shape_ok && ot[nb] > 0.99f && fabsf(ot[2 * nb - 1]) < 0.01f, msg);
+                }
+                /* (3) stop_at at, or before, the start sample: cancelled, never sounds */
+                for (int at = 0; at < 2; ++at) {
+                    const uint32_t off = 40;
+                    rt_source_play_at(oc, h, one, true, pos + off);
+                    rt_source_stop_at(oc, h, pos + off - (at ? 5u : 0u));
+                    rt_commit(oc);
+                    float pk = 0.f;
+                    for (int b = 0; b < 2; ++b) { ONSET_BLOCK(3, 0); for (uint32_t i = 0; i < nb; ++i) pk = fmaxf(pk, fabsf(ot[i])); }
+                    snprintf(msg, sizeof msg, "onset ramp %s: stop_at %s the start sample cancels the play (peak %.3g, block %u)",
+                             on ? "on" : "off", at ? "before" : "at", pk, nb);
+                    CHECK(pk == 0.f && !rt_source_is_playing(oc, h), msg);
+                }
+            }
+            rt_source_set_onset_ramp(oc, h, true);
+            rt_source_play(oc, h, one, true); rt_commit(oc);   /* playing again for the panned check below */
+
+            /* A STREAM that has delivered nothing yet must not spend the envelope on underrun
+             * silence. A push source is the deterministic case (an empty ring is an underrun by
+             * construction), and it runs the same stream path a file stream does: render two blocks
+             * with nothing pushed, then push, and the first real sample must meet k = 0. */
+            {
+                const uint32_t hp = rt_source_create_stream(oc, err, sizeof err);
+                CHECK(hp != 0, err[0] ? err : "onset: push source");
+                rt_source_set_channel(oc, hp, 4);
+                rt_commit(oc);
+                float pk = 0.f;
+                for (int b = 0; b < 2; ++b) { ONSET_BLOCK(4, 0); for (uint32_t i = 0; i < nb; ++i) pk = fmaxf(pk, fabsf(ot[i])); }
+                static float ones[1024];
+                for (uint32_t i = 0; i < 2 * nb; ++i) ones[i] = 1.f;
+                const uint32_t took = rt_source_push(oc, hp, ones, 2 * nb);
+                ONSET_BLOCK(4, 0); ONSET_BLOCK(4, 1);
+                double worst = 0.0;
+                for (uint32_t i = 0; i < 2 * nb; ++i) {
+                    const double d = fabs((double)ot[i] - ONSET_ENV(i));
+                    if (d > worst) worst = d;
+                }
+                snprintf(msg, sizeof msg, "onset ramp: a stream's envelope waits for its first real sample "
+                         "(underrun peak %.3g, pushed %u, first %.4f, worst %.2g, block %u)", pk, took, ot[0], worst, nb);
+                CHECK(pk == 0.f && took == 2 * nb && worst < 1e-6, msg);
+                rt_source_destroy(oc, hp); rt_commit(oc);
+            }
+            /* a PANNED voice: the onset on its loudest speaker is the envelope times the settled gain,
+             * so the first block's gains start at target (no second, block-length ramp on top) */
+            {
+                rt_source_set_channel(oc, h, -1);
+                set_pos_spk(oc, h, 7);
+                rt_commit(oc);
+                for (int b = 0; b < 2; ++b) ONSET_BLOCK(7, 0);
+                const float settled = ot[nb - 1];
+                rt_source_play_at(oc, h, one, true, pos + 100); rt_commit(oc);
+                ONSET_BLOCK(7, 0); ONSET_BLOCK(7, 1);
+                double worst = 0.0;
+                for (uint32_t k = 0; k + 100 < 2 * nb; ++k) {
+                    const double d = fabs((double)ot[100 + k] - (double)settled * ONSET_ENV(k));
+                    if (d > worst) worst = d;
+                }
+                snprintf(msg, sizeof msg, "onset ramp: a panned voice's onset is envelope x settled gain (settled %.3f, worst %.2g)",
+                         settled, worst);
+                CHECK(settled > 0.05f && worst < 1e-5 && ot[99] == 0.f, msg);
+            }
+            /* a REPLAY must not leak the previous play's filter tail: gains start at target now, so
+             * a stale air-absorption state would come out at full level. Charge the one-pole on the
+             * constant asset, then replay a SILENT asset: every sample must be exactly 0. */
+            {
+                rt_source_set_air_absorption(oc, h, true);
+                rt_source_set_pos(oc, h, 8.f, 1.5f, 0.f);              /* far: a low cutoff, a slow pole */
+                rt_commit(oc);
+                rt_source_play(oc, h, one, true); rt_commit(oc);
+                for (int b = 0; b < 4; ++b) ONSET_BLOCK(7, 0);
+                rt_source_play(oc, h, zero, true); rt_commit(oc);
+                float pk = 0.f;
+                for (int b = 0; b < 2; ++b) {
+                    bwa_timestamp tso = { pos, 0 }; rt_render(oc, ob, nb, &tso); pos += nb;
+                    for (uint32_t i = 0; i < (uint32_t)CH * nb; ++i) pk = fmaxf(pk, fabsf(ob[i]));
+                }
+                snprintf(msg, sizeof msg, "onset ramp: a replay does not leak the previous play's air-absorption tail (peak %.3g)", pk);
+                CHECK(pk == 0.f, msg);
+                rt_source_set_air_absorption(oc, h, false);
+            }
+            #undef ONSET_BLOCK
+            rt_destroy(oc);
+        }
+        #undef ONSET_ENV
+        remove(ZWAV);
+    }
+
+
+    /* REPLAY STATE RESET. A play's first block starts every gain at its target, so any per-voice
+     * filter memory the previous play left behind would come out at full level on the new onset.
+     * Each case charges one stage's state with noise, replays a SILENT asset on the same voice, and
+     * requires exactly 0 everywhere (bus and pathing accumulator): the envelope times silence is 0,
+     * so anything nonzero is the old play's tail. Air absorption is pinned in the section above.
+     * Reachable here without the Steam SDK: the occlusion EQ (rt_set_occlusion_eq publishes a band
+     * tilt the way the manual-occlusion call does), the pathing EQ (rt_set_pathing with a stub
+     * tap), both LF shelves, and the spectral-spread splitter (cleared by the re-engage every play
+     * forces, not by CMD_PLAY itself). */
+    {
+        const char* NWAV = "bwa_rt_fnoise.wav";
+        const char* ZWAV2 = "bwa_rt_fzero2.wav";
+        CHECK(write_noise_wav(NWAV, 8 * N) && write_const_wav(ZWAV2, 0.0f, 8 * N), "write replay-reset wavs");
+        const char* names[5] = { "occlusion EQ", "pathing EQ", "loudness-comp shelf", "proximity shelf", "spectral-spread splitter" };
+        for (int kase = 0; kase < 5; ++kase) {
+            RtCore* rc = rt_create(8, 4, RATE, CH);
+            CHECK(rc != NULL, "rt_create (replay reset)");
+            if (!rc) continue;
+            rt_set_limiter(rc, 0);
+            const uint32_t noise = rt_load_sound(rc, NWAV, err, sizeof err);
+            const uint32_t zero  = rt_load_sound(rc, ZWAV2, err, sizeof err);
+            const uint32_t h = rt_source_create(rc);
+            const float* L0 = LD.ref;
+            switch (kase) {
+            case 0:                                              /* a strong tilt, published below: the create
+                                                                  * would clear a publish made before it lands */
+                set_pos_spk(rc, h, 7);
+                break;
+            case 1: {
+                const float sh[4] = { 0.5f, 0.25f, -0.1f, 0.3f }, eqt[3] = { 0.2f, 0.05f, 0.5f };
+                rt_set_path_tap(rc, onset_path_tap, NULL, 4);
+                rt_source_set_pathing(rc, h, true);
+                rt_set_pathing(rc, h, sh, eqt, 4);
+                set_pos_spk(rc, h, 7);
+            } break;
+            case 2:                                              /* far: attenuated, so the shelf boosts */
+                rt_source_set_loudness_comp(rc, h, true);
+                rt_source_set_pos(rc, h, L0[0] + 8.f, L0[1], L0[2]);
+                break;
+            case 3:                                              /* inside the 1 m proximity radius */
+                rt_source_set_proximity(rc, h, true);
+                rt_source_set_pos(rc, h, L0[0] + 0.3f, L0[1], L0[2]);
+                break;
+            case 4:                                              /* spectral spread engaged */
+                rt_set_spread_mode(rc, 2);
+                rt_source_set_spread(rc, h, 0.8f);
+                set_pos_spk(rc, h, 7);
+                break;
+            }
+            rt_source_play(rc, h, noise, true); rt_commit(rc);
+            bwa_timestamp tsr = { 0, 0 };
+            for (int b = 0; b < 24; ++b) {   /* charge (and let the EQ glides settle) */
+                tsr.sample_pos = (uint64_t)b * N; rt_render(rc, bus, N, &tsr);
+                if (b == 0 && kase == 0) { const float bands[3] = { 0.2f, 0.05f, 0.5f }; rt_set_occlusion_eq(rc, h, 0.8f, bands); }
+            }
+            double charged = 0.0; for (int i = 0; i < CH * N; ++i) charged += fabs(bus[i]);
+            charged += g_onset_path_peak; g_onset_path_peak = 0.f;
+            rt_source_play(rc, h, zero, true); rt_commit(rc);
+            float pk = 0.f;
+            for (int b = 24; b < 26; ++b) {
+                tsr.sample_pos = (uint64_t)b * N; rt_render(rc, bus, N, &tsr);
+                for (int i = 0; i < CH * N; ++i) pk = fmaxf(pk, fabsf(bus[i]));
+            }
+            pk = fmaxf(pk, g_onset_path_peak); g_onset_path_peak = 0.f;
+            char msg[200];
+            snprintf(msg, sizeof msg, "onset ramp: a replay does not leak the previous play's %s state (charged %.3g, leak peak %.3g)",
+                     names[kase], charged, pk);
+            CHECK(charged > 0.0 && pk == 0.f, msg);
+            rt_destroy(rc);
+        }
+        remove(NWAV); remove(ZWAV2);
+    }
+
+    /* BED ONSET ENVELOPE: the point-source checks above, mirrored for an ambisonic bed. A constant
+     * W-only bed decodes to the same constant on every speaker (section 12), so channel 3 reads
+     * S x the onset gain, S being the settled decode measured on the same core. The envelope rides
+     * the bed gain beside the gate, before the decode, so past it the samples are bit-identical to
+     * the settled ones: k >= L compares with ==. The reference envelope is computed here in double,
+     * not read from the engine's table. Streamed beds do not exist (a stream is mono), so the
+     * point section's stream case has no bed twin. */
+    {
+        static float ob[CH * 512];
+        static float ot[2 * 512];
+        const uint32_t OL = (uint32_t)lround(0.005 * RATE);
+        #define BENV(k) ((k) >= OL ? 1.0 : 0.5 - 0.5 * cos(3.14159265358979323846 * (double)(k) / (double)OL))
+        const char* BC = "bwa_rt_bonset_const.wav", *BZ = "bwa_rt_bonset_zero.wav", *BF = "bwa_rt_bonset_front.wav";
+        CHECK(write_ambix4_wav(BC, 0.5f, 0.f, 0.f, 0.f, 8 * N) && write_ambix4_wav(BZ, 0.f, 0.f, 0.f, 0.f, 8 * N) &&
+              write_ambix4_wav(BF, 0.5f, 0.f, 0.f, 0.5f, 8 * N), "write bed onset wavs");
+        const uint32_t sizes[2] = { 256u, 512u };
+        char msg[220];
+        for (int si = 0; si < 2; ++si) {
+            const uint32_t nb = sizes[si];
+            RtCore* oc = rt_create(8, 4, RATE, CH);
+            CHECK(oc != NULL, "rt_create (bed onset)");
+            if (!oc) continue;
+            rt_set_limiter(oc, 0);
+            const uint32_t bc = rt_load_ambix(oc, BC, err, sizeof err);
+            CHECK(bc != 0, err[0] ? err : "load the constant bed");
+            const uint32_t h = rt_source_create(oc);
+            uint64_t pos = 0;
+            #define BONSET_BLOCK(ch, b) do { bwa_timestamp tso = { pos, 0 }; rt_render(oc, ob, nb, &tso); pos += nb; \
+                                             memcpy(ot + (size_t)(b) * nb, ob + (size_t)(ch) * nb, nb * sizeof(float)); } while (0)
+            /* the settled decode S on channel 3 */
+            rt_source_play(oc, h, bc, true); rt_commit(oc);
+            for (int b = 0; b < 3; ++b) BONSET_BLOCK(3, 0);
+            const float S = ot[nb - 1];
+            rt_source_stop(oc, h); rt_commit(oc);
+            BONSET_BLOCK(3, 0); BONSET_BLOCK(3, 0);
+            CHECK(S > 0.01f && !rt_source_is_playing(oc, h), "bed onset: a settled constant W decode to measure against");
+            const uint32_t offs[3] = { 0u, nb / 2u, nb - 1u };
+
+            /* default ON: 0 before the start, S x the raised cosine from it, exactly S from k = L */
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t off = offs[k];
+                rt_source_play_at(oc, h, bc, true, pos + off); rt_commit(oc);
+                BONSET_BLOCK(3, 0); BONSET_BLOCK(3, 1);
+                double worst = 0.0; int before_ok = 1;
+                for (uint32_t i = 0; i < 2 * nb; ++i) {
+                    if (i < off) { if (ot[i] != 0.f) before_ok = 0; continue; }
+                    const double d = fabs((double)ot[i] / S - BENV(i - off));
+                    if (d > worst) worst = d;
+                }
+                snprintf(msg, sizeof msg, "bed onset: block %u offset %u follows the 5 ms raised cosine (worst %.2g, first %.3g, at L %.7f of %.7f)",
+                         nb, off, worst, ot[off], ot[off + OL], S);
+                CHECK(before_ok && worst < 1e-6 && ot[off] == 0.f && ot[off + OL] == S, msg);
+            }
+            /* a start two blocks out: silent until its block, then the envelope from k = 0 */
+            {
+                rt_source_play_at(oc, h, bc, true, pos + 2 * nb + 37); rt_commit(oc);
+                float pk = 0.f;
+                for (int b = 0; b < 2; ++b) { BONSET_BLOCK(3, 0); for (uint32_t i = 0; i < nb; ++i) pk = fmaxf(pk, fabsf(ot[i])); }
+                BONSET_BLOCK(3, 0); BONSET_BLOCK(3, 1);
+                CHECK(pk == 0.f && ot[37] == 0.f && fabs(ot[37 + 100] / S - BENV(100)) < 1e-6,
+                      "bed onset: a start two blocks ahead is silent until its block, then starts the envelope");
+            }
+            /* a stop still ramps out linearly across its block */
+            rt_source_stop(oc, h); rt_commit(oc);
+            BONSET_BLOCK(3, 0);
+            snprintf(msg, sizeof msg, "bed onset: a stop still ramps out over a block (first %.3f mid %.3f last %.4f of %.3f)",
+                     ot[0], ot[nb / 2], ot[nb - 1], S);
+            CHECK(ot[0] > 0.99f * S && fabsf(ot[nb / 2] - 0.5f * S) < 0.01f * S && fabsf(ot[nb - 1]) < 0.01f * S, msg);
+
+            /* OFF: verbatim from the start sample, sticky across the three replays */
+            rt_source_set_onset_ramp(oc, h, false);
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t off = offs[k];
+                rt_source_play_at(oc, h, bc, true, pos + off); rt_commit(oc);
+                BONSET_BLOCK(3, 0); BONSET_BLOCK(3, 1);
+                int ok = 1;
+                for (uint32_t i = 0; i < 2 * nb; ++i) if (ot[i] != (i < off ? 0.f : S)) ok = 0;
+                snprintf(msg, sizeof msg, "bed onset off: block %u offset %u is verbatim from the start sample (start %.4f of %.4f)",
+                         nb, off, ot[off], S);
+                CHECK(ok, msg);
+            }
+            /* toggled after the play, before its first block: applies to that play, both ways */
+            rt_source_play_at(oc, h, bc, true, pos + 11);
+            rt_source_set_onset_ramp(oc, h, true);
+            rt_commit(oc);
+            BONSET_BLOCK(3, 0);
+            CHECK(ot[11] == 0.f && fabs(ot[11 + 100] / S - BENV(100)) < 1e-6,
+                  "bed onset: turned on after the play but before its first block, the play still ramps");
+            rt_source_play_at(oc, h, bc, true, pos + 11);
+            rt_source_set_onset_ramp(oc, h, false);
+            rt_commit(oc);
+            BONSET_BLOCK(3, 0);
+            CHECK(ot[10] == 0.f && ot[11] == S,
+                  "bed onset: turned off after the play but before its first block, the play is verbatim");
+
+            /* GATE-CLOSED first block, under both settings: a cancelled scheduled start and a play
+             * paused in the same frame are EXACTLY silent; the un-pause is gate ramp x envelope even
+             * with the opt-out */
+            for (int on = 0; on < 2; ++on) {
+                rt_source_set_onset_ramp(oc, h, on != 0);
+                float pk = 0.f;
+                rt_source_play_at(oc, h, bc, true, pos + nb + 100);
+                rt_source_stop(oc, h);
+                rt_commit(oc);
+                for (int b = 0; b < 3; ++b) { BONSET_BLOCK(3, 0); for (uint32_t i = 0; i < nb; ++i) pk = fmaxf(pk, fabsf(ot[i])); }
+                snprintf(msg, sizeof msg, "bed onset %s: a scheduled start stopped before it begins never sounds (peak %.3g, block %u)",
+                         on ? "on" : "off", pk, nb);
+                CHECK(pk == 0.f && !rt_source_is_playing(oc, h), msg);
+                pk = 0.f;
+                rt_source_play_at(oc, h, bc, true, pos + 50);
+                rt_source_set_paused(oc, h, true);
+                rt_commit(oc);
+                for (int b = 0; b < 2; ++b) { BONSET_BLOCK(3, 0); for (uint32_t i = 0; i < nb; ++i) pk = fmaxf(pk, fabsf(ot[i])); }
+                snprintf(msg, sizeof msg, "bed onset %s: a play paused in the same frame stays silent (peak %.3g, block %u)",
+                         on ? "on" : "off", pk, nb);
+                CHECK(pk == 0.f && rt_source_get_position(oc, h) == 0, msg);
+                rt_source_set_paused(oc, h, false); rt_commit(oc);
+                BONSET_BLOCK(3, 0);
+                double worst = 0.0;
+                for (uint32_t i = 0; i < nb; ++i) {
+                    const double d = fabs((double)ot[i] / S - BENV(i) * ((double)i / (double)nb));
+                    if (d > worst) worst = d;
+                }
+                snprintf(msg, sizeof msg, "bed onset %s: the un-pause of a never-heard play is gate ramp x envelope (worst %.2g, block %u)",
+                         on ? "on" : "off", worst, nb);
+                CHECK(worst < 1e-5, msg);
+            }
+
+            /* SCHEDULED STOPS near the start, under both settings */
+            for (int on = 1; on >= 0; --on) {
+                rt_source_set_onset_ramp(oc, h, on != 0);
+                {   /* stop_at = start + 1: a short play, envelope x the stop's fade, then silence */
+                    const uint32_t off = 10, nr = nb - off;
+                    rt_source_play_at(oc, h, bc, true, pos + off);
+                    rt_source_stop_at(oc, h, pos + off + 1);
+                    rt_commit(oc);
+                    BONSET_BLOCK(3, 0); BONSET_BLOCK(3, 1);
+                    double e = 0.0, worst = 0.0; int above = 0, before_ok = 1;
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        if (i < off) { if (ot[i] != 0.f) before_ok = 0; continue; }
+                        const uint32_t k = i - off;
+                        const double r = (double)ot[i] / S;
+                        e += r * r;
+                        if (r > BENV(k) + 1e-6) above = 1;
+                        const double d = fabs(r - BENV(k) * (1.0 - (double)k / (double)nr));
+                        if (d > worst) worst = d;
+                    }
+                    float pk1 = 0.f; for (uint32_t i = nb; i < 2 * nb; ++i) pk1 = fmaxf(pk1, fabsf(ot[i]));
+                    snprintf(msg, sizeof msg, "bed onset %s: stop_at = start + 1 still sounds as envelope x stop fade "
+                             "(energy %.3g, worst %.2g, above-envelope %d, next block peak %.3g, block %u)",
+                             on ? "on" : "off", e, worst, above, pk1, nb);
+                    CHECK(e > 1.0 && !above && before_ok && worst < 1e-5 && pk1 == 0.f, msg);
+                }
+                {   /* stop_at = the next block's first sample: this block whole, the next one fades */
+                    const uint32_t off = 10;
+                    rt_source_play_at(oc, h, bc, true, pos + off);
+                    rt_source_stop_at(oc, h, pos + nb);
+                    rt_commit(oc);
+                    BONSET_BLOCK(3, 0); BONSET_BLOCK(3, 1);
+                    int shape_ok = 1;
+                    for (uint32_t i = off; i < nb; ++i) {
+                        const double want = on ? BENV(i - off) : 1.0;
+                        if (fabs((double)ot[i] / S - want) > 1e-6) shape_ok = 0;
+                    }
+                    snprintf(msg, sizeof msg, "bed onset %s: stop_at on the next block's first sample leaves the start block "
+                             "whole and fades the next (end %.4f, next %.4f .. %.4f of %.4f, block %u)",
+                             on ? "on" : "off", ot[nb - 1], ot[nb], ot[2 * nb - 1], S, nb);
+                    CHECK(shape_ok && ot[nb] > 0.99f * S && fabsf(ot[2 * nb - 1]) < 0.01f * S, msg);
+                }
+                for (int at = 0; at < 2; ++at) {   /* stop_at at, or before, the start sample: a cancel */
+                    const uint32_t off = 40;
+                    rt_source_play_at(oc, h, bc, true, pos + off);
+                    rt_source_stop_at(oc, h, pos + off - (at ? 5u : 0u));
+                    rt_commit(oc);
+                    float pk = 0.f;
+                    for (int b = 0; b < 2; ++b) { BONSET_BLOCK(3, 0); for (uint32_t i = 0; i < nb; ++i) pk = fmaxf(pk, fabsf(ot[i])); }
+                    snprintf(msg, sizeof msg, "bed onset %s: stop_at %s the start sample cancels the play (peak %.3g, block %u)",
+                             on ? "on" : "off", at ? "before" : "at", pk, nb);
+                    CHECK(pk == 0.f && !rt_source_is_playing(oc, h), msg);
+                }
+            }
+            rt_source_set_onset_ramp(oc, h, true);
+
+            /* the ORIENTATION starts at target too: a front plane wave yawed +90 deg before its first
+             * play must not glide there at one turn per second (about 0.25 s) behind the envelope.
+             * The post-envelope samples of the first block equal the field half a second later. */
+            {
+                const uint32_t bf = rt_load_ambix(oc, BF, err, sizeof err);
+                CHECK(bf != 0, err[0] ? err : "load the front bed");
+                const uint32_t hb = rt_source_create(oc);
+                rt_bed_set_orientation(oc, hb, 1.5707963f, 0.f, 0.f);
+                rt_commit(oc);
+                int sx = -1;   /* the room +x speaker on the listener's plane: where +90 deg yaw puts the field */
+                for (int s = 0; s < CH; ++s)
+                    if (LD.speakers[s].pos[0] > 1.0f && fabsf(LD.speakers[s].pos[1] - LD.ref[1]) < 0.1f &&
+                        fabsf(LD.speakers[s].pos[2]) < 0.1f) sx = s;
+                rt_source_play_at(oc, hb, bf, true, pos); rt_commit(oc);
+                BONSET_BLOCK(sx, 0);
+                const float early = ot[nb - 1];
+                double worst = 0.0;
+                for (int b = 0; b < (int)(0.5 * RATE / nb); ++b) BONSET_BLOCK(sx, 1);
+                const float late = ot[2 * nb - 1];
+                for (uint32_t i = OL; i < nb; ++i) { const double d = fabs((double)ot[i] - late); if (d > worst) worst = d; }
+                snprintf(msg, sizeof msg, "bed onset: the orientation starts at its target (first block %.5f, 0.5 s later %.5f, spk %d)",
+                         early, late, sx);
+                CHECK(sx >= 0 && late > 0.05f && worst < 1e-6 * late, msg);
+                rt_source_destroy(oc, hb); rt_commit(oc);
+            }
+            #undef BONSET_BLOCK
+            rt_destroy(oc);
+        }
+
+        /* REPLAY RESET for the parametric renderer's band splitter and field analysis (ParaBed).
+         * Two cores run the same noise bed under the parametric renderer. At the same block, core A
+         * REPLAYS a silent bed on the same voice; core B destroys that voice (a hard cut, like the
+         * replay's) and plays the silent bed on a fresh one. The decorrelators are shared state and
+         * ring out alike in both, so A must equal B bit for bit: anything else is the old play's
+         * splitter or analysis leaking into the new onset at full level. */
+        {
+            const char* BNZ = "bwa_rt_bonset_noise.wav";
+            CHECK(write_ambix4_noise_wav(BNZ, 1.f, 0.f, 0.f, 1.f, 8 * N), "write the noise bed (replay reset)");
+            RtCore* ca = rt_create(8, 4, RATE, CH);
+            RtCore* cb2 = rt_create(8, 4, RATE, CH);
+            CHECK(ca && cb2, "rt_create (bed replay reset)");
+            if (ca && cb2) {
+                static float busa[CH * N], busb[CH * N];
+                RtCore* cs[2] = { ca, cb2 };
+                uint32_t hn[2] = { 0, 0 }, sz[2] = { 0, 0 }, sn[2] = { 0, 0 };
+                for (int j = 0; j < 2; ++j) {
+                    rt_set_limiter(cs[j], 0);
+                    rt_set_bed_renderer(cs[j], 1);
+                    sn[j] = rt_load_ambix(cs[j], BNZ, err, sizeof err);
+                    sz[j] = rt_load_ambix(cs[j], BZ, err, sizeof err);
+                    hn[j] = rt_source_create(cs[j]);
+                    rt_source_play(cs[j], hn[j], sn[j], true); rt_commit(cs[j]);
+                }
+                bwa_timestamp tsr = { 0, 0 };
+                double charged = 0.0;
+                for (int b = 0; b < 16; ++b) {
+                    tsr.sample_pos = (uint64_t)b * N;
+                    rt_render(ca, busa, N, &tsr); rt_render(cb2, busb, N, &tsr);
+                }
+                for (int i = 0; i < CH * N; ++i) charged += fabs(busa[i]);
+                rt_source_play(ca, hn[0], sz[0], true); rt_commit(ca);           /* A: replay on the same voice */
+                rt_source_destroy(cb2, hn[1]);                                   /* B: hard cut + a fresh voice */
+                const uint32_t hb2 = rt_source_create(cb2);
+                rt_source_play(cb2, hb2, sz[1], true); rt_commit(cb2);
+                double diff = 0.0;
+                for (int b = 16; b < 20; ++b) {
+                    tsr.sample_pos = (uint64_t)b * N;
+                    rt_render(ca, busa, N, &tsr); rt_render(cb2, busb, N, &tsr);
+                    for (int i = 0; i < CH * N; ++i) diff = fmax(diff, fabs((double)busa[i] - busb[i]));
+                }
+                snprintf(msg, sizeof msg, "bed onset: a parametric replay does not leak the previous play's splitter or analysis "
+                         "(charged %.3g, max diff from a fresh voice %.3g)", charged, diff);
+                CHECK(charged > 0.0 && diff == 0.0, msg);
+            }
+            if (ca) rt_destroy(ca);
+            if (cb2) rt_destroy(cb2);
+            remove(BNZ);
+        }
+        #undef BENV
+        remove(BC); remove(BZ); remove(BF);
+    }
+
+    /* ONSET CANCEL PATHS the sections above do not reach, for a point voice (routed dry to channel 3)
+     * and a bed, each with the envelope on and with the opt-out. Every case builds a fresh core and
+     * issues the play and the cancel in the same command batch, so the play's first block sees both.
+     *   engine pause, group pause: nothing sounds and the playhead holds; the un-pause then sounds.
+     *   the same two with a seek issued with the play: still nothing, and the playhead sits on the
+     *     seek target instead of running through the pause (pause_gate used to re-open the gate on
+     *     the seek landing whenever the voice itself was not paused);
+     *   a steal and an instant fade-out stop: nothing, and the voice ends;
+     *   a seek with the play and no pause: the gate ramps in over the first block, times the envelope
+     *     even with the opt-out (a gate-moving first block keeps it). */
+    {
+        const char* CB = "bwa_rt_cancel_bed.wav";
+        CHECK(write_ambix4_wav(CB, 0.5f, 0.f, 0.f, 0.f, 8 * N), "write the cancel-path bed");
+        const uint32_t OL = (uint32_t)lround(0.005 * RATE);
+        #define CENV(k) ((k) >= OL ? 1.0 : 0.5 - 0.5 * cos(3.14159265358979323846 * (double)(k) / (double)OL))
+        static const char* const cname[7] = { "engine pause", "engine pause + seek", "group pause",
+                                              "group pause + seek", "steal", "instant fade-out stop",
+                                              "seek with the play" };
+        char msg[240];
+        for (int bed = 0; bed < 2; ++bed)
+        for (int on = 1; on >= 0; --on)
+        for (int cs = 0; cs < 7; ++cs) {
+            RtCore* cc = rt_create(8, 4, RATE, CH);
+            CHECK(cc != NULL, "rt_create (cancel paths)");
+            if (!cc) continue;
+            rt_set_limiter(cc, 0);
+            const uint32_t snd = bed ? rt_load_ambix(cc, CB, err, sizeof err) : rt_load_sound(cc, WAV, err, sizeof err);
+            const uint32_t h = rt_source_create(cc);
+            if (!bed) rt_source_set_channel(cc, h, 3);
+            rt_source_set_onset_ramp(cc, h, on != 0);
+            uint32_t fill[8] = { 0 };
+            if (cs == 4) {                               /* fill the pool; the victim is the cheapest */
+                for (int k = 0; k < 7; ++k) fill[k] = rt_source_create(cc);
+                rt_source_set_priority(cc, h, 0);
+            }
+            if (cs == 2 || cs == 3) { rt_source_set_group(cc, h, 3); rt_group_set_paused(cc, 3, true); }
+            if (cs == 0 || cs == 1) rt_set_all_paused(cc, 1);
+            rt_commit(cc);
+            bwa_timestamp tc = { 0, 0 };
+            rt_render(cc, bus, N, &tc);                  /* the setup lands before the play */
+            uint64_t pos = N;
+            rt_source_play(cc, h, snd, true);
+            if (cs == 1 || cs == 3 || cs == 6) rt_source_seek(cc, h, 100);
+            if (cs == 4) fill[7] = rt_source_create(cc); /* steals h before its first block */
+            if (cs == 5) rt_source_fade_to(cc, h, 0.f, 0.f, true);
+            rt_commit(cc);
+            if (cs == 6) {
+                /* channel 3 of the first block against the settled value of a later one */
+                static float first_blk[N];
+                tc.sample_pos = pos; rt_render(cc, bus, N, &tc); pos += N;
+                memcpy(first_blk, bus + 3 * N, sizeof first_blk);
+                for (int b = 0; b < 3; ++b) { tc.sample_pos = pos; rt_render(cc, bus, N, &tc); pos += N; }
+                const double S = bus[3 * N + N - 1];
+                double worst = 0.0;
+                for (uint32_t i = 0; i < (uint32_t)N; ++i) {
+                    const double d = fabs((double)first_blk[i] / S - CENV(i) * ((double)i / (double)N));
+                    if (d > worst) worst = d;
+                }
+                snprintf(msg, sizeof msg, "onset cancel (%s, envelope %s): %s ramps the gate in x the envelope (worst %.2g)",
+                         bed ? "bed" : "point", on ? "on" : "off", cname[cs], worst);
+                CHECK(S > 0.01 && worst < 1e-5, msg);
+                rt_destroy(cc);
+                continue;
+            }
+            float pk = 0.f;
+            uint64_t ph[3] = { 0, 0, 0 };
+            for (int b = 0; b < 3; ++b) {
+                tc.sample_pos = pos; rt_render(cc, bus, N, &tc); pos += N;
+                for (int i = 0; i < CH * N; ++i) pk = fmaxf(pk, fabsf(bus[i]));
+                ph[b] = rt_source_get_position(cc, h);
+            }
+            int ok = pk == 0.f;
+            if (cs <= 3) {                               /* paused: the playhead holds where it landed */
+                const uint64_t want = (cs == 1 || cs == 3) ? 100u : 0u;
+                ok = ok && ph[0] == want && ph[1] == want && ph[2] == want && rt_source_is_playing(cc, h);
+                if (cs <= 1) rt_set_all_paused(cc, 0); else rt_group_set_paused(cc, 3, false);
+                rt_commit(cc);
+                float pk2 = 0.f;
+                for (int b = 0; b < 2; ++b) {
+                    tc.sample_pos = pos; rt_render(cc, bus, N, &tc); pos += N;
+                    for (int i = 0; i < CH * N; ++i) pk2 = fmaxf(pk2, fabsf(bus[i]));
+                }
+                ok = ok && pk2 > 0.01f;                  /* and the resume does sound */
+            } else {
+                ok = ok && !rt_source_is_playing(cc, h);
+            }
+            snprintf(msg, sizeof msg, "onset cancel (%s, envelope %s): %s renders nothing "
+                     "(peak %.3g, playhead %llu %llu %llu)", bed ? "bed" : "point", on ? "on" : "off", cname[cs],
+                     pk, (unsigned long long)ph[0], (unsigned long long)ph[1], (unsigned long long)ph[2]);
+            CHECK(ok, msg);
+            rt_destroy(cc);
+        }
+        #undef CENV
+        remove(CB);
+    }
+
+    /* The dry channel route must not filter: with air absorption on, a routed verbatim play is the
+     * asset sample for sample (the route drives the air coefficient to an exact pass-through and the
+     * first block snaps it there). A constant asset would hide a low-pass, so this plays noise, with
+     * every other sample tiny so a pass-through that rounds (y + (s - y)) is caught too. */
+    {
+        const char* AN = "bwa_rt_route_air_noise.wav";
+        CHECK(write_spiky_noise_wav(AN, 8 * N), "write the route/air noise");
+        RtCore* ca = rt_create(8, 4, RATE, CH);
+        CHECK(ca != NULL, "rt_create (route + air)");
+        if (ca) {
+            rt_set_limiter(ca, 0);
+            const uint32_t sn = rt_load_sound(ca, AN, err, sizeof err);
+            const uint32_t h = rt_source_create(ca);
+            rt_source_set_channel(ca, h, 3);
+            rt_source_set_air_absorption(ca, h, true);
+            rt_source_set_pos(ca, h, 8.f, 1.5f, 0.f);    /* far: unrouted, this would be a low cutoff */
+            rt_source_set_onset_ramp(ca, h, false);
+            rt_commit(ca);
+            bwa_timestamp ta = { 0, 0 };
+            rt_render(ca, bus, N, &ta);
+            static float ref[8 * N];
+            {   /* what the asset holds: the same file read back through a plain verbatim route */
+                RtCore* cr = rt_create(8, 4, RATE, CH);
+                rt_set_limiter(cr, 0);
+                const uint32_t sr = rt_load_sound(cr, AN, err, sizeof err);
+                const uint32_t hr = rt_source_create(cr);
+                rt_source_set_channel(cr, hr, 3);
+                rt_source_set_onset_ramp(cr, hr, false);
+                rt_source_play(cr, hr, sr, true); rt_commit(cr);
+                for (int b = 0; b < 3; ++b) {
+                    bwa_timestamp tr = { (uint64_t)b * N, 0 }; rt_render(cr, bus, N, &tr);
+                    memcpy(ref + (size_t)b * N, bus + 3 * N, N * sizeof(float));
+                }
+                rt_destroy(cr);
+            }
+            rt_source_play(ca, h, sn, true); rt_commit(ca);
+            int exact = 1; float d0 = 0.f;
+            for (int b = 0; b < 3; ++b) {
+                ta.sample_pos = (uint64_t)(b + 1) * N; rt_render(ca, bus, N, &ta);
+                for (int i = 0; i < N; ++i) {
+                    const float d = fabsf(bus[3 * N + i] - ref[(size_t)b * N + i]);
+                    if (d != 0.f) exact = 0;
+                    if (d > d0) d0 = d;
+                }
+            }
+            char msg2[200];
+            snprintf(msg2, sizeof msg2, "route + air: a verbatim routed play is sample-exact with air absorption on "
+                     "(second %.4f, max diff %.3g)", (double)ref[1], (double)d0);
+            CHECK(exact && ref[1] != 0.f, msg2);
+            rt_destroy(ca);
+        }
+        remove(AN);
     }
 
     /* The BINAURAL half of the output-channel route (direct_channel_gains' other branch, which every
@@ -2842,10 +3790,10 @@ int main(void) {
     remove(WAV);
     if (fails) { printf("rt_feature_test: %d FAILURES\n", fails); return 1; }
     printf("rt_feature_test OK (ambisonic-bed, reflection-tap, pathing+EQ, spread+MDAP+spectral+frame, "
-           "tracked-room-EQ, decorrelation, parametric-bed, pose-pred, near-spread, hole-spread, source-size, "
+           "tracked-room-EQ, static-room-EQ bypass (tracker + prediction), decorrelation, parametric-bed, pose-pred, near-spread, hole-spread, source-size, "
            "loudness-comp, proximity, manual-directivity, multi-listener, pitch, bed-rotation+orientation, "
            "max-rE+split, extent, asset-meta+attenuation, ISM early-reflections+ground+polarity, "
-           "air+Doppler, speed-of-sound, reverb-send, dual-band, direct-binaural, direct-channel-route+binaural, "
+           "air+Doppler, speed-of-sound, reverb-send, dual-band, direct-binaural, direct-channel-route+binaural, onset-envelope+opt-out, "
            "imported-bed-decoder+two-band+mixed-order verified)\n");
     return 0;
 }

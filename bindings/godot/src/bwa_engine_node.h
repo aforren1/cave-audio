@@ -395,6 +395,12 @@ public:
 	float get_spcap_focus() const { return spcap_focus; }
 	void set_spcap_density(float density);
 	float get_spcap_density() const { return spcap_density; }
+	/* DBAP's direction exponent p (inert under SPCAP/VBAP; live, static sources re-solve): the
+	 * weight toward the source's bearing is ((1 + cos)/2)^p. 1 is the default cardioid; a larger p
+	 * takes energy off the speakers behind the listener (4 is the value under trial). 0 or less
+	 * reverts to 1. Not a tuning-dictionary field: an A/B knob, not shipped tuning. */
+	void set_dbap_direction_exponent(float p);
+	float get_dbap_direction_exponent() const { return dbap_direction_exponent; }
 	void set_spread_mode(SpreadMode m);
 	SpreadMode get_spread_mode() const { return spread_mode; }
 	void set_decorrelation(bool on);
@@ -511,7 +517,10 @@ public:
 	 * peak_load, device_lost}. `measured` is false when this configuration cannot observe a
 	 * dropout at all (no engine, or a sink with no deadline), in which case a 0 xrun count proves
 	 * nothing. `device_lost` is true once the device went away: the engine keeps rendering from
-	 * the host clock, so nothing freezes, but the audio is silent until you restart it. */
+	 * the host clock, so nothing freezes, but the audio is silent until you restart it.
+	 * room_eq_bypassed / room_eq_bypasses / eq_room_measured describe the render and are filled
+	 * whatever `measured` says: the static room_eq cuts bypassed now, the trips into bypass since
+	 * start, and whether the layout's eq filters are room-measured (never bypassed). */
 	Dictionary get_health() const;
 	int64_t get_xruns() const;
 
@@ -749,6 +758,7 @@ private:
 	bool dual_band_cap = false;
 	float spcap_focus = 0.0f;   /* 0 = the geometry-derived default */
 	float spcap_density = 0.0f; /* 0 = the 2.0 constant default */
+	float dbap_direction_exponent = 1.0f; /* 1 = the first-order cardioid, the engine default */
 	SpreadMode spread_mode = SPREAD_LOBE;
 	bool decorrelation = false;
 	float near_spread = 0.0f;

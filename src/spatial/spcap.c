@@ -7,7 +7,7 @@
  * fades rather than cutting out). focus / density-exponent are tuning knobs for the real array,
  * passed in per solve: the layout carries the defaults (focus derived from the array's speaker
  * spacing, layout_derive_spcap_focus) and bwa_set_spcap_focus overrides both live.
- * See docs/spatialization.md. SPCAP assumes a fixed observer; for a moving listener use DBAP.
+ * See docs/spatialization.md. The engine solves it at the tracked listener, like DBAP and VBAP.
  */
 #include "spatial/spcap.h"
 
@@ -16,8 +16,8 @@
 void spcap_reset(SpcapState* s) { if (s) s->valid = 0; }
 
 /* Rebuild the listener-relative speaker directions and the placement correction. O(N^2), but only
- * runs when the listener (or layout) actually changes — once, for a fixed observer. Also on a
- * density change: dragging the density knob live re-runs this every time the value moves. */
+ * runs when the listener (or layout) actually changes: once for a fixed observer, most blocks for a
+ * tracked one. Also on a density change: dragging the density knob live re-runs this every time the value moves. */
 static void recompute(SpcapState* s, const float lis[3], const Layout* L, uint32_t gen, float density) {
     const uint32_t N = L->count;
     for (uint32_t k = 0; k < N; ++k) {

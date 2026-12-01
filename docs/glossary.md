@@ -36,7 +36,7 @@ together: rE beside rV, the three panners in one place, the three reverb paths i
   early versus late, and which of the three paths to run.
 - [Binaural and headphone renders](#binaural-and-headphone-renders) - the two headphone profiles
   and the decode they share.
-- [Per-source propagation effects](#per-source-propagation-effects) - distance-driven per-voice DSP.
+- [Per-source propagation effects](#per-source-propagation-effects) - distance-driven per-voice DSP, plus the onset envelope every play takes.
 - [Calibration and the acoustic survey](#calibration-and-the-acoustic-survey) - what
   `bwa_calibrate` measures and writes, the ZM-1 as the measurement mic, aiming, and placing the
   mic with the tracker.
@@ -98,7 +98,7 @@ together: rE beside rV, the three panners in one place, the three reverb paths i
 **N** [Near-field proximity boost](#near-field-proximity-boost),
 [Near-listener widening](#near-listener-widening), [NFC-HOA](#nfc-hoa)
 
-**O** [Observer model](#observer-model), [Occlusion](#occlusion),
+**O** [Observer model](#observer-model), [Occlusion](#occlusion), [Onset envelope](#onset-envelope),
 [Optical speaker check](#optical-speaker-check)
 
 **P** [Parametric bed rendering](#parametric-bed-rendering), [Pathing](#pathing),
@@ -133,7 +133,7 @@ together: rE beside rV, the three panners in one place, the three reverb paths i
 ## Panning and the array render
 
 The three point-source panners and the knobs that shape them. Full treatment:
-[spatialization.md](./spatialization.md#why-dbap-not-ambisonics-for-point-sources).
+[spatialization.md](./spatialization.md#why-tracked-panning-not-ambisonics-for-point-sources).
 
 ### Blur
 
@@ -164,12 +164,14 @@ below about 700 Hz, which is what [dual-band panning](#dual-band-panning) exists
 
 ### DBAP
 
-Distance-based amplitude panning, the engine's production panner and the only one built for a
-**moving** listener. Per speaker it combines a blurred proximity weight `1/d_k^2` with a
-listener-relative directional weight `0.5 + 0.5*cos` and then normalizes for constant power
-(`src/spatial/dbap.c:22`, `src/spatial/dbap.c:34-51`). It never touches a convex hull, so the classic Lossius
-hull-projection failures outside the array cannot happen. Pick it whenever the listener is tracked.
-See [spatialization.md](./spatialization.md#implemented-formulation-dbapc).
+Distance-based amplitude panning, the engine's default panner. Per speaker it combines a blurred
+proximity weight `1/d_k^2` with a listener-relative directional weight `((1 + cos)/2)^p` and then
+normalizes for constant power (`src/spatial/dbap.c:25`, `src/spatial/dbap.c:63-88`). `p` is the
+direction exponent (`bwa_set_dbap_direction_exponent`): 1, the default, is the first-order cardioid,
+which leaks onto the speakers behind a near-wall listener, and a larger `p` narrows the lobe. It never
+touches a convex hull, so the classic Lossius hull-projection failures outside the array cannot
+happen. SPCAP is now the recommended panner; DBAP at `p = 4` against SPCAP is an open by-ear trial.
+See [spatialization.md](./spatialization.md#which-panner-to-pick).
 
 ### Density
 
@@ -222,7 +224,7 @@ Solving the gain vector from the **tracked listener's** position every block, ra
 array origin. It is the engine's central thesis: an order-3 decode reconstructs the field only
 within roughly 16 cm of its center at 1 kHz, and the CAVE listener roams about 3x3 m. The
 [image-source method](#image-source-method) applies the same idea to reflections. See
-[spatialization.md](./spatialization.md#why-dbap-not-ambisonics-for-point-sources).
+[spatialization.md](./spatialization.md#why-tracked-panning-not-ambisonics-for-point-sources).
 
 ### Listening point
 
@@ -251,11 +253,12 @@ tool scores a moving observer by default. See
 
 ### SPCAP
 
-Speaker-placement correction amplitude panning, the recommended **fixed-observer** panner
+Speaker-placement correction amplitude panning, the recommended panner, seated or roaming
 (`src/spatial/spcap.c`). It weights every speaker by a smooth [focus](#focus) lobe, scales by the
 [placement correction](#placement-correction), then normalizes for constant power. The lobe is
 never identically zero across the sphere, so a source over a layout hole fades rather than cutting
-out. Pick SPCAP for a seated install, DBAP for a roaming one.
+out. DBAP stays the engine default. The evidence and SPCAP's open weak spots are in
+[spatialization.md](./spatialization.md#which-panner-to-pick).
 
 ### Sweet spot
 
@@ -266,8 +269,9 @@ matters. See [validation.md](./validation.md#what-it-answers).
 
 ### Tracked versus fixed solve
 
-`tracked = 1` solves at the listener's real position (what DBAP does every block); `tracked = 0`
-solves once at the sweet spot and never corrects (what an SPCAP or VBAP install does at load).
+`tracked = 1` solves at the listener's real position (what the engine does for every panner,
+every block); `tracked = 0` solves once at the sweet spot and never corrects (an install with no
+tracker).
 Both the layout tool's scoring and `bwa_validate` carry this as an explicit axis. Measured:
 tracking fixes horizontal displacement and does not fix height. See
 [validation.md](./validation.md#what-it-has-found-so-far).
@@ -275,8 +279,8 @@ tracking fixes horizontal displacement and does not fix height. See
 ### VBAP
 
 Vector-base amplitude panning: the 2 or 3 speakers of the hull triangle containing the source carry
-it, and every other speaker is silent (`src/spatial/vbap.c:34`). It is the sharpest of the three panners and
-also fixed-observer. It needs a clean triangulation, and it falls back to DBAP on a non-triangulable
+it, and every other speaker is silent (`src/spatial/vbap.c:34`). It is the sharpest of the three panners and,
+like the other two, re-solves at the tracked listener. It needs a clean triangulation, and it falls back to DBAP on a non-triangulable
 array (`src/spatial/vbap.c:30`, `src/spatial/vbap.c:32`). It shares `hull.c` with AllRAD's decode. Judge a VBAP
 layout by [Frank spread](#frank-spread), not by [rE error](#re-error).
 
@@ -332,12 +336,11 @@ you where in the room to stand; that is the [badness map](#badness-map).
 ### Frank spread
 
 The modeled perceived source **width** in degrees, `186.4 * (1 - |rE|) + 10.7`
-(`examples/layout_tool.cpp:817`, `src/calib/valid.c:678`), a function of the energy vector's **length**
+(`score_panner` in `examples/layout_tool.cpp`, `valid_re_proxy` in `src/calib/valid.c`), a function of the energy vector's **length**
 alone. [rE error](#re-error) reads the same vector's *direction*, so raising SPCAP
-[focus](#focus) can improve spread and worsen direction at once. Against acoustic measurement,
-rE direction predicts DBAP cells and Frank spread predicts VBAP cells; the layout tool defaults
-its focus weight per panner on exactly that basis. Numbers:
-[validation.md](./validation.md#what-it-has-found-so-far).
+[focus](#focus) can improve spread and worsen direction at once. Neither one ranks the acoustic
+measurement on every array, so the layout tool's per-panner focus weight is a default with no
+measurement behind it. Numbers: [validation.md](./validation.md#what-it-has-found-so-far).
 
 ### Guard
 
@@ -366,8 +369,11 @@ while the reverse is benign. Optimize `fixed` only for a permanently seated inst
 ### Perceptual weighting
 
 The layout tool's rE error is **not** a plain great-circle angle by default: `loc_err_deg`
-(`examples/layout_tool.cpp:682-696`) scales the elevation component by `elev_wt` (default 0.3), with
-near-vertical targets falling back to the raw angle. `src/calib/valid.c:674` computes the plain `acos`
+(`examples/layout_tool.cpp`) splits the miss into an azimuth arc and an elevation difference,
+scales the elevation part by `elev_wt` (default 0.3), and caps the result at the great-circle angle.
+Near-vertical targets fall back to the raw angle. A pure azimuth error reads its plain angle, and a
+front-back reversal reads 180°, tilted or not. Before 2026-11-30 it was an `asin` of the deviation,
+which scored a reversal as about 0°. `valid_re_proxy` (`src/calib/valid.c`) computes the plain `acos`
 instead, so a layout-tool degree and a `valid_re_proxy` degree are **not the same unit** unless
 you turn the weight off. Do not compare them casually.
 
@@ -382,13 +388,29 @@ layout file; the engine ignores them. See
 ### rE
 
 The Gerzon **energy vector**: the gain-squared-weighted sum of unit speaker directions seen from the
-listener, `rE = sum_k g_k^2 * dir_k / sum_k g_k^2` (`examples/layout_tool.cpp:800-806`,
-`src/calib/valid.c:654-665`). Its direction models where a listener localizes the phantom above roughly
-700 Hz and its length models how tight the image is.
+listener, `rE = sum_k g_k^2 * dir_k / sum_k g_k^2`. Neither implementation here uses the bare bus
+gain. The layout tool weighs each speaker by its level at the ear, `g_k / d_k`: 1/r to where you
+stand, because calibration equalizes sensitivity and leaves the 1/r in (`ear_view` and `ear_re` in
+`examples/layout_tool.cpp`). `valid_re_proxy` (`src/calib/valid.c`) weighs
+`g_k * gain_lin,k / d_k`, because its simulator plays identical speakers and a trim there is a real
+level difference.
+Its direction models where a listener localizes the phantom above roughly 700 Hz and its length
+models how tight the image is.
 
 The limitation worth stating up front: `rE` is a **static statistic over a gain vector**. It knows
 nothing about arrival times or frequency, which is exactly why you cannot derive
 [comb depth](#comb-depth) from it, and why it needed a microphone.
+
+### Coherent proxy
+
+The opt-in second proxy beside [rE](#re): the same at-ear amplitudes summed as **pressures**, each
+with its arrival phase (path length over c, plus the alignment delay), over the validation
+stimulus's tones, read as the active-intensity direction (`src/calib/valid_coh.h`,
+`valid_coh_proxy` in `src/calib/valid.c`). In simulation it tracks the miss `bwa_validate` measures
+on every layout tried, where the energy vector does not. It models the ZM-1 (first order, 400 Hz to
+1200 Hz, one point), not hearing. The layout tool offers it as `--score <file> proxy=coherent` and
+as a badness-map metric; the optimizer does not use it. Numbers:
+[validation.md](./validation.md#what-it-has-found-so-far).
 
 ### rE error
 
@@ -399,7 +421,7 @@ rE-error numbers, and read [Frank spread](#frank-spread) before trusting it on V
 
 ### rE magnitude
 
-`|rE|` in 0..1, computed as `rl / esum` and clamped (`examples/layout_tool.cpp:815-816`). 1 means a
+`|rE|` in 0..1, computed as `rl / esum` and clamped (`ear_re` in `examples/layout_tool.cpp`). 1 means a
 single speaker carries the source; small values mean energy is smeared over many. It is the sole
 input to [Frank spread](#frank-spread).
 
@@ -943,6 +965,19 @@ The per-voice wet feed into the reflection tap, ramped from 0.25 at 1 m to 1.0 a
 (`src/core/rt.c:92-95`), so distant sources sit wetter. The engine taps the send **before** Doppler and
 air absorption, which is why those two do not color the reverb feed.
 
+### Onset envelope
+
+The fade-in every play takes, point source or bed: `0.5 - 0.5 cos(pi k / L)` over
+`L = round(0.005 x rate)` output samples from the start sample, then 1 (table built at
+`src/core/rt.c:5284`, applied beside the pause gate at `src/core/rt.c:2721`, and for a bed on
+every SH channel before the decode at `src/core/rt.c:3129`). The start sample is
+exactly 0. It is fixed, so an onset is the same samples at any block size and start offset; the
+block-length gain ramp it replaced was not. The voice's other gains start at their targets on the
+play's first block, so this is the only onset shaping. `bwa_source_set_onset_ramp` turns it off for
+**verbatim playback**, the one exception to "gains ramp, never jump"; `bwa_bed_set_onset_ramp`
+is the bed's. See
+[api.md](./api.md#onsets-the-envelope-and-verbatim-playback).
+
 ## Calibration and the acoustic survey
 
 How the array is measured, trimmed and characterized at install. Full treatment:
@@ -1206,12 +1241,13 @@ counterpart to [diffuseness](#diffuseness) on the DOA estimator: a trust number,
 
 ### Room EQ
 
-`bwa_calibrate --room-eq`, room correction **at the mic position, for a static listener only**:
+`bwa_calibrate --room-eq`, room correction **at the mic position, for a listener seated there**:
 above 200 Hz a frequency-dependent-window FIR (boosts capped +3 dB), below it modal **cuts** as
 peaking biquads. Cut-only by design and by schema: peaks are modal energy you can remove, dips
-are position-dependent cancellations you cannot fill. `bwa_start` **refuses** a `room_eq` layout
-in a moving-listener session. What no EQ fixes is **decay**. See
-[calibration.md](./calibration.md#modes).
+are position-dependent cancellations you cannot fill. The audio thread bypasses the cuts while the
+rendered listener is more than 0.25 m from the measurement point (or an extra listener is set) and
+re-engages them within 0.15 m, each after 0.5 s, gliding both ways; the FIR is never bypassed.
+What no EQ fixes is **decay**. See [calibration.md](./calibration.md#modes).
 
 ### Session
 

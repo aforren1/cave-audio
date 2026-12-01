@@ -94,6 +94,13 @@ it is audio-thread-only (ramp state, filter histories), which is why it lives
   is a separate byte so the voice-create memset leaves routing off, which a signed index whose zero
   meant "channel 0" would not. `compute_gains` installs a one-hot vector instead of the panner's
   solve, and `mix_voice` suppresses its per-sample spatial and propagation stages to match.
+- **onset envelope**: `no_onset` (sticky opt-out, `bwa_source_set_onset_ramp`; stored inverted so
+  the create memset leaves the envelope on), `onset_first` (set by every `CMD_PLAY`, cleared by
+  the first `mix_voice` or `mix_bed` call that renders the play, which starts every ramp at its target and
+  decides whether the envelope runs), `stop_late` (that block's stop came from a `stop_at` strictly
+  after the start sample: a short play, not a cancel) and `onset_k` (envelope position in output samples;
+  `>= RtCore.onset_len` means done or skipped). `RtCore.onset_env` is the raised-cosine table,
+  built once at `rt_create`.
 - **dual-band panning**: `gtarget_lo` / `gcur_lo` (amplitude-normalized LF
   gain set), `xover_lp` (crossover one-pole state), `dual_mix` (0↔1 A/B
   crossfade factor).
@@ -198,7 +205,7 @@ typedef struct {
     uint32_t delay_samples;        /* per-speaker arrival-time alignment */
     uint16_t eq_len;               /* correction-FIR length (0 = none) */
     float    eq[BWA_EQ_TAPS];       /* 512 taps max; minimum-phase speaker correction */
-    uint8_t  room_eq_count;        /* LF modal cuts (static-listener installs only) */
+    uint8_t  room_eq_count;        /* LF modal cuts (seated installs; bypassed off the measurement point) */
     RoomEqSection room_eq[BWA_ROOM_EQ_MAX];   /* 8 sections max */
     uint8_t  has_plan;             /* the record carries plan_position (tools only; the engine never reads these) */
     float    plan_pos[3], plan_aim[3];   /* read through layout_plan_pos / layout_plan_aim */
@@ -212,6 +219,9 @@ typedef struct {
     /* distance attenuation: atten = clamp((ref/max(d,ref))^rolloff, min_lin, 1) */
     float    atten_ref_m, atten_rolloff, atten_min_lin;
     uint32_t max_delay_samples;    /* max over speakers; sizes the delay lines */
+    uint8_t  has_room_eq_point;    /* `room_eq_point_m` present: where the room_eq cuts were measured */
+    float    room_eq_point[3];     /* the static room_eq bypass measures from here, else from ref */
+    uint8_t  eq_source;            /* LAYOUT_EQ_UNKNOWN / _SPEAKER / _ROOM, from `eq_source` */
 } Layout;
 ```
 

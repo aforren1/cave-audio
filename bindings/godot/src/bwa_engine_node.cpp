@@ -207,6 +207,7 @@ void BwaEngine::_ready() {
 	bwa_set_dual_band(eng, dual_band);
 	bwa_set_dual_band_cap(eng, dual_band_cap);
 	bwa_set_spcap_focus(eng, spcap_focus, spcap_density);
+	bwa_set_dbap_direction_exponent(eng, dbap_direction_exponent);
 	bwa_set_spread_mode(eng, (bwa_spread_mode)spread_mode);
 	bwa_set_decorrelation(eng, decorrelation);
 	bwa_set_near_spread(eng, near_spread);
@@ -1146,6 +1147,7 @@ bool BwaEngine::apply_setup(Setup setup) {
 /* one C call carries both SPCAP exponents, so each property setter re-sends the pair */
 BWA_LIVE_SETTER(spcap_focus, float, bwa_set_spcap_focus(eng, spcap_focus, spcap_density))
 BWA_LIVE_SETTER(spcap_density, float, bwa_set_spcap_focus(eng, spcap_focus, spcap_density))
+BWA_LIVE_SETTER(dbap_direction_exponent, float, bwa_set_dbap_direction_exponent(eng, v))
 BWA_LIVE_SETTER(spread_mode, SpreadMode, bwa_set_spread_mode(eng, (bwa_spread_mode)v))
 BWA_LIVE_SETTER(decorrelation, bool, bwa_set_decorrelation(eng, v))
 BWA_LIVE_SETTER(near_spread, float, bwa_set_near_spread(eng, v))
@@ -1429,7 +1431,7 @@ float BwaEngine::get_output_latency_seconds() const {
 }
 
 /* {measured, blocks, xruns, dropped_frames, driver_resyncs, late_blocks, stream_starves, peak_load,
- * device_lost}
+ * device_lost, room_eq_bypasses, room_eq_bypassed, eq_room_measured}
  * — a Dictionary rather than a fistful of getters, because these numbers only mean anything
  * TOGETHER: a count without `blocks` under it has no scale, and any of them without `measured` may
  * be zero simply because this configuration cannot see a dropout. */
@@ -1446,6 +1448,9 @@ Dictionary BwaEngine::get_health() const {
 	d["stream_starves"] = (int64_t)h.stream_starves;
 	d["peak_load"] = h.peak_load;
 	d["device_lost"] = h.device_lost != 0;
+	d["room_eq_bypasses"] = (int64_t)h.room_eq_bypasses;
+	d["room_eq_bypassed"] = h.room_eq_bypassed != 0;
+	d["eq_room_measured"] = h.eq_room_measured != 0;
 	return d;
 }
 
@@ -1910,6 +1915,7 @@ void BwaEngine::_bind_methods() {
 	M0(get_ended_events_dropped); M0(get_loop_events_dropped);
 	M(set_spcap_focus, "focus"); M0(get_spcap_focus);
 	M(set_spcap_density, "density"); M0(get_spcap_density);
+	M(set_dbap_direction_exponent, "p"); M0(get_dbap_direction_exponent);
 	M(set_spread_mode, "mode"); M0(get_spread_mode);
 	M(set_decorrelation, "on"); M0(get_decorrelation);
 	M(set_near_spread, "radius_m"); M0(get_near_spread);
@@ -2073,6 +2079,9 @@ void BwaEngine::_bind_methods() {
 			"set_spcap_focus", "get_spcap_focus");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "spcap_density", PROPERTY_HINT_RANGE, "0,16,0.1"),
 			"set_spcap_density", "get_spcap_density");
+	/* DBAP only. 1 = the default cardioid; 4 is the value under trial. 0 or less = 1. */
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "dbap_direction_exponent", PROPERTY_HINT_RANGE, "0,16,0.1"),
+			"set_dbap_direction_exponent", "get_dbap_direction_exponent");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "spread_mode", PROPERTY_HINT_ENUM, "Lobe,MDAP,Spectral"),
 			"set_spread_mode", "get_spread_mode");
 	ADD_PROPERTY(

@@ -148,6 +148,18 @@ classdef Source < handle
             bwa_mex('source_set_paused', obj.e_.handle(), obj.handle, paused);
         end
 
+        function setOnsetRamp(obj, on)
+            %SETONSETRAMP  Turn the 5 ms onset envelope on (the default) or off for verbatim playback.
+            %   On, every play fades in over a fixed 5 ms raised cosine from its start sample, the
+            %   same at any block size or start offset. Off, a play outputs the asset's samples
+            %   exactly from the start sample (the PsychPortAudio model), so an asset that does not
+            %   begin at zero clicks. Onset only: stop, pause, seek and fades still ramp. Survives
+            %   a play. The first block uses the position committed before the play: with
+            %   autocommit on, play and playAt commit a pending setPos first; with it off, commit
+            %   first yourself. Or route the source dry with src.raw('source_set_channel', k).
+            bwa_mex('source_set_onset_ramp', obj.e_.handle(), obj.handle, logical(on));
+        end
+
         function seek(obj, frame)
             bwa_mex('source_seek', obj.e_.handle(), obj.handle, uint64(frame));
         end

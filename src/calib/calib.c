@@ -4,6 +4,8 @@
 #include "dsp/sos.h"           /* BWA_SOS_MIN_MPS / BWA_SOS_MAX_MPS (the plausible-room guard) */
 #include "os/os.h"        /* os_fopen: UTF-8 paths on Windows */
 #include "core/frame.h"     /* BWA_ROOM_AHEAD / _UP / _RIGHT: the aiming sheet's angle convention */
+#include "core/rt.h"        /* BWA_MAX_COORD (the room_eq point's bound, the loader's) */
+#include "core/sane.h"      /* bwa_finite3_bounded */
 
 #include <cJSON.h>
 
@@ -843,7 +845,7 @@ int calib_eq(const float* ir, int nir, int first_refl, double fs, int ntaps, flo
 }
 
 int calib_write_eq(const char* in_path, const char* out_path, const float* taps, const uint16_t* lens,
-                   int n, int max_taps, char* err, size_t errcap) {
+                   int n, int max_taps, int eq_source, char* err, size_t errcap) {
     #define FAIL(msg) do { if (err && errcap) snprintf(err, errcap, "%s", msg); goto fail; } while (0)
     char* text = NULL; cJSON* root = NULL; char* outtext = NULL; int ok = 0;
     text = read_file(in_path, NULL);
@@ -854,6 +856,8 @@ int calib_write_eq(const char* in_path, const char* out_path, const float* taps,
     if (!cJSON_IsArray(speakers)) FAIL("calib: layout has no 'speakers' array");
     if (cJSON_GetArraySize(speakers) != n) FAIL("calib: speaker count does not match the measurements");
 
+    if (eq_source != LAYOUT_EQ_SPEAKER && eq_source != LAYOUT_EQ_ROOM) FAIL("calib: eq writer needs an eq source");
+    int any = 0;
     for (int i = 0; i < n; ++i) {
         cJSON* sp = spk_by_index(speakers, i);
         if (!sp) FAIL("calib: layout has no speaker record with that index");
@@ -864,8 +868,13 @@ int calib_write_eq(const char* in_path, const char* out_path, const float* taps,
             if (!arr) FAIL("calib: eq array alloc");
             for (int t = 0; t < m; ++t) cJSON_AddItemToArray(arr, cJSON_CreateNumber((double)taps[(size_t)i*max_taps + t]));
             cJSON_AddItemToObject(sp, "eq", arr);
+            any = 1;
         }
     }
+    /* every speaker's filter was just replaced, so the provenance is this run's (or gone with them) */
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "eq_source");
+    if (any && !cJSON_AddStringToObject(root, "eq_source", eq_source == LAYOUT_EQ_ROOM ? "room" : "speaker"))
+        FAIL("calib: eq_source alloc");
     outtext = cJSON_Print(root);
     if (!outtext) FAIL("calib: failed to serialize layout");
     FILE* f = os_fopen(out_path, "wb");
@@ -896,7 +905,7 @@ int calib_room_eq(const float* ir, int nir, int first_refl, double fs, int ntaps
 
 int calib_write_room_eq(const char* in_path, const char* out_path,
                         const MeasureEqSection* cuts, const int* counts, int n,
-                        int max_sections, char* err, size_t errcap) {
+                        int max_sections, const float* point, char* err, size_t errcap) {
     #define FAIL(msg) do { if (err && errcap) snprintf(err, errcap, "%s", msg); goto fail; } while (0)
     char* text = NULL; cJSON* root = NULL; char* outtext = NULL; int ok = 0;
     text = read_file(in_path, NULL);
@@ -937,6 +946,16 @@ int calib_write_room_eq(const char* in_path, const char* out_path,
             }
             cJSON_AddItemToObject(sp, "room_eq", arr);
         }
+    }
+    /* where the mic was: replaced with the cuts, and removed when the mic sat at the listening point
+     * (an old run's point would put the seat somewhere these cuts were not measured) */
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "room_eq_point_m");
+    if (point) {
+        if (!bwa_finite3_bounded(point, BWA_MAX_COORD)) FAIL("calib: refusing to write a non-finite room_eq point");
+        cJSON* pa = cJSON_CreateArray();
+        if (!pa) FAIL("calib: room_eq_point_m alloc");
+        for (int c = 0; c < 3; ++c) cJSON_AddItemToArray(pa, cJSON_CreateNumber(round((double)point[c] * 1e4) / 1e4));
+        cJSON_AddItemToObject(root, "room_eq_point_m", pa);
     }
     outtext = cJSON_Print(root);
     if (!outtext) FAIL("calib: failed to serialize layout");
@@ -1195,6 +1214,7 @@ int calib_write_room_eq_grid_skip(const char* in_path, const char* out_path, int
             cJSON_DeleteItemFromObjectCaseSensitive(sp, "room_eq");
         }
         cJSON_DeleteItemFromObjectCaseSensitive(root, "room_eq_grid");
+        cJSON_DeleteItemFromObjectCaseSensitive(root, "room_eq_point_m");   /* the static cuts' seat went with them */
         cJSON_AddItemToObject(root, "room_eq_grid", narr);
         narr = NULL;                                     /* root owns it now (fail must not double-free) */
     }

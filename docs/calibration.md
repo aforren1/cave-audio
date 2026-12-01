@@ -125,10 +125,11 @@ bwa_calibrate --layout survey.json --mic 0 1.7 0 --eq           --out cave_layou
 bwa_calibrate --layout cave_layout.roaming.json --room-eq-grid grid_rows.txt    # one placement per row
 ```
 
-- **Seated** (SPCAP or VBAP, fixed listener pose): trims and room correction both at the seat.
-  `--room-eq` is valid only for a listener who stays at the measurement point.
-- **Roaming** (DBAP plus tracking): trims aligned at the working-volume center at standing ear
-  height, speaker-only EQ. One point cannot room-correct a roam.
+- **Seated** (fixed listener pose, any panner): trims and room correction both at the seat.
+  `--room-eq` is valid only for a listener at the measurement point. The engine bypasses its LF
+  cuts while the listener is more than 0.25 m off that point, and brings them back within 0.15 m.
+- **Roaming** (tracking, with any panner): trims aligned at the working-volume center at standing
+  ear height, speaker-only EQ. One point cannot room-correct a roam.
 - **Roaming plus tracked room EQ**: `--room-eq-grid` accumulates LF modal cuts one mic placement at
   a time, every row of a positions file in one run. With `--track`, each row's measured position
   is its grid key; `--mic` still works for one placement. The engine interpolates the cuts at the
@@ -721,8 +722,9 @@ it. Do not expect it to be audible.
   `--zylia --eq` is refused: see "The ZM-1 as the trim mic".
 
 - **`--room-eq`**: room correction **at the mic position**, for a **static listener only** (the
-  fixed-observer SPCAP/VBAP deployments: one seat, one sweet spot; put the mic there, at ear
-  height). A roaming listener keeps plain `--eq`; the one-point objection above applies in full.
+  seated deployments: one seat, one sweet spot; put the mic there, at ear height). Any panner
+  works there. A roaming listener keeps plain `--eq`; the one-point objection above applies in
+  full.
   Two halves, split at 200 Hz so nothing is corrected twice:
   - **200 Hz and up**: `measure_correction_room` designs the `eq` FIR from a
     **frequency-dependent window**: each frequency's magnitude comes from the IR windowed to
@@ -742,10 +744,33 @@ it. Do not expect it to be audible.
   What no EQ fixes: **decay**. A ringing room still smears transients once its steady-state
   coloration is flattened. That stays a treatment problem; see `--room` above.
 
-  The wrong-file mistake fails loudly: **`bwa_start` refuses** a layout carrying `room_eq` sections
-  when the session renders a moving listener (the DBAP panner and/or a connected tracker). See
-  `bwa_last_error`. Load the roaming variant, recalibrate with `--room-eq-grid`, or run SPCAP/VBAP
-  with a fixed pose.
+  `--room-eq` records where the mic was in the top-level `room_eq_point_m`: the `--mic` position (or
+  the measured center with `--track`), else the listening point the mic sat at. It writes the point
+  either way, so a later edit to `listening_point_m`, or a centroid that moves after a re-survey,
+  does not move the point the cuts are judged against. It also tags the `eq` filter it writes with
+  `"eq_source": "room"`; plain `--eq` writes `"speaker"`. A file from before the tag that carries
+  both static cuts and `eq` filters loads as `"room"`, because only `--room-eq` writes that pair.
+
+  The engine does not trust the session to stay seated. It judges the pose it renders, every
+  block, on the audio thread, whether that pose came from a tracker or from `bwa_set_listener_pose`:
+
+  - **Bypass**: the listener is more than **0.25 m** from the measurement point
+    (`room_eq_point_m`, else `listening_point_m`, else the array centroid), or any extra listener
+    is set (`bwa_set_extra_listeners`). The cuts fit one seat.
+  - **Re-engage**: the listener is back within **0.15 m** and no extra listener is set. The gap
+    stops a listener parked near the edge from toggling.
+  - Either condition must hold for **0.5 s** of audio before anything changes, so one bad tracker
+    frame (a pose that drops to the origin) changes nothing. The cuts then glide at 24 dB/s, both
+    ways.
+
+  So a seated session where the person walks in after launch works: the cuts go out while the
+  pose is far, and come back once they sit. `bwa_health.room_eq_bypassed` shows the state and
+  `room_eq_bypasses` counts the trips. Measure at the listening point; the trim run warns when the
+  mic is more than 5 cm off it.
+
+  The bypass covers the `room_eq` cuts only. The room-windowed `eq` FIR stays on everywhere, and
+  `bwa_health.eq_room_measured` says when a layout carries one. For a roaming session, load the
+  roaming variant or recalibrate with `--room-eq-grid`.
 
 - **`--room-eq-grid [rows.txt]`**: **tracked room EQ**, the moving-listener answer to `--room-eq`'s modal
   half (Lindfors/Liski/Välimäki, JAES 2022, adapted to the tracked CAVE). One point can't room-EQ a
@@ -781,14 +806,14 @@ it. Do not expect it to be audible.
   At runtime the engine interpolates the depths at the **live listener position** every block
   (inverse-distance weights over the grid points). The align biquads glide toward them at
   24 dB/s: click-free by construction, fast enough to track a walk. `bwa_set_tracked_room_eq` is
-  the live kill switch (off glides to flat) for A/B on the rig. Works with every panner; `bwa_start`
-  has no objection to a grid in a moving session: that's the point.
+  the live kill switch (off glides to flat) for A/B on the rig. Works with every panner and with a
+  moving listener: that's the point.
 
   **Only** the 30–200 Hz modal band is tracked: the mid/HF room response decorrelates over
   centimeters, far too fast to interpolate between half-meter grid points. The `eq` FIR above stays
   the direct-sound speaker correction for moving installs. `room_eq` and `room_eq_grid` are mutually
   exclusive in one layout file (the loader rejects both together; the grid writeback removes a stale
-  static `room_eq` for you).
+  static `room_eq` and its `room_eq_point_m` for you).
 
 ## Speaker directivity from the vendor's simulation file
 

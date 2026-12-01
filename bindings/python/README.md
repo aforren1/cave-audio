@@ -98,8 +98,9 @@ reading this layer.
 Three places where a literal binding cannot express the C:
 
 - Out parameters become return values. A call that returns a boolean plus an out struct returns the
-  value on true and `None` on false, so `get_health()` returns `None` when the counters cannot mean
-  anything. A pair of out pointers returns a tuple, so `get_clock()` returns
+  value on true and `None` on false. `get_health()` is the exception: it always returns the struct,
+  with the boolean as its `measured` field, because some of its fields mean something either way.
+  A pair of out pointers returns a tuple, so `get_clock()` returns
   `(dsp_sample, host_time_ns)`.
 - Buffers are numpy arrays. `render_block` hands back a read-only view of the engine's own memory,
   and `source_push` takes a float32 array.
@@ -299,9 +300,10 @@ engine = bwa.Engine(sink=bwa.SinkType.WASAPI, device="Headphones (Realtek Audio)
                     sink_flags=bwa.SinkFlags.EXCLUSIVE | bwa.SinkFlags.EXACT_RATE)
 ```
 
-Check `Engine.health` after a session. It returns `None` when this configuration cannot observe a
-dropout at all, which is not a clean bill of health: a zero xrun count on its own cannot be told
-apart from never having measured.
+Check `Engine.health` after a session. Its `measured` field is false when this configuration cannot
+observe a dropout at all, which is not a clean bill of health: a zero xrun count on its own cannot be
+told apart from never having measured. The static room EQ fields (`room_eq_bypassed`,
+`room_eq_bypasses`, `eq_room_measured`) describe the render and are filled either way.
 
 ## Coordinates and units
 

@@ -76,6 +76,11 @@ engine core once and reuses it across cells. The core has no audio thread and no
 cell renders identically every run. The `valid` ctest pins both: a cell does not depend on which
 cell ran before it, and a cold engine renders the same cell as a warm one.
 
+A layout with static `room_eq` cuts is the one case where the engine's own state would carry
+between cells: it bypasses the cuts only after the listener has been 0.25 m off their measurement
+point for 0.5 s, then glides. So each cell puts the cuts straight into the state a listener settled
+at its solve position hears: bypassed past 0.25 m, engaged otherwise, with no hold and no glide.
+
 **The physical reference arm does not go through the engine.** Driving one speaker alone involves
 no panner and no knob. It is the floor everything else is quoted against, so it must not acquire
 dependencies on engine runtime state. It builds its feed the direct way
@@ -917,21 +922,70 @@ that the alignment delays were computed for one reference height. **Horizontal d
 tracking problem. Height is a placement and calibration problem.** Different failure, different
 remedy, and pooling them into one "off-center" number hides both.
 
-**The optimizer's proxy is trustworthy for some panners and not others.** `valid_re_proxy` computes
-the energy-vector direction error and Frank spread that `bwa_layout_tool` climbs, on the same cells
-the harness measures acoustically. Spearman ρ against the measurement:
+**No gain-domain proxy ranks the measurement on every array.** `bwa_layout_tool` scores and
+optimizes a layout on the energy vector: its direction error and its Frank spread. The `valid`
+ctest computes three direction proxies on the same cells the harness measures acoustically:
 
-| panner | rE direction (within position) | Frank spread |
-| --- | --- | --- |
-| DBAP | **0.82** | 0.45 |
-| SPCAP | 0.40 | 0.22 |
-| VBAP | 0.19 | **0.77** |
+- **bus**: the energy vector of the bus gains `g`.
+- **at mic**: the energy vector of what reaches the microphone, `g * gain_lin / d`
+  (`valid_re_proxy`). The layout tool scores `g / d`. The two agree wherever `gain_lin` is 1.
+- **coherent**: the same amplitudes summed as pressures with each speaker's arrival phase, read as
+  the active-intensity direction (`valid_coh_proxy`).
 
-So the axis worth optimizing is not the same for every panner. VBAP puts all energy on two or three
-speakers and gets direction right by construction, so image focus carries the variation. DBAP
-spreads energy over many speakers, so its direction error genuinely varies and tracks the acoustic
-outcome. `bwa_layout_tool` now defaults its focus weight and its badness-map metric per panner on
-exactly this basis, see `layout-authoring.md`.
+The table is the Spearman ρ of each proxy's direction error against the measured miss, within one
+listener position, averaged over the seven positions. It covers four arrays: the default grid as
+built (no trims, no delays), the grid with the delays a calibration writes, the grid with level
+also equalized at the reference point, and `examples/dome_24.json`.
+
+| array | panner | bus | at mic | coherent |
+| --- | --- | --- | --- | --- |
+| default grid, as built | DBAP | 0.82 | 0.60 | 0.97 |
+| | SPCAP | 0.40 | 0.15 | 0.73 |
+| | VBAP | 0.19 | 0.89 | 0.94 |
+| default grid, delays aligned | DBAP | 0.75 | 0.74 | 0.95 |
+| | SPCAP | 0.07 | 0.23 | 0.90 |
+| | VBAP | 0.56 | 0.46 | 0.83 |
+| default grid, delays and level aligned | DBAP | 0.53 | 0.75 | 0.92 |
+| | SPCAP | 0.47 | 0.51 | 0.85 |
+| | VBAP | 0.55 | 0.82 | 0.88 |
+| `dome_24.json` | DBAP | 0.26 | 0.36 | 0.97 |
+| | SPCAP | -0.02 | 0.01 | 0.96 |
+| | VBAP | 0.32 | 0.37 | 0.82 |
+
+Read it by column. The bus proxy ranks DBAP well on the grid as built (0.82) and poorly on the dome
+(0.26). The at-mic proxy ranks VBAP well on the grid as built (0.89) and poorly on the dome (0.37).
+Neither ranks SPCAP above 0.51 on any array. How well a gain-domain proxy agrees with the
+measurement depends on the layout and on where the listener stands. It is not a property of the
+panner. The Frank spread is the same: it reaches 0.77 for VBAP on the grid as built (bus weights)
+and 0.16 to 0.51 for VBAP on the other three arrays, for either weighting.
+
+Read alone, the first block suggests that direction error predicts DBAP and spread predicts VBAP.
+A second layout breaks that reading.
+
+The coherent proxy is 0.73 or higher in every cell. The reason is in what the instrument measures.
+The capsules add pressures, so the speakers' copies of one signal interfere, and the intensity
+direction follows that sum. An energy vector adds powers and cannot see the interference.
+
+The at-mic weight keeps the 1/d because calibration leaves it in. `bwa_calibrate` equalizes each
+speaker's sensitivity (level times distance), so identical speakers keep a trim near 0 dB and a far
+speaker stays quieter at the microphone than a near one. `valid_re_proxy` multiplies `gain_lin` in
+because the simulator plays identical speakers, so a trim there is a real level difference. The
+layout tool leaves it out, because on a rig the trim cancels a real sensitivity difference.
+
+Limits of this result:
+
+- It is simulation only: point sources in free field, no room.
+- The instrument is a first-order array analyzed from 400 Hz to 1200 Hz at one point. The result
+  says nothing about localization at high frequencies, about precedence, or about a head.
+- The coherent proxy models the ZM-1, not hearing. A high ρ here means it predicts what
+  `bwa_validate` will print.
+- Nobody has run this on the rig layout or with a real capture.
+
+Two consequences in `bwa_layout_tool`. Its per-panner defaults (the focus weight and the
+badness-map metric) came from the first block, so they are defaults with no measurement behind
+them. The values did not change. And the coherent proxy is available as an opt-in score
+(`--score <file> proxy=coherent`, or the badness map's third metric). It is not the default, and
+the optimizer does not use it. See [layout-authoring.md](./layout-authoring.md#scoring-and-the-observer-model).
 
 ## Limits
 

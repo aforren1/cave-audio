@@ -115,7 +115,7 @@ dsp = double(e.dsp_time_frames) - dsp0;
 
 if verbose
     h = e.health;
-    if isempty(h)
+    if ~h.measured
         fprintf('dropout counters: NOT measurable on this sink\n');
     else
         fprintf('xruns %d in %d blocks, peak load %.2f\n', h.xruns, h.blocks, h.peak_load);

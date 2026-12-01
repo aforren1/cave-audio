@@ -44,25 +44,28 @@ bwa_engine* bwaw_create(int profile, uint32_t sample_rate, uint32_t block_size, 
     return bwa_create(&d);
 }
 
-/* bwa_health into eight doubles, in the struct's own order:
+/* bwa_health into eleven doubles, in the struct's own order:
  * blocks, xruns, dropped_frames, driver_resyncs, late_blocks, stream_starves, peak_load,
- * device_lost. Returns bwa_get_health's own answer, which is "do these numbers MEAN anything" -
+ * device_lost, room_eq_bypasses, room_eq_bypassed, eq_room_measured. Returns bwa_get_health's own answer, which is "do these numbers MEAN anything" -
  * false on the manual sink and on a backend that cannot observe a dropout, and the web sink is
  * one of those (docs/backends.md rule 4, and worklet_sink.c says why). */
 EMSCRIPTEN_KEEPALIVE
-int bwaw_health(bwa_engine* e, double* out8) {
+int bwaw_health(bwa_engine* e, double* out11) {
     bwa_health h;
     memset(&h, 0, sizeof h);
     const bool ok = bwa_get_health(e, &h);
-    if (!out8) return ok ? 1 : 0;
-    out8[0] = (double)h.blocks;
-    out8[1] = (double)h.xruns;
-    out8[2] = (double)h.dropped_frames;
-    out8[3] = (double)h.driver_resyncs;
-    out8[4] = (double)h.late_blocks;
-    out8[5] = (double)h.stream_starves;
-    out8[6] = (double)h.peak_load;
-    out8[7] = (double)h.device_lost;
+    if (!out11) return ok ? 1 : 0;
+    out11[0]  = (double)h.blocks;
+    out11[1]  = (double)h.xruns;
+    out11[2]  = (double)h.dropped_frames;
+    out11[3]  = (double)h.driver_resyncs;
+    out11[4]  = (double)h.late_blocks;
+    out11[5]  = (double)h.stream_starves;
+    out11[6]  = (double)h.peak_load;
+    out11[7]  = (double)h.device_lost;
+    out11[8]  = (double)h.room_eq_bypasses;
+    out11[9]  = (double)h.room_eq_bypassed;
+    out11[10] = (double)h.eq_room_measured;
     return ok ? 1 : 0;
 }
 

@@ -41,6 +41,9 @@ void BwaBed::_ready() {
 	if (paused) {
 		bwa_bed_set_paused(ENG, bed, true);
 	}
+	if (!onset_ramp) {
+		bwa_bed_set_onset_ramp(ENG, bed, false);
+	}
 	push_orientation(); /* always: yaw 0 is world +Z, which a turned origin moves in the room */
 
 	owner->register_client(this); // for the engine-freed-first teardown order
@@ -324,6 +327,13 @@ void BwaBed::set_paused(bool p) {
 	}
 }
 
+void BwaBed::set_onset_ramp(bool on) {
+	onset_ramp = on;
+	if (LIVE) {
+		bwa_bed_set_onset_ramp(ENG, bed, on);
+	}
+}
+
 void BwaBed::set_orientation(const Vector3 &ypr) { orientation = ypr; }
 
 /* A node faces its -Z. Scene terms, so no registration here: the push adds it. */
@@ -404,6 +414,8 @@ void BwaBed::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_group"), &BwaBed::get_group);
 	ClassDB::bind_method(D_METHOD("set_paused", "paused"), &BwaBed::set_paused);
 	ClassDB::bind_method(D_METHOD("get_paused"), &BwaBed::get_paused);
+	ClassDB::bind_method(D_METHOD("set_onset_ramp", "on"), &BwaBed::set_onset_ramp);
+	ClassDB::bind_method(D_METHOD("get_onset_ramp"), &BwaBed::get_onset_ramp);
 	ClassDB::bind_method(D_METHOD("set_orientation", "yaw_pitch_roll"), &BwaBed::set_orientation);
 	ClassDB::bind_method(D_METHOD("get_orientation"), &BwaBed::get_orientation);
 	ClassDB::bind_method(D_METHOD("set_yaw_from_basis", "basis"), &BwaBed::set_yaw_from_basis);

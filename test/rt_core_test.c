@@ -1431,7 +1431,7 @@ int main(void) {
             uint64_t pos = 0;
             bwa_timestamp t0 = { pos, 0 }; rt_render(cs, bus, N, &t0); pos += N;   /* [0, N) */
             CHECK(total_l2() > 1e-3 && rt_source_is_playing(cs, h), "stop_at: audible before the schedule");
-            rt_source_stop_at(cs, h, (uint64_t)(3 * N));                      /* stop when the clock reaches 3N */
+            rt_source_stop_at(cs, h, (uint64_t)(2 * N + N / 2));              /* a stop inside [2N, 3N): its block fades */
             bwa_timestamp t1 = { pos, 0 }; rt_render(cs, bus, N, &t1); pos += N;   /* [N, 2N): armed, not yet reached */
             CHECK(rt_source_is_playing(cs, h), "stop_at: still playing before stop_at");
             bwa_timestamp t2 = { pos, 0 }; rt_render(cs, bus, N, &t2); pos += N;   /* [2N, 3N): the fade block */
@@ -1533,7 +1533,7 @@ int main(void) {
             rt_source_set_pos(cx, h, 1.f, 0.f, 1.f);
             rt_source_play (cx, h, sa, false);
             rt_source_queue(cx, h, sb, true);
-            rt_source_stop_at(cx, h, (uint64_t)(2 * N));                /* fires in block 2, where A ends */
+            rt_source_stop_at(cx, h, (uint64_t)(N + N / 2));            /* inside block 2 [N, 2N), where A ends: it fires there */
             rt_commit(cx);
             uint64_t pos = 0;
             bwa_timestamp t0 = { pos, 0 }; rt_render(cx, bus, N, &t0); pos += N;   /* block 1: A */
@@ -1696,10 +1696,11 @@ int main(void) {
             SoundData ok1c = make_test_pcm(1, 8 * N, 0.5f);
             CHECK(rt_sound_publish(ck, rs2, &ok1c), "held seek: publish mono under the held play");
             rt_commit(ck);
-            rt_render(ck, bus, N, &ts);                           /* gate ramps out (seek pending) */
-            rt_render(ck, bus, N, &ts);                           /* the seek lands at 4N, then 4N -> 5N */
+            /* The play has not sounded yet, so its first block starts the gate SHUT (seek pending)
+             * rather than fading new content out: the seek lands at once, then 4N -> 5N. */
+            rt_render(ck, bus, N, &ts);
             CHECK(rt_source_get_position(ck, hs2) == (uint64_t)(5 * N),
-                  "held seek: the seek survives the adoption (=> 5N; a lost seek reads 2N)");
+                  "held seek: the seek survives the adoption (=> 5N; a lost seek reads N)");
             rt_destroy(ck);
         }
     }

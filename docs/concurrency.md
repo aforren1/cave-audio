@@ -148,6 +148,13 @@ commands need no explanation here; the few that carry protocol do:
   re-dirties the voice, because the route IS the gain vector: `compute_gains` installs a one-hot
   vector instead of the panner's solve, which is what makes the switch ramp like any other gain
   change rather than click.
+- `CMD_SET_ONSET`: the per-source onset envelope (`bwa_source_set_onset_ramp`). It only sets a
+  sticky byte on the voice. Every `CMD_PLAY` sets a second byte, `onset_first`, and the first
+  `mix_voice` or `mix_bed` call that renders the play clears it: that block starts every gain ramp at its
+  target and decides whether the envelope runs. The decision waits for the mixer because the
+  targets for a new play are solved in that block, not when the command arrives. So a scheduled
+  start in a later block keeps the byte until its block, and the setting may arrive before or
+  after the play.
 
 `Cmd` is `type` + `handle` + a union of small payload arms (see rt.h).
 Most arms are a handle plus a bool or a float. `play` carries
@@ -481,8 +488,11 @@ with the device's planar buffer (`cave` and `cave_both`) or with `scratch26`
 9. **Master gain.** One ramped scalar over everything mixed so far, applied before
    align so the per-speaker trims stay calibrated. In `binaural` it also scales the
    direct field and the per-voice point taps.
-10. **Align.** `room_eq_track`, `listener_align_track` and `directivity_track` re-aim
-    their targets at the live listener, then `align_process`
+10. **Align.** `room_eq_static_track` decides whether a static `room_eq` is bypassed, from
+    the pose this block renders (the hysteresis and the 0.5 s hold are audio-thread state; the
+    result is published to `bwa_get_health` through two relaxed atomics). `room_eq_track`,
+    `listener_align_track` and `directivity_track` re-aim their targets at the live listener.
+    Then `align_process`
     ([`src/spatial/align.c`](../src/spatial/align.c)) runs the per-speaker output stage:
     correction FIR, room-EQ modal cuts, directivity comp, gain trim, delay line.
     `binaural` skips this whole step: its bus drives no physical speaker.
@@ -508,7 +518,12 @@ returning. Device output likewise goes through the `bwa_sink` abstraction
 buffers directly.
 
 `mix_voice` interpolates `gcur → gtarget` across the block, never slams the new
-vector in at block start (gains ramp, never jump). The `dirty` flag means a
+vector in at block start (gains ramp, never jump). A play's onset is the one place
+this takes another shape: the first block of a play starts every gain at its
+target, and a fixed 5 ms raised-cosine envelope on the voice's mono signal does
+the ramping instead, so the onset is the same at any block size and start
+offset. The one exception is opt-in and covers the onset only: a source with
+`bwa_source_set_onset_ramp` off starts at full gain, for verbatim playback. The `dirty` flag means a
 static source costs only the multiply-accumulate. End-of-buffer on a
 non-looping voice flips `playing` off; only oneshots (and steal fades) push
 `EVT_VOICE_ENDED`.
@@ -555,13 +570,23 @@ notice carrying the play's sequence, so `bwa_poll_ended` reports a stop exactly
 as it reports a natural end. A voice whose fade block also runs out of sound
 ends in the mixer first, posts that end's notice, and never reaches the
 finalize, so one play gives one notice. `CMD_STOP_AT` is the scheduled form:
-`rt_render` fires that same fade once a block reaches `stop_at` (block-granular,
-so it can't pop).
-**Starts** are symmetric: `CMD_PLAY` zeroes `gcur` (the final per-channel gain),
-so the first block ramps up from silence. A fresh voice is already zero (create
-memset), so this only fades in a *replayed* slot that would otherwise reuse the
-prior solve's gains and click on the asset's first sample. Only
-`CMD_SRC_DESTROY` hard-cuts. A paused voice still reads as playing.
+`rt_render` fires that same fade in the block that contains `stop_at`
+(block-granular, so it can't pop).
+**Starts** fade in too, but not on a block-long ramp. `CMD_PLAY` arms the
+onset (`onset_first`) and clears the voice's filter memories and its Doppler
+line (not the early-reflection ring, which rings out like the room would).
+The first block that mixes the play starts every gain at its target and runs a
+fixed 5 ms raised cosine over the mono signal, counted in output samples from
+the start sample (`onset_k`, one table read per sample, the table built at
+`rt_create`). A stream that has delivered nothing yet does not advance it. If
+that block finds the play cancelled (a stop, pause or seek already pending),
+the gate starts closed instead of fading the new content out, so the play
+renders nothing. A `stop_at` strictly after the start sample is not a cancel:
+`rt_render` marks it (`stop_late`) and the block sounds as the envelope times
+the stop's fade. Beds take the same envelope in `mix_bed`, on every SH channel
+before the decode, and `CMD_PLAY` also clears a bed's parametric-renderer state.
+Only `CMD_SRC_DESTROY` hard-cuts. A `CMD_PLAY` on a voice that is still sounding
+is not a fade either: the old content stops at the block boundary, unfaded. A paused voice still reads as playing.
 
 ### Async asset staging (held plays)
 

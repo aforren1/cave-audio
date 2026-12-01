@@ -1270,6 +1270,10 @@ if(BWA_BUILD_TESTS)
 
   add_executable(test_valid test/valid_test.c)
   target_link_libraries(test_valid PRIVATE bwa_core)
+  # the proxy block's fourth array; a CWD-relative guess skipped it wherever ctest ran from elsewhere
+  if(NOT CMAKE_CROSSCOMPILING)
+    target_compile_definitions(test_valid PRIVATE BWA_TEST_DOME_JSON="${CMAKE_SOURCE_DIR}/examples/dome_24.json")
+  endif()
   add_test(NAME valid COMMAND test_valid)
 
   # ---- with-SDK Steam Audio tests (each compiles the steam objects in + links phonon; see
@@ -1513,7 +1517,9 @@ if(BWA_BUILD_PLAYGROUND)
   # signal) + export cave_layout.json. The 3D room view (orbit + head view, picking, coverage) is
   # raylib; every control surface is Dear ImGui via rlImGui, themed like the station (bwa_theme.h),
   # with imgui_test_engine driving the panel under ctest (`--tests`). Compiles its own cJSON copy.
-  add_executable(bwa_layout_tool examples/layout_tool.cpp ${CJSON_C}
+  # src/spatial/dbap.c: --score's direction-exponent A/B (dbap_gains_dir) has no public call, and the
+  # DLL keeps its internals hidden, so the tool compiles the one pure, include-light solve itself.
+  add_executable(bwa_layout_tool examples/layout_tool.cpp ${CJSON_C} src/spatial/dbap.c
     ${rlimgui_SOURCE_DIR}/rlImGui.cpp ${BWA_IMGUI_SOURCES})
   target_include_directories(bwa_layout_tool PRIVATE src ${CJSON_INC} ${rlimgui_SOURCE_DIR} ${BWA_IMGUI_INC})  # src/: dsp/sos.h (the layout-carried speed of sound)
   # STB_IMAGE_WRITE_STATIC: raylib's rtextures embeds stb_image_write with external linkage, and so

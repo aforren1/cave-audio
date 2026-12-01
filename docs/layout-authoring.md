@@ -148,9 +148,9 @@ What pinning costs (your numbers will differ; the shape will not):
 - **Past that, more pins trade full-sphere mean for the plane**, and the extra plane gain
   is small and panner-dependent (VBAP can regress). The evidence is single runs of a
   stochastic climb, so read trends, not decimals.
-- **Judge VBAP's plane by spread, not direction error.** Against the acoustic
-  measurement, the [Frank spread](./glossary.md#frank-spread) predicts VBAP's
-  localization and direction error does not (see [validation.md](validation.md)).
+- **Read both direction error and spread for VBAP's plane.** Neither one ranks the
+  acoustic measurement on every array (see
+  [validation.md](validation.md#what-it-has-found-so-far)).
 - **Cross-compare with care.** `horizontal` carries a 1 m leash and `3d` a 3 m one,
   so a single-stage run and a staged run are not leash-matched. Comparisons within
   one condition are clean.
@@ -171,13 +171,59 @@ azimuth-weighted, not a plain angle; see [perceptual weighting](./glossary.md#pe
 sweet spot and never corrects for you walking away; a tracked one re-solves at your
 position every block. Scoring only at the sweet spot cannot see that difference at all,
 so the tool evaluates every panner across the whole listener grid. The **solve at**
-control picks which position it solves for: *auto* gives each panner its real behavior
-(DBAP tracked, SPCAP and VBAP fixed), and forcing a mode A/Bs the contrast. Sources sit
-at fixed world positions rather than following the listener, which is what makes an
-off-center score comparable to a centered one.
+control picks which position it solves for. *Auto* does what the engine does: it solves
+every panner at the listener. *Fixed sweet spot* is an install with no tracker, and
+forcing it A/Bs the contrast. It solves where the engine puts a listener with no pose:
+`listening_point_m`, else the speaker centroid, which need not sit at ear height.
+Headless, pass `solve=fixed`. Sources sit at fixed world positions rather than
+following the listener, which is what makes an off-center score comparable to a
+centered one. They sit 3 m from the sweet spot by default; `--score <file> src_r=<m>`
+moves them, and less than the array's radius puts them inside it.
+
+**Scores from before 2026-11-30 are not comparable with today's.** Three things changed
+that day. Auto used to solve SPCAP and VBAP at the sweet spot, which the engine never
+does. The rE vector weighed bus gains, not the level at the ear. And the perceptual
+error folded any miss past 90° back under 90°, so a front-back reversal scored about 0°.
+Now it splits the miss into azimuth and elevation and weights only the elevation part
+(by 0.3), never scoring more than the true angle. A reversal scores 180°, and so does a
+reversal tilted a few degrees up.
+
+Each panner row also prints a reversal count (weighted error over 90°, with the plain
+great-circle count beside it), a near-wall subset (the quarter of roam positions nearest
+the speakers, sources within 60° of straight across) and the near-wall energy that
+reaches the ear from behind. That last number stands in for precedence, which the score
+does not model.
+
+**The score weighs what reaches your ear, not the bus.** A speaker reaches a listener
+at `p` with its gain divided by its distance to `p`: `g / d_p`. The rE vector and the
+Frank spread use that level, everywhere in the tool: the Score board, the overlay, the
+badness map, the bed row and the optimizer cost. A speaker you stand next to counts as
+loud as it sounds.
+
+The 1/d is absolute, with no reference distance, because calibration leaves it in.
+`bwa_calibrate` equalizes each speaker's sensitivity (level times distance), so a far
+speaker stays quieter than a near one even at the listening point. Until 2026-12-01 the
+tool weighed `g * d_ref / d_p`, as if the trims equalized level at the listening point.
+On an array whose speakers sit at one distance from that point, like `dome_24.json`,
+the two forms give the same scores. On the cube grid the old form overweighted the far
+corners by up to 4.8 dB. **Re-score any layout with unequal speaker distances that was
+scored or optimized before 2026-12-01.** The array-sim monitor uses the same absolute
+form.
+
+The score does not read the file's `gain_db`. A measured trim corrects a speaker's
+sensitivity, so after it every speaker plays alike and the ear hears `g / d_p`. A plan
+has no trims. `valid_re_proxy` in `bwa_validate` does multiply the trim in
+(`g * gain_lin / d`). Its simulator plays identical speakers, so a trim there is a real
+level difference. The two forms agree on a file whose trims are all 0 dB, which both
+example layouts are.
+
+The score models level, not precedence: the near speaker also arrives
+first, and nothing here sees that. Tracked alignment (`bwa_set_tracked_align`) would
+undo part of the level term; the score does not model it.
 
 Worst-case numbers come mostly from the off-center and off-height cells. **Re-score any
-layout that was optimized against the sweet spot alone.**
+layout that was optimized against the sweet spot alone**, and any layout scored or
+optimized before 2026-11-30.
 
 **Scoring SPCAP scores a tuning, not just a geometry.** SPCAP's lobe sharpness is a
 runtime knob (`bwa_set_spcap_focus`), so the score has to know which value you mean. The
@@ -194,11 +240,26 @@ coverage shell answers "which directions work from here"; this answers "where ca
 stand". Good regions fade out, bad ones light up. Toggle **solve at** while watching it:
 a fixed solve draws an island around the sweet spot, a tracked one stays flat.
 
-The map's metric follows the panner, and so does the optimizer's **focus wt** default.
-The acoustic measurement in [validation.md](validation.md) is why. For DBAP, rE direction
-error predicts how well a cell localizes. For VBAP it barely does, and the
-[Frank spread](./glossary.md#frank-spread) (the predicted image width) predicts it instead.
-One global default would be wrong for two of the three panners. Both are overridable.
+The map's metric follows the panner by default, and so does the optimizer's
+**focus wt**: direction error and weight 0 for DBAP, the
+[Frank spread](./glossary.md#frank-spread) (the predicted image width) and weight 0.5 or
+1 for SPCAP and VBAP. No measurement backs these defaults. They came from a comparison
+on one layout, and on a second layout neither metric ranked the acoustic measurement
+for any panner (see [validation.md](validation.md#what-it-has-found-so-far)). The
+values did not change. Treat them as starting points and override them.
+
+**The coherent proxy is a second, opt-in metric.** It takes the same levels at the ear
+and sums them as pressures with each speaker's arrival phase, over the validation
+stimulus (420 Hz to 1150 Hz). The delays are geometric: arrivals equal at the engine's
+reference point, which is `listening_point_m` when the file declares one and the speaker
+centroid when it does not. A calibration with the microphone there writes the same delays
+for identical speakers. The tool's own save aligns at ear height above the origin when no
+point is declared, which can differ from the centroid. Headless,
+`--score <file> proxy=coherent` replaces each panner row's direction error with it; the
+spread, the bed row and the near-wall energy stay on the energy vector. In the GUI it is
+the map's third metric, "coherent direction error". In simulation it ranks what
+`bwa_validate` measures on every layout tried. It models the ZM-1 microphone, not
+hearing, so it is not the default and the optimizer never uses it.
 
 Scoring/coverage target the observer at **ear height** (the `obs ear y` slider, default
 1.4 m; a real head, not the floor). The **C** coverage overlay shades a direction
@@ -247,7 +308,9 @@ face front, so aiming everything at the wedge buys nothing. VBAP is the exceptio
 fixed solve gains from tighter frontal triangulation, so a staged `visual,3d` run beats a
 direct `3d` run inside the wedge, for a few degrees of full-sphere worst case. A wedge-only
 run collapses outside the wedge for both panners. When a collaborator proposes a narrow
-objective, run both and read the two `--score` columns before you commit.
+objective, run both and read the two `--score` columns before you commit. These results
+predate the 2026-11-30 scoring changes (VBAP solved at the sweet spot, bus gains, and an
+error that forgave reversals), and nobody has rerun them.
 
 ### Observer token, radial pass, and the guard
 
@@ -281,8 +344,9 @@ lets DBAP slip": optimize DBAP first, then `--optimize L.json vbap 3d guard=dbap
 The guard baseline is wherever the stage starts, so guarding from an unoptimized
 layout protects very little. The stage report prints the guard's before/after
 scores next to the target's. This recipe is the best two-panner mechanism the tool has.
-On the default dome it matches a pure-VBAP run's mean, beats its worst case (the warm
-start plus the constraint act as a regularizer), and holds DBAP close to its own optimum.
+On the default dome it matched a pure-VBAP run's mean, beat its worst case (the warm
+start plus the constraint act as a regularizer), and held DBAP close to its own optimum.
+That was under the scoring before 2026-11-30, and nobody has rerun it.
 
 The climb is greedy by default: it accepts only improving moves, and the step
 shrinks when progress stalls. That makes it local. Identical inputs land in different
@@ -349,7 +413,7 @@ case. The recipe that works is the guard again: from the DBAP optimum,
 `--optimize L.json dbap 3d bed=3 guard=dbap` gives the best bed score without letting
 DBAP slip. The guard evaluates the
 panner alone (the bed term is excluded from it by design), so "best bed, don't
-let DBAP slip" means exactly that.
+let DBAP slip" means exactly that. Both results come from the scoring before 2026-11-30.
 
 ### The multi-consumer pipeline
 
@@ -372,11 +436,14 @@ so the production panner holds it throughout. The middle consumer stays in the
 later stages' objective, which protects it softly.
 
 This pipeline's output is the SHARED-array answer: one surveyed layout, and each
-use case picks its renderer on top (tracked DBAP for a roaming session, SPCAP or
-VBAP fixed-solve for a seated one, the bed renderer for ambisonic content).
+use case picks its renderer on top (a point-source panner, seated or roaming, and the
+bed renderer for ambisonic content). The pipeline climbs DBAP first because it is the
+engine default. If you ship SPCAP
+([spatialization.md: Which panner to pick](./spatialization.md#which-panner-to-pick)),
+put `spcap` in step 1 and guard it instead.
 The shared layout costs a seated user little against a dedicated seated-only
 array, while a seated-only array is unusable for everyone else. Verify any use case's slice of the same file with
-`--score L.json [condition] [fixed|moving] [allrad|epad|layout] [maxre]`.
+`--score L.json [condition] [fixed|moving] [allrad|epad|layout] [maxre] [solve=fixed] [src_r=<m>]`.
 
 ### Leash and ear height
 

@@ -61,6 +61,10 @@ test("health is reported, and says honestly whether it MEANS anything", () => {
   assert.equal(typeof h.measured, "boolean");
   assert.equal(h.deviceLost, 0);
   assert.ok(h.peakLoad >= 0);
+  // the render-side fields: no layout file, so no static room_eq and no eq filter
+  assert.equal(h.roomEqBypassed, 0);
+  assert.equal(h.roomEqBypasses, 0);
+  assert.equal(h.eqRoomMeasured, 0);
 });
 
 test("handles are generation-gated: a destroyed source is inert, not a crash", () => {

@@ -833,6 +833,58 @@ int main(void) {
         }
     }
 
+    /* 7a2b. static room_eq bypass and re-engage (align_room_eq_bypass): once a re-engage LANDS, the
+     * section must be the exact static filter again, not the ladder-form rebuild the glide used (same
+     * response, different last bits). Two aligners from one layout: B goes out and back while its
+     * input is silent, so its biquad state stays exactly zero and only its coefficients can differ;
+     * then both take the same signal and must agree bit for bit. align_room_eq_snap is pinned the
+     * same way. */
+    {
+        static Layout RS; layout_default(&RS);
+        for (int k = 0; k < 3; ++k) {
+            RS.speakers[k].room_eq_count = 2;
+            RS.speakers[k].room_eq[0].fc = 63.f + 7.f * k; RS.speakers[k].room_eq[0].gain_db = -9.f; RS.speakers[k].room_eq[0].q = 3.f;
+            RS.speakers[k].room_eq[1].fc = 141.f;          RS.speakers[k].room_eq[1].gain_db = -4.5f; RS.speakers[k].room_eq[1].q = 5.f;
+        }
+        Aligner* a = align_create(CH, &RS, RATE);
+        Aligner* b = align_create(CH, &RS, RATE);
+        Aligner* s = align_create(CH, &RS, RATE);
+        CHECK(a && b && s && align_room_eq_static(b), "align_create (static room_eq bypass)");
+        if (a && b && s) {
+            enum { BN = 256 };
+            static float ba[CH * BN], bb[CH * BN], bs[CH * BN];
+            align_room_eq_bypass(b, 1);
+            align_room_eq_snap(s, 1);
+            for (int i = 0; i < 120; ++i) {                   /* 0.64 s: out past 9 dB at 24 dB/s */
+                memset(ba, 0, sizeof ba); memset(bb, 0, sizeof bb); memset(bs, 0, sizeof bs);
+                align_process(a, ba, BN); align_process(b, bb, BN); align_process(s, bs, BN);
+            }
+            align_room_eq_bypass(b, 0);
+            align_room_eq_snap(s, 0);
+            for (int i = 0; i < 120; ++i) {                   /* ... and back in, landed */
+                memset(ba, 0, sizeof ba); memset(bb, 0, sizeof bb); memset(bs, 0, sizeof bs);
+                align_process(a, ba, BN); align_process(b, bb, BN); align_process(s, bs, BN);
+            }
+            uint32_t rng = 4242u;
+            int same_b = 1, same_s = 1, moved = 0;
+            for (int i = 0; i < 40; ++i) {
+                for (int n = 0; n < CH * BN; ++n) {
+                    rng = rng * 1664525u + 1013904223u;
+                    ba[n] = bb[n] = bs[n] = (float)(rng >> 8) / 16777216.f - 0.5f;
+                }
+                const float in0 = ba[0];
+                align_process(a, ba, BN); align_process(b, bb, BN); align_process(s, bs, BN);
+                if (memcmp(ba, bb, sizeof ba)) same_b = 0;
+                if (memcmp(ba, bs, sizeof ba)) same_s = 0;
+                if (ba[0] != in0) moved = 1;
+            }
+            CHECK(moved, "the static cuts act on the signal (else the comparison is empty)");
+            CHECK(same_b, "a re-engage that lands is the exact static filter again (bit for bit)");
+            CHECK(same_s, "a snapped re-engage is the exact static filter too");
+        }
+        align_destroy(a); align_destroy(b); align_destroy(s);
+    }
+
     /* 7a3. tracked room EQ (room_eq_grid ladder): align SLEWS each section toward the targets set by
      * align_room_eq_targets (24 dB/s) — a -12 dB target glides in (the first 0.25 s window sits
      * mid-slew, not already cut), lands at depth, and releases back to flat. Windowed RMS of a 100 Hz

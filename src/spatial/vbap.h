@@ -1,9 +1,9 @@
 /*
  * vbap.h — Vector Base Amplitude Panning point panner: the 2-3 nearest speakers of the hull triangle
  * containing the source's bearing carry it (constant power), with the same distance attenuation as
- * DBAP. Sharpest localization of the three panners, but direction-based -> a FIXED-observer panner
- * (like SPCAP). The listener-relative triangulation is cached and rebuilt only on listener/layout
- * change, so the per-voice solve is alloc/lock-free. Falls back to DBAP for a non-triangulable array
+ * DBAP. Sharpest localization of the three panners. Like DBAP and SPCAP it solves at the tracked
+ * listener: the listener-relative triangulation is cached and rebuilt on listener/layout change
+ * (most blocks for a tracked listener), so the per-voice solve is alloc/lock-free. Falls back to DBAP for a non-triangulable array
  * or a source at the listener. See docs/spatialization.md.
  */
 #ifndef BWA_VBAP_H

@@ -143,6 +143,10 @@ func _test_engine_knobs() -> void:
 	engine.spcap_focus = 0.0     # 0 = back to the geometry-derived default
 	engine.spcap_density = 0.0
 	_check(is_equal_approx(engine.spcap_focus, 0.0), "spcap_focus default sentinel did not round-trip")
+	_check(is_equal_approx(engine.dbap_direction_exponent, 1.0), "dbap_direction_exponent should default to 1")
+	engine.dbap_direction_exponent = 4.0
+	_check(is_equal_approx(engine.dbap_direction_exponent, 4.0), "dbap_direction_exponent did not round-trip")
+	engine.dbap_direction_exponent = 1.0
 
 	engine.dual_band = false
 	engine.decorrelation = false
@@ -1155,6 +1159,12 @@ func _test_clock() -> void:
 	# here is the counter working - a push source that runs dry renders silence indistinguishable
 	# from the end of a clip, which is the whole reason the two are counted separately.
 	_check(health["stream_starves"] >= 0, "stream_starves should be a count")
+	# the render-side fields are present whatever `measured` says; this demo's layout carries no
+	# static room_eq, so nothing can be bypassed
+	_check(health.has("room_eq_bypassed") and health["room_eq_bypassed"] == false,
+		"room_eq_bypassed should read false without static room_eq")
+	_check(health.has("room_eq_bypasses") and health["room_eq_bypasses"] == 0, "room_eq_bypasses should be 0")
+	_check(health.has("eq_room_measured"), "eq_room_measured should be reported")
 	if not _manual:
 		_check(health["blocks"] > 0, "the null sink should have counted blocks")
 	_check(engine.get_output_latency_seconds() == 0.0, "no device means no latency in seconds either")

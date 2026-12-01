@@ -59,9 +59,10 @@ nDisplay cluster run on one machine. It has not been on the rig.
 The catalog, with the calls behind each item, is
 [docs/api.md, "Feature overview"](./docs/api.md#feature-overview). In short:
 
-- **Spatialization**: listener-relative DBAP (distance-based amplitude panning) re-solved
-  every block from the tracked head. SPCAP (speaker-placement correction amplitude
-  panning) and VBAP (vector base amplitude panning) are there for a fixed listener.
+- **Spatialization**: three listener-relative panners, each re-solved every block from
+  the tracked head: DBAP (distance-based amplitude panning, the default), SPCAP
+  (speaker-placement correction amplitude panning, the recommended one) and VBAP
+  (vector base amplitude panning).
 - **Source extent**: angular spread (a lobe, or an MDAP (multiple-direction amplitude
   panning) ring) or a metric size, with velvet-noise decorrelation, a hole-aware floor and
   a multi-listener compromise for up to 4 occupants.

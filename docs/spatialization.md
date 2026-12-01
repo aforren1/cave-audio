@@ -3,17 +3,19 @@
 This doc defines most of the engine's spatial vocabulary. For a one-line lookup of any term here,
 or of one this doc uses without defining, see [glossary.md](./glossary.md).
 
-## Why DBAP, not ambisonics, for point sources
+## Why tracked panning, not ambisonics, for point sources
 
 The observer moves across a ~3×3 m area inside the array. Ambisonics is a
 single-sweet-spot format: correct only at the decode origin, with no real near-field
 behavior. Off-center, the nearest speaker dominates and the image collapses. So the
 engine pans localized point sources **object-based**. It recomputes the gains per
-frame from the **tracked listener position**.
+frame from the **tracked listener position**. All three panners work this way:
+`rt.c` hands DBAP, SPCAP and VBAP the same live listener.
 
-DBAP (Distance/Direction-Based Amplitude Panning) beats textbook VBAP here because it
-works directly from speaker and source **positions**. It degrades gracefully when the
-listener is off-center, instead of assuming a listener fixed at the array origin.
+DBAP (Distance/Direction-Based Amplitude Panning) is the default. It works directly
+from speaker and source **positions** and needs no triangulation. Textbook VBAP
+assumes a listener fixed at the array origin. The engine's VBAP and SPCAP do not:
+they re-solve at the tracked listener too.
 
 The formulation below is a house design. Its two load-bearing departures from
 the original Lossius DBAP have published support. Sundstrom (I3DA 2021,
@@ -28,12 +30,16 @@ level, and exterior injectivity.
 
 The sweet-spot claim is measured, not just argued. The layout tool's bed metric
 (`bwa_bed_gains_batch`, the engine's real AllRAD/EPAD builds; see
-[layout-authoring.md](./layout-authoring.md#beds-in-the-cost)) scores one co-optimized 26-speaker layout
-at 2.4°/8.1° mean/worst [rE error](./glossary.md#re-error) for a sweet-spot listener and 14.4°/52.5° over
-the 3×3 m roam, against 5.0°/25.5° for tracked DBAP on the same speakers. The
-static decode is the best render on the array at the center, and it loses 3× to the
-tracked panner everywhere else. The physics sets that scale. An order-N decode
-reconstructs the field only within roughly N·c/(2πf) of the center, about 16 cm
+[layout-authoring.md](./layout-authoring.md#beds-in-the-cost)) scores the AllRAD decode
+on `examples/dome_24.json` at 2.7°/9.3° mean/worst [rE error](./glossary.md#re-error)
+for a sweet-spot listener and 15.9°/54.9° over the 3×3 m roam. Over the same roam,
+tracked DBAP scores 5.0°/43.5°, tracked VBAP 6.6°/58.1° and tracked SPCAP 8.4°/54.2°.
+At the center the static decode has the best worst case on the array, and its mean is
+within 0.2° of the best panner's. Off-center it loses
+1.9 to 3.2 times on the mean to every tracked panner. These are the 2026-12-01 scores,
+with point sources 3 m out, just outside the 2 m dome. For what the score models, see
+[Which panner to pick](#which-panner-to-pick). The physics sets that scale. An order-N
+decode reconstructs the field only within roughly N·c/(2πf) of the center, about 16 cm
 at 1 kHz for 3rd order. No order the CAVE's 24 speakers can drive reaches a 3 m working
 volume.
 
@@ -43,21 +49,25 @@ Fixed-observer installs are a supported mode. The case above is the *moving*,
 tracked listener. A seated install needs no extra machinery. Leave tracking off and
 set the listener once to the sweet spot. You can also leave the pose unset: the
 default is the layout's nominal listening point (`listening_point_m`, else the array
-centroid). DBAP is position-based, so it pans correctly for that fixed point, unlike an
-origin-only ambisonic decode. The layout tool's `V` key scores either observer model
+centroid). Every panner solves for that fixed point, unlike an origin-only ambisonic
+decode. At the sweet spot SPCAP scores best on both example layouts: 2.5° mean rE error
+on `dome_24.json` and 2.4° on the cube grid, against DBAP's 3.5° and 2.9°. The layout
+tool's `V` key scores either observer model
 ([layout-authoring.md](./layout-authoring.md#scoring-and-the-observer-model)).
 
-### SPCAP: the fixed-observer panner
+### SPCAP
 
-For best-in-class fixed-observer quality, **SPCAP** (speaker-placement correction
-amplitude panning) is a selectable panner: `bwa_set_panner(e, BWA_PAN_SPCAP)`
-(`spcap.c`, next to `dbap.c` behind the bus seam). It weights every speaker by a
+**SPCAP** (speaker-placement correction amplitude panning) is a selectable panner:
+`bwa_set_panner(e, BWA_PAN_SPCAP)` (`spcap.c`, next to `dbap.c` behind the bus
+seam). It is the recommended panner, seated or roaming; see
+[Which panner to pick](#which-panner-to-pick). It weights every speaker by a
 smooth lobe `((1+cos)/2)^focus` toward the source's bearing from the listener.
 Then it scales by a per-speaker **placement correction** `1/local-density`, so a
 *cluster* of speakers doesn't pull the image toward it. Finally it normalizes for
 constant power, with the same distance attenuation as DBAP. The engine caches the
-correction and rebuilds it only when the listener or layout changes, so the
-per-voice solve stays alloc/lock-free.
+correction and rebuilds it when the listener or layout changes. A tracked listener
+moves most blocks, so expect a rebuild most blocks: O(N²), with no allocation and no
+lock.
 
 **The lobe width follows the array.** The default `focus` comes from the geometry.
 Measure the mean angle from each speaker to its nearest neighbor, seen from the
@@ -81,11 +91,11 @@ They are inert under DBAP and VBAP, which have no lobe.
 ### VBAP and the convex hull
 
 **VBAP** (`BWA_PAN_VBAP`, `vbap.c`) is also selectable: the 2-3 speakers of the
-hull triangle containing the source carry it. Sharpest of the three, also
-fixed-observer. It needs a clean triangulation (it falls back to DBAP for a
+hull triangle containing the source carry it. Sharpest of the three, and tracked
+like the other two. It needs a clean triangulation (it falls back to DBAP for a
 non-triangulable array) and has VBAP's direction-dependent source-width artifact,
-so SPCAP stays the recommended fixed-observer default on an irregular survey. Pick
-VBAP when pinpoint sweet-spot localization is the priority. It shares the
+so SPCAP stays the recommended panner on an irregular survey. Pick VBAP when
+pinpoint localization is the priority and the array triangulates cleanly. It shares the
 convex-hull + VBAP solve (`hull.c`) with AllRAD's decode. It is also the optimal
 *sparse* panner: with non-negative gains, the solution that minimizes the sum of the
 speaker gains (the l1 norm) is exactly VBAP over a Delaunay triangulation (Franck, Wang
@@ -106,9 +116,109 @@ the far faces already cover those bearings.
 
 ### Which panner to pick
 
-**Pick DBAP for a moving observer, SPCAP for a fixed one.** The layout tool's
-preview `B` key A/Bs the panners live, with the focus and density sliders beside
-it.
+**Pick SPCAP, seated or roaming.** The default is still DBAP. Changing the default is
+a separate decision, not made yet.
+
+The old advice was "DBAP for a moving observer, SPCAP for a fixed one". It rested on a
+scoring mistake: the layout tool solved SPCAP and VBAP at the sweet spot, while the
+engine solves every panner at the tracked listener. The new advice rests on one by-ear
+case and a model, so treat it as a strong lead, not a settled result.
+
+The by-ear case (2026-11-30): a listener stood between an emitter and a wall, with
+the emitter across the room. Under DBAP the sound came from the wall behind them.
+Under SPCAP it came from the emitter.
+
+The mechanism is DBAP's direction term, `0.5 + 0.5·cos` (see
+[Implemented formulation](#implemented-formulation-dbapc)). It is a first-order
+cardioid: only 12 dB down in energy at 120 degrees, and zero only at 180. A source far
+from every speaker gets a nearly flat proximity term, so the cardioid decides, and some
+energy lands on the speakers behind you. Near a wall those speakers are close. At
+0.5 m against 3 m they gain about 15 dB from 1/r, and they arrive about 7 ms early, so
+precedence pulls the image to them too. SPCAP's lobe at the cube grid's derived focus
+(12.7) is about 77 dB down at 120 degrees, so almost nothing reaches the wall behind you.
+
+The layout tool's score shows where the model agrees. Each cell is the mean/worst rE
+error in degrees over the 27-point roaming grid, every panner tracked. Each speaker
+counts at its level at the ear: its gain divided by its distance to the listener. A front-back reversal scores 180°, and an elevation
+miss counts 0.3 times as much as the same miss in azimuth. Sources sit at the given
+distance from the center (`--score <file> src_r=<m>`):
+
+| Layout | Sources | DBAP | SPCAP | VBAP |
+|---|---|---|---|---|
+| `dome_24.json` (2 m radius) | 1.0 m, inside | 19.9 / 103.8 | 5.3 / 40.4 | 3.7 / 36.3 |
+| | 1.5 m, inside | 11.3 / 74.9 | 6.8 / 50.7 | 4.9 / 59.3 |
+| | 3.0 m, outside | 5.0 / 43.5 | 8.4 / 54.2 | 6.6 / 58.1 |
+| cube grid (`cave_layout.json`) | 1.0 m, inside | 15.2 / 120.4 | 4.7 / 25.0 | 3.4 / 17.4 |
+| | 1.5 m, on the faces | 9.5 / 70.3 | 5.4 / 43.6 | 4.5 / 46.8 |
+| | 3.0 m, outside | 5.4 / 34.5 | 7.7 / 47.7 | 7.4 / 46.9 |
+
+These are the 2026-12-01 scores. The cube grid's rows moved that day, when the level at
+the ear stopped assuming trims that equalize level at the listening point (see
+[layout-authoring.md](./layout-authoring.md#scoring-and-the-observer-model)). The dome's
+speakers sit at one distance from that point, so its rows did not move.
+
+Inside the array, where the by-ear case happened, SPCAP beats DBAP by 1.7 to 3.8 times
+on the mean. DBAP's worst cells there are front-back reversals: 104° on the dome and
+120° on the cube grid with sources 1 m out. No panner reverses a source at 1.5 m or
+farther.
+
+Outside the array the order changes. With sources beyond the speakers, DBAP scores best
+on the mean and SPCAP worst. There, SPCAP solved once at the listening point also beats
+SPCAP solved at the listener: 4.3° against 8.4° mean on `dome_24.json`, and 5.3° against
+7.7° on the cube grid. A center solve picks the speakers nearest the source's position.
+A tracked solve near a wall aims between near speakers far apart in angle (the first
+weak spot below). Flattening the density correction closes about 1° of that gap (7.2°
+against 8.4° on the dome). A sharper focus does not close it either (focus 20 on the
+dome: 7.5° tracked against 5.6° fixed).
+
+Inside the array that flips back. The tracked solve wins for every panner: SPCAP at 1 m
+scores 5.3° tracked against 26.8° fixed on the dome.
+
+**A sharper DBAP.** Raising DBAP's direction term to a power p,
+`((1 + cos) / 2)^p`, cuts the energy that reaches you from speakers behind you. The
+engine exposes p live as `bwa_set_dbap_direction_exponent`. The default stays 1, the
+cardioid, and at 1 the render is bit-identical to before, so nothing changes until you set
+it. p = 4 is not the default either: it waits on the by-ear A/B below. The playground and
+the layout tool's preview have a slider for it beside the panner switch, and the
+playground's ABX scene has "DBAP p = 4 vs SPCAP". The layout tool scores any p
+(`--score <file> dbap_dir=<p>`, or the same slider). In the
+model, p = 2 or more removes every front-back reversal on both layouts. At p = 4, with
+sources 3 m out, the energy from behind drops about 20 dB, to SPCAP's level or below,
+and the mean costs about 1° and still beats SPCAP: 6.1° against 8.4° on the dome, 6.5°
+against 7.7° on the cube grid. Inside the array p = 4 does not reach SPCAP (12.2°
+against 5.3° on the dome, sources 1 m out), and its energy from behind stays about 8 dB
+above SPCAP's. A hybrid, SPCAP for sources inside the speakers and DBAP outside with a crossfade
+between, gains 0.3° or less over the better single panner, so the engine does not have
+one. If your sources sit at or beyond the walls, a by-ear A/B of DBAP at p = 4 against
+SPCAP is the open question.
+
+VBAP scores best on the mean inside the array. Do not read that as a win: the rE
+score does not rank the simulated acoustic measurement reliably for any panner
+([validation.md](./validation.md#what-it-has-found-so-far)), and VBAP has the width
+artifact above.
+
+The score models level at the ear, not precedence, so it still flatters a panner that
+leaks onto near speakers. Tracked alignment (`bwa_set_tracked_align`, off by default)
+would undo part of the level term, within ±6 dB. The score does not model that either.
+
+**SPCAP's open weak spots.** Check these on the rig before you trust it
+([hardware-validation.md](./hardware-validation.md#stage-5-by-ear-checks)):
+
+- **Walking along a wall with a still source.** The default focus comes from the
+  speaker spacing seen from the listening point. Near a wall the nearest speakers sit
+  farther apart in angle, so the narrow lobe can fall between them and jump from one
+  to the next. On `dome_24.json` the model's worst SPCAP cells are this case: a corner
+  listener half a meter from the dome, with sources beyond the near wall.
+  `bwa_set_spcap_focus` widens the lobe. In the model that costs mean accuracy (focus 8
+  scores 10.3° against 8.4° at the default, sources 3 m out), because a wider lobe leaks
+  toward the near speakers again.
+- **A source close to one speaker.** SPCAP pans by bearing only. DBAP's proximity term
+  pulls such a source onto that speaker; SPCAP does not.
+- **A source passing quickly by the head.** The bearing swings fast, and the narrow lobe
+  hands the source from speaker to speaker. Listen for steps.
+
+The layout tool's preview `B` key A/Bs the panners live, with the focus and density
+sliders beside it.
 
 ### Array holes, and why the panner has no imaginary speakers
 
@@ -404,8 +514,9 @@ in order:
 - **Correction FIR** (`eq`, up to `BWA_EQ_TAPS` = 512 taps): the speaker-flattening
   inverse EQ written by `bwa_calibrate --eq`. Applied before the gain+delay.
 - **LF room-EQ cuts** (`room_eq`, up to `BWA_ROOM_EQ_MAX` = 8 sections): RBJ peaking
-  cuts for room modes, written by `--room-eq`. Static-listener installs only. Also
-  before the gain+delay.
+  cuts for room modes, written by `--room-eq`. Seated installs only: while the listener is more
+  than 0.25 m from the measurement point, or an extra listener is set, they glide to bypass, and
+  they come back within 0.15 m. Also before the gain+delay.
 - **Directivity comp**: a broadband gain plus a high shelf from the layout's `directivity`
   model, re-aimed at the tracked listener. Calibration does not write it. See
   "Compensating speaker directivity for the tracked listener" below.

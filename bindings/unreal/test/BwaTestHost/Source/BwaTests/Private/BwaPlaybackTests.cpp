@@ -570,7 +570,7 @@ bool FBwaPlayAtOnset::RunTest(const FString&)
 	Em->PlayAt(Start);
 	TestEqual(TEXT("silent until then"), Em->GetPlayheadFrames(), (int64)0);
 	const int64 Heard = FirstAudible(W, 0, 40);
-	// The gains ramp up from silence over the first block, so the first sample may be exactly 0.
+	// The onset envelope is exactly 0 on the start sample, so the first non-zero one is the next.
 	TestTrue(*FString::Printf(TEXT("first audible sample %lld, scheduled %lld"), Heard, Start), Heard >= Start && Heard <= Start + 1);
 
 	// A start in the past plays at once.

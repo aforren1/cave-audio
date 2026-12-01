@@ -531,12 +531,16 @@ int calib_eq(const float* ir, int nir, int first_refl, double fs, int ntaps, flo
 
 /* Write per-speaker correction FIRs into the layout JSON as each speaker's "eq" array (replacing any
  * prior), preserving everything else. `taps` is n * max_taps row-major; `lens[i]` taps for speaker i
- * (0 = remove its eq). The file's speaker count must equal `n`. Returns 1 / 0. */
+ * (0 = remove its eq). The file's speaker count must equal `n`. `eq_source` is LAYOUT_EQ_SPEAKER
+ * (calib_eq: direct-gated) or LAYOUT_EQ_ROOM (calib_room_eq's FIR: room-windowed), written as the
+ * top-level "eq_source" ("speaker" / "room"), or removed when no speaker keeps a filter. Returns 1 / 0. */
 int calib_write_eq(const char* in_path, const char* out_path, const float* taps, const uint16_t* lens,
-                   int n, int max_taps, char* err, size_t errcap);
+                   int n, int max_taps, int eq_source, char* err, size_t errcap);
 
 /* STATIC-LISTENER room correction (docs/calibration.md): only valid when the listener sits at the
- * measurement point (the fixed-observer SPCAP/VBAP deployments). Produces BOTH halves from one IR:
+ * measurement point (a seated deployment, any panner: the engine glides its cuts to bypass while
+ * the listener is more than 0.25 m off that point, and back under 0.15 m). Produces BOTH halves
+ * from one IR:
  *   taps — a correction FIR from a frequency-dependent window (direct-gated at HF == the speaker EQ
  *          above; growing to include the room toward LF), covering 200 Hz up, boost-capped at +3 dB;
  *   cuts — LF modal peaking CUTS (30..200 Hz), where modes are minimum-phase and correctable.
@@ -546,10 +550,12 @@ int calib_room_eq(const float* ir, int nir, int first_refl, double fs, int ntaps
 
 /* Write per-speaker LF modal cuts into the layout JSON as each speaker's "room_eq" array of
  * { fc, gain_db, q } objects (replacing any prior; count 0 = remove). `cuts` is n * max_sections
- * row-major with `counts[i]` used per speaker. Returns 1 / 0. */
+ * row-major with `counts[i]` used per speaker. `point` (room meters) is where the mic measured them,
+ * written as the top-level "room_eq_point_m"; NULL = the mic sat at the listening point, and any old
+ * room_eq_point_m is removed. Returns 1 / 0. */
 int calib_write_room_eq(const char* in_path, const char* out_path,
                         const MeasureEqSection* cuts, const int* counts, int n,
-                        int max_sections, char* err, size_t errcap);
+                        int max_sections, const float* point, char* err, size_t errcap);
 
 /* TRACKED room EQ (docs/calibration.md): merge ONE speaker's modal cuts measured at `npos` mic
  * positions into the congruent ladder the layout's room_eq_grid needs. Room modes don't move with

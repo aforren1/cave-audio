@@ -61,6 +61,7 @@ bool UBwaAmbisonicBedComponent::TryInit()
 	bwa_bed_set_gain(Engine->GetHandle(), Bed, Gain);
 	ApplyOrientation();                 // always: yaw 0 is world +X, which a turned origin moves
 	if (bPaused) bwa_bed_set_paused(Engine->GetHandle(), Bed, true);
+	if (!bOnsetRamp) bwa_bed_set_onset_ramp(Engine->GetHandle(), Bed, false);
 	Engine->RegisterBed(this);
 	AutoPlayOnce();
 	return true;
@@ -232,6 +233,13 @@ void UBwaAmbisonicBedComponent::SetPaused(bool bInPaused)
 {
 	bPaused = bInPaused;
 	if (Exists()) bwa_bed_set_paused(Eng(), Bed, bInPaused);
+}
+
+void UBwaAmbisonicBedComponent::SetOnsetRamp(bool bOn)
+{
+	// Kept when there is no voice yet, and applied at the create, like the source component's.
+	bOnsetRamp = bOn;
+	if (Exists()) bwa_bed_set_onset_ramp(Eng(), Bed, bOn);
 }
 
 bool UBwaAmbisonicBedComponent::IsPlaying() const { return Exists() && bwa_bed_is_playing(Eng(), Bed); }

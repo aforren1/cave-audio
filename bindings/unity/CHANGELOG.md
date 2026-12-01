@@ -4,6 +4,69 @@ All notable changes to `com.brainworks.bw_audio`.
 
 ## [Unreleased]
 
+### Changed: every play fades in over a fixed 5 ms raised cosine
+
+- A play's onset used to be a linear gain ramp from the start sample to the end of its first
+  block, so its length depended on the block size and on where a `PlayAt` start fell in the
+  block: anywhere from a full block to one sample. It is now a fixed 5 ms raised cosine,
+  counted in output samples from the start sample (240 at 48 kHz), the same at every block size
+  and offset. The start sample itself is 0.
+- The voice's other gains (panning, occlusion, directivity, the sends) start at their current
+  targets, so the envelope is the only onset shaping. A replay also clears the voice's filter
+  state, so no tail leaks into the new onset. Early reflections keep their own ramp, and under
+  the Steam sim a source's first play starts un-occluded until the sim publishes.
+- A streamed or push source starts the envelope at its first delivered sample, so an underrun
+  before it no longer uses the envelope up.
+- An asset whose first 5 ms carry the stimulus (an impulse at frame 0, for example) loses them
+  to the envelope. Pad it, or turn the envelope off (below).
+- A play stopped, faded out or paused before its first sample, or with a `StopAt` at or before
+  its start, now renders nothing, and a paused one starts from its first frame when you resume
+  it. It used to render a block-long fade of its opening. A `StopAt` after the start still plays
+  the short sound: the envelope times the stop's fade.
+- Beds (`AmbisonicBed`) take the same envelope on every channel before the decode, so the whole
+  soundfield fades in together, and the same rules above. A bed's gain and orientation start at
+  their targets on its first block.
+- The new onset never clicks, but a play on a source that is still sounding cuts the old sound
+  at the block boundary with no fade-out, and that does. To re-trigger cleanly, alternate
+  between two sources, or stop (or fade out) and play once `onFinished` reports the stop.
+
+### Fixed: `bwa_source_stop_at` fired a block early on a block boundary
+
+- A `stop_sample` that was the first sample of a block started the fade one block early, in the
+  block before it. The fade now begins in the block that contains `stop_sample`, as documented.
+
+### Fixed: a seek during an engine or group pause sounded for a block
+
+- A seek on a source held by `Engine.Paused` or a paused mix group landed and then re-opened the
+  source's gate, so it played one block at full level and its playhead ran on through the pause.
+  It now lands and stays silent until the pause ends. This also covers a seek issued with a play.
+
+### Fixed: `Channel` routing still ran air absorption
+
+- A source routed with `Channel` and air absorption on still went through the air low-pass, at its
+  near cutoff, so a verbatim routed play was filtered. The route now passes the signal through
+  exactly.
+
+### Added: `SourceBase.OnsetRamp`, verbatim playback
+
+- `SourceBase.OnsetRamp = false` (over the new `bwa_source_set_onset_ramp`) turns the envelope
+  off: a play outputs the asset's samples exactly, from the start sample, at full gain. Use it for
+  a stimulus with its own designed onset or for an audio/visual sync probe.
+- An asset that does not begin at zero clicks with it off, so leave it on for content. Only the
+  onset changes. Stop, pause, seek and fades still ramp.
+- The first block uses the position committed before the play. Pair it with `Channel` (a dry
+  route that ignores position), or use `PlayAt` a few blocks ahead.
+- Script-only, like `Channel`. It survives a `Play` and is replayed across a re-enable.
+- `AmbisonicBed.OnsetRamp` is the same switch for a bed, over `bwa_bed_set_onset_ramp`.
+
+### Added: `Engine.dbapDirectionExponent`, a sharper DBAP to A/B
+
+- `dbapDirectionExponent` (and `SetDbapDirectionExponent`, over the new
+  `bwa_set_dbap_direction_exponent`) raises DBAP's weight toward the source's bearing to a power.
+  1, the default, renders exactly as before. 4 takes most of the energy off the speakers behind
+  you; it is the value under trial against SPCAP. Inert under SPCAP and VBAP, live, and not part
+  of `BwaTuning`.
+
 ## [0.24.0]
 
 ### Changed: the engine reports explicit stops and steals through `bwa_poll_ended`

@@ -535,9 +535,25 @@ BWA_API void     bwa_stop_all        (bwa_engine* e);
  * it (the stream ring is sequential); beds are unaffected. Per-frame-safe. */
 BWA_API void     bwa_source_set_pitch(bwa_engine* e, bwa_source s, float rate);
 /* Play `snd` on this source (looping or one-shot). Play on an already-playing source RESTARTS it
- * (new sound, un-paused, from frame 0). The start is click-free: the per-channel gains ramp up from
- * silence over the first block (~5 ms), so re-triggering a source whose asset doesn't begin near
- * zero never pops. It is the same one-block ramp bwa_source_stop uses to fade out. */
+ * (new sound, un-paused, from frame 0). The start is click-free: every play fades in over a FIXED
+ * 5 ms raised cosine, 0.5 - 0.5 cos(pi k / L) for output frame k after the start sample, with
+ * L = round(0.005 x sample rate) (240 at 48 kHz). The start sample itself is exactly 0 and the play
+ * is at full gain from frame L on. The shape does not depend on the block size or on where a
+ * scheduled start falls in its block, so every onset is the same samples. The voice's other gains
+ * (panning, occlusion, directivity, the sends) start at their current targets instead of ramping
+ * from 0, so the envelope is the only onset shaping, and the NEW onset never pops even when the
+ * asset does not begin near zero. The OLD content does: a play on a source that is still sounding
+ * cuts what it was playing at the block boundary with no fade-out, and that step clicks (a full-scale
+ * one for a sustained full-scale sound). To re-trigger cleanly, alternate between two sources, or
+ * stop (or fade out) and play only once the fade has landed: bwa_poll_ended reports it, and a stop
+ * and a play that reach the engine in the same block are just a play. (Under the Steam sim a
+ * source's FIRST play has no occlusion result yet: it starts clear and ramps once the sim publishes. Early reflections keep their own ramp, since the
+ * previous play's reflections may still be ringing.) Counted in output frames, so
+ * bwa_source_set_pitch does not stretch it; a stream's envelope starts at its first delivered
+ * sample, not during an underrun before it.
+ * bwa_source_set_onset_ramp turns it off per source for verbatim playback. Stop, pause, seek and
+ * fades keep their one-block ramps. Beds (bwa_bed_play) take the same envelope on every SH channel
+ * before the decode, so the whole field fades in together; bwa_bed_set_onset_ramp is their opt-out. */
 BWA_API void     bwa_source_play(bwa_engine* e, bwa_source s, bwa_sound snd, bool loop);
 /* Sample-accurate scheduled play: begin output exactly when the engine's dsp clock reaches
  * `start_sample` (the voice is silent until then, then starts at the precise in-block sample).
@@ -836,6 +852,10 @@ BWA_API void  bwa_bed_destroy(bwa_engine* e, bwa_bed b);
  * bwa_source_desc tier (preset / create_desc / apply / get_desc) - that struct is a point-source
  * configuration. Pitch is a no-op on beds (see bwa_source_set_pitch). */
 BWA_API void  bwa_bed_stop_at(bwa_engine* e, bwa_bed b, uint64_t stop_sample);
+/* The onset envelope's opt-out, bed-typed: bwa_source_set_onset_ramp's semantics (sticky, applies
+ * at the play's first block, a gate-moving first block keeps the envelope). Off plays the bed's SH
+ * channels verbatim from the start sample. */
+BWA_API void  bwa_bed_set_onset_ramp(bwa_engine* e, bwa_bed b, bool on);
 BWA_API void  bwa_bed_fade_to (bwa_engine* e, bwa_bed b, float gain, float seconds);
 BWA_API void  bwa_bed_fade_out(bwa_engine* e, bwa_bed b, float seconds);
 BWA_API void  bwa_bed_set_paused(bwa_engine* e, bwa_bed b, bool paused);
@@ -1306,6 +1326,48 @@ BWA_API void     bwa_set_test_signal(bwa_engine* e, uint32_t channel, bwa_test_k
 #define BWA_CHANNEL_AUTO (-1)
 BWA_API void     bwa_source_set_channel(bwa_engine* e, bwa_source s, int32_t channel);
 
+/* The ONSET ENVELOPE, per source. On (the default) every play fades in over the fixed 5 ms raised
+ * cosine bwa_source_play describes. Off is VERBATIM playback, the Psychtoolbox model: each play
+ * outputs the asset's samples exactly, from the start sample, at full gain, so a stimulus with its
+ * own designed onset (a click, a tone burst with its own ramp, a sync probe) comes out sample for
+ * sample. The cost is the one you expect: an asset that does not begin at 0 CLICKS. That is the one
+ * deliberate exception to "gains ramp, never jump", and it covers the onset only. Stop, pause, seek,
+ * fades, position changes and loop wraps keep their ramps either way.
+ *
+ * The onset is verbatim only if the gain TARGETS are right in the play's first block. A position
+ * committed AFTER the play gives that block the previous committed position, and the next block
+ * ramps to the new one. Unity's Emitter.Play pushes the play at once and the frame's bwa_commit
+ * comes later, so this bites there. Pair verbatim playback with bwa_source_set_channel (the dry
+ * single-speaker route: position is ignored, and air absorption, occlusion and Doppler are
+ * suppressed), or schedule the start a few blocks ahead with bwa_source_play_at so the commit lands
+ * first. Doppler, if on and not routed, still delays the onset by distance / speed of sound.
+ *
+ * A play CANCELLED before it sounds (stopped, faded out or stolen before its first block; a
+ * bwa_source_stop_at at or before its start sample; paused in the same frame; made while the engine
+ * or its group is paused) produces nothing until the gate opens. A bwa_source_stop_at strictly
+ * AFTER the start sample is a short play, not a cancel: it sounds as the envelope times the stop's
+ * one-block fade. Whenever a play's first block moves the gate (that stop, the un-pause of a
+ * cancelled play, a seek issued with the play) the envelope applies even when it is off, so the
+ * opt-out never turns a gate transition into a full-level step.
+ *
+ * "Before its first block" is a race for an immediate play. A play, a stop and a pause each reach
+ * the audio thread as you call them, not at bwa_commit, so the engine can render one block of the
+ * play before the stop or pause arrives. With the envelope that block is click-free; with the
+ * opt-out it is a verbatim onset and then the stop's ramp-out. To make a cancel certain, schedule
+ * the play a few blocks ahead with bwa_source_play_at, or pause the source before you play it.
+ *
+ * Sticky: it survives bwa_source_play like the channel route does. It applies at the play's first
+ * rendered block, so a set after the play but before that block still applies to that play. A push
+ * source plays from its create, and its envelope starts at the first sample you push, but the
+ * opt-out is decided at the first block rendered after the create, not at the first push: set it
+ * right after bwa_source_create_push, and if a block renders between the two calls that source
+ * keeps the envelope.
+ * Beds follow every rule above through bwa_bed_set_onset_ramp (the bed-typed alias; a bed has no
+ * channel route, so verbatim needs only the play's first block to have its gain right). Per-frame-
+ * safe, no bwa_commit needed, and a stale handle is the usual silent no-op. Not a bwa_source_desc
+ * field: like the channel route it is an experimental condition, not configuration. */
+BWA_API void     bwa_source_set_onset_ramp(bwa_engine* e, bwa_source s, bool on);
+
 /* Read back the effective speaker layout (the default grid, or the file from bwa_desc.layout_path):
  * fills `xyz` with up to `cap` speakers' positions (3 floats each: x,y,z room space, in channel/index
  * order) and returns the count FILLED - min(cap, count), the same convention as bwa_get_bus_levels.
@@ -1360,6 +1422,21 @@ typedef struct bwa_health {
                                * host clock, so clocks and playheads stay live and the audio is
                                * SILENT. Nothing reopens on its own - bwa_stop then bwa_start, or
                                * leave it. Always 0 on a backend that cannot detect one           */
+    /* The rest describe the RENDER, not the device, and are filled under any sink. Static room_eq
+     * (bwa_calibrate --room-eq) is room correction at ONE point, so the engine bypasses it while the
+     * rendered listener is more than 0.25 m from that point or any extra listener is set, and
+     * re-engages it under 0.15 m with none; each condition must hold for 0.5 s, and both directions
+     * glide. Appended after 0.24.0: the struct grew from 56 to 72 bytes, so rebuild against this
+     * header.                                                                                       */
+    uint64_t room_eq_bypasses; /* times the static room_eq cuts went to bypass since bwa_start      */
+    uint32_t room_eq_bypassed; /* nonzero: the static room_eq cuts are bypassed now (or gliding out).
+                                * Always 0 for a layout without static room_eq, and in BINAURAL,
+                                * which never applies it                                          */
+    uint32_t eq_room_measured; /* nonzero: the layout says its per-speaker `eq` filters came from a
+                                * room-windowed measurement (--room-eq). That is room correction at
+                                * the measurement point above 200 Hz, and it is NOT bypassed with
+                                * the room_eq cuts. 0 for a speaker-only filter (--eq), a file that
+                                * does not say, no filter, or BINAURAL                           */
 } bwa_health;
 /* Fills `out` and returns whether the numbers MEAN anything. False = this configuration cannot
  * observe a dropout at all: no engine, not started, the manual sink (no clock, no deadline - an
@@ -1404,14 +1481,15 @@ BWA_API void bwa_set_output_capture(bwa_engine* e, bwa_output_fn cb, void* user)
 BWA_API const float* bwa_render_block(bwa_engine* e, uint32_t* channels, uint32_t* nframes);
 
 /* ---- panner selection & layout query (load-time, or live: the switch is atomic) ----
- * The per-source panner that writes the speaker bus. DBAP (default) is listener-relative, recomputed
- * per frame from the tracked position - for a MOVING observer roaming the array. SPCAP is a smooth,
- * all-speaker, placement-correcting sweet-spot panner for a FIXED observer (a static listener: don't
- * track, set the sweet spot once). It conserves loudspeaker power across an uneven array. VBAP is the
- * sharpest (the 2-3 nearest speakers of the containing triangle carry a source), also fixed-observer,
- * best when the array triangulates cleanly. It falls back to DBAP for a non-triangulable array. SPCAP
- * and VBAP assume a fixed listener (with internal tracking their cache rebuilds every block - use DBAP
- * for a moving observer). Does not affect the diffuse bed / ambisonic paths. See docs/spatialization.md. */
+ * The per-source panner that writes the speaker bus. All three are listener-relative and re-solve
+ * per block from the tracked position (with no tracker, set the listener once). DBAP (default)
+ * weighs speakers by distance to the source and a cardioid toward its bearing. SPCAP is a smooth,
+ * all-speaker, placement-correcting panner with a narrow lobe toward the bearing; it conserves
+ * loudspeaker power across an uneven array and is the recommended panner, seated or roaming. VBAP is
+ * the sharpest (the 2-3 nearest speakers of the containing triangle carry a source), best when the
+ * array triangulates cleanly. It falls back to DBAP for a non-triangulable array. SPCAP's and VBAP's
+ * caches rebuild when the listener moves. Does not affect the diffuse bed / ambisonic paths. See
+ * docs/spatialization.md ("Which panner to pick"). */
 typedef enum { BWA_PAN_DBAP = 0, BWA_PAN_SPCAP = 1, BWA_PAN_VBAP = 2, BWA_PAN_FORCE_U32 = 0x7FFFFFFF } bwa_panner;
 BWA_API void     bwa_set_panner(bwa_engine* e, bwa_panner panner);
 /* SPCAP's two tuning knobs (dimensionless exponents; inert under DBAP/VBAP). `focus` is the lobe
@@ -1426,6 +1504,18 @@ BWA_API void     bwa_set_panner(bwa_engine* e, bwa_panner panner);
  * included, and the gains ramp. A runtime knob like the other live A/B toggles, so it lives nowhere
  * on disk - persisting a dialed value is your application's business, not the layout file's. */
 BWA_API void     bwa_set_spcap_focus(bwa_engine* e, float focus, float density);
+/* DBAP's direction exponent p (dimensionless; inert under SPCAP and VBAP, VBAP's own DBAP fallback
+ * included). DBAP weights each speaker by ((1 + cos)/2)^p, cos being the angle between the source's
+ * bearing and the speaker's, both seen from the listener. p = 1 is the default first-order cardioid:
+ * a speaker 90 degrees off gets half the on-axis weight (a quarter of the power), and speakers
+ * behind you get some, which can pull a near-wall source onto the wall behind. A larger p narrows the lobe; 4 is the candidate under trial
+ * (docs/spatialization.md, "A sharper DBAP"). Pass <= 0 to revert to 1. Clamped to 64; NaN and Inf
+ * are ignored. At 1 the render is bit-identical to an engine that never set it. Live and
+ * per-frame-safe: every DBAP source re-solves on the next block, static ones included, and the gains
+ * ramp. Every DBAP solve takes it: point sources, extra listeners, spread, image-source reflections
+ * and the parametric bed renderer. Not a bwa_tuning field and not scored by
+ * bwa_panner_gains_batch, which keeps p = 1: it is an A/B knob, not shipped tuning. */
+BWA_API void     bwa_set_dbap_direction_exponent(bwa_engine* e, float p);
 /* The focus value bwa_set_spcap_focus reverts to, for an array given as `n` speaker positions
  * (3 floats each, the bwa_panner_gains_batch convention), measured from their centroid: it matches
  * the engine's value when the layout declares no listening_point_m. Pure, not engine state: a tool can show
@@ -1574,7 +1664,8 @@ BWA_API void     bwa_set_bed_renderer(bwa_engine* e, bwa_bed_renderer renderer);
 /* Tracked room EQ (layouts carrying a room_eq_grid, written by bwa_calibrate --room-eq-grid): the
  * engine re-interpolates the LF modal cuts at the LIVE listener position each block, and the per-speaker
  * biquads glide toward them. That is room correction that survives a moving/tracked listener, unlike
- * the static per-speaker room_eq (which bwa_start rejects for moving sessions). ON by default when a grid is
+ * the static per-speaker room_eq, which the engine bypasses whenever the listener is off its one
+ * measurement point (see bwa_health.room_eq_bypassed). ON by default when a grid is
  * present; this is the live kill switch (off glides every cut to flat - a click-free A/B). A no-op
  * for layouts without a grid. Control thread, per-frame-safe. See docs/calibration.md. */
 BWA_API void     bwa_set_tracked_room_eq(bwa_engine* e, bool on);
@@ -1708,8 +1799,8 @@ BWA_API bool     bwa_get_tuning(bwa_engine* e, bwa_tuning* out);
 /* ---- offline panner evaluation (no engine handle; for layout scoring/optimization in tools) ----
  * The per-speaker gains the given `panner` produces for `nsrc` source positions heard from one
  * listener `lis`, over a layout of `n` speaker positions (`positions` = n*3 floats, room space). Writes
- * out[i*n + s] (nsrc*n floats); returns nsrc. Default DBAP/distance tuning. Shares the SPCAP/VBAP
- * per-listener cache across the batch (efficient over a grid). Pure AND reentrant - the cache is
+ * out[i*n + s] (nsrc*n floats); returns nsrc. Default DBAP/distance tuning, DBAP's direction
+ * exponent at 1. Shares the SPCAP/VBAP per-listener cache across the batch (efficient over a grid). Pure AND reentrant - the cache is
  * per-call state, no globals, so any thread may call it, concurrently with a running engine. It
  * ALLOCATES (one heap scratch layout per call, freed before it returns; returns 0 if that fails), so
  * never call it from an audio callback.
@@ -1891,6 +1982,8 @@ BWA_API void bwa_set_pose_prediction(bwa_engine* e, float lead_s);
  * (each extra gets its own SPCAP/VBAP cache). Spread/Doppler/air and the headphone renders stay
  * primary-relative. BWA_PROFILE_BINAURAL ignores extras entirely (headphones: one head, one
  * decode). Per-frame-safe, commit-gated like the pose. Count 0 restores single-listener panning.
+ * While any extra is set, a layout's static room_eq cuts are bypassed (they fit one seat); they
+ * re-engage after the extras are cleared and the primary is back on the seat (bwa_health).
  * Every axis takes bwa_source_set_pos's bound (finite, within +/-1e6 m); one bad position makes the
  * whole call a silent no-op, so the previous set stands. */
 #define BWA_EXTRA_LIS 3

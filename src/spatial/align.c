@@ -54,6 +54,14 @@ struct Aligner {
     float    rq_gcur[BWA_CHANNELS][BWA_ROOM_EQ_MAX];    /* current section gain (dB, slewed) */
     float    rq_gtgt[BWA_CHANNELS][BWA_ROOM_EQ_MAX];    /* target section gain (dB) */
     float    rq_slew;                                 /* max dB change per sample (RQ_SLEW_DB_S / rate) */
+    /* Static room_eq bypass (align_room_eq_bypass): the static cuts borrow the slew above to glide
+     * between their measured depths and 0 dB. rq_sdb/rq_sco keep the measured depth and the static
+     * coefficients, so a re-engage that lands puts back the exact static filter and drops off the
+     * slew path (rq_dyn = 0) instead of riding ladder-form coefficients for the rest of the run. */
+    int      rq_static;                               /* the layout's static cuts (never a grid) */
+    int      rq_byp;                                  /* bypass requested */
+    float    rq_sdb[BWA_CHANNELS][BWA_ROOM_EQ_MAX];   /* measured depth (dB) */
+    float    rq_sco[BWA_CHANNELS][BWA_ROOM_EQ_MAX][5];/* static coefficients (bwa_biquad_rbj_hz) */
     /* Tracked listener alignment (align_tracked_targets; off by default). An EXTRA per-channel delay
      * and gain on top of the layout's fixed trims, re-referencing the array's time alignment onto the
      * tracked listener. lc_live latches on the moment any channel leaves identity and clears only when
@@ -136,16 +144,25 @@ Aligner* align_create(uint32_t channels, const Layout* L, uint32_t sample_rate) 
             if (!(rq->fc > 0.f) || rq->fc >= 0.5f * (float)sample_rate || !(rq->q > 0.f)) continue;
             uint8_t j = a->rq_n[k];
             bwa_biquad_rbj_hz(BWA_BIQUAD_PEAK, rq->fc, rq->q, rq->gain_db, (double)sample_rate, a->rq_co[k][j]);
+            memcpy(a->rq_sco[k][j], a->rq_co[k][j], sizeof a->rq_sco[k][j]);
+            /* the ladder form too, unused until align_room_eq_bypass hands these sections to the
+             * slew; the coefficients above stay the static path's, so an engaged run is unchanged */
+            const double w0 = 2.0 * M_PI * (double)rq->fc / (double)sample_rate;
+            a->rq_cw0[k][j]   = (float)cos(w0);
+            a->rq_alpha[k][j] = (float)(sin(w0) / (2.0 * (double)rq->q));
+            a->rq_gcur[k][j]  = rq->gain_db;
+            a->rq_gtgt[k][j]  = rq->gain_db;
+            a->rq_sdb[k][j]   = rq->gain_db;
             a->rq_n[k] = j + 1;
         }
-        if (a->rq_n[k]) a->any_rq = 1;
+        if (a->rq_n[k]) a->any_rq = a->rq_static = 1;
     }
+    a->rq_slew = RQ_SLEW_DB_S / (float)sample_rate;   /* the grid's slew, and the static bypass glide's */
     if (L->rq_grid.npos) {                         /* tracked room EQ: seed the ladder, gains start flat
                                                     * (0 dB) and slew toward rt.c's interpolated targets
                                                     * (mutually exclusive with room_eq — layout.c enforces) */
         a->rq_dyn  = 1;
         a->any_rq  = 1;
-        a->rq_slew = RQ_SLEW_DB_S / (float)sample_rate;
         for (uint32_t k = 0; k < channels; ++k) {
             uint8_t m = L->rq_grid.nsec[k] > BWA_ROOM_EQ_MAX ? BWA_ROOM_EQ_MAX : L->rq_grid.nsec[k];
             for (uint8_t s = 0; s < m; ++s) {
@@ -201,6 +218,36 @@ void align_room_eq_targets(Aligner* a, const float (*gain_db)[BWA_ROOM_EQ_MAX]) 
             a->rq_gtgt[k][s] = g;
         }
 }
+
+void align_room_eq_bypass(Aligner* a, int bypass) {
+    if (!a || !a->rq_static) return;
+    bypass = bypass ? 1 : 0;
+    if (bypass == a->rq_byp) return;
+    a->rq_byp = bypass;
+    for (uint32_t k = 0; k < a->channels; ++k)
+        for (uint8_t s = 0; s < a->rq_n[k]; ++s) a->rq_gtgt[k][s] = bypass ? 0.f : a->rq_sdb[k][s];
+    a->rq_dyn = 1;   /* from the next align_process on, the slew walks gcur toward the target,
+                      * rebuilding each section from the ladder form align_create stored beside it */
+}
+
+void align_room_eq_snap(Aligner* a, int bypass) {
+    if (!a || !a->rq_static) return;
+    a->rq_byp = bypass ? 1 : 0;
+    for (uint32_t k = 0; k < a->channels; ++k)
+        for (uint8_t s = 0; s < a->rq_n[k]; ++s)
+            a->rq_gcur[k][s] = a->rq_gtgt[k][s] = a->rq_byp ? 0.f : a->rq_sdb[k][s];
+    if (a->rq_byp) {                 /* landed flat: the 0 dB section is identity, kept running warm */
+        for (uint32_t k = 0; k < a->channels; ++k)
+            for (uint8_t s = 0; s < a->rq_n[k]; ++s)
+                bwa_biquad_rbj(BWA_BIQUAD_PEAK, (double)a->rq_cw0[k][s], (double)a->rq_alpha[k][s], 1.0, a->rq_co[k][s]);
+        a->rq_dyn = 1;
+    } else {                         /* landed engaged: the exact static filter, off the slew path */
+        memcpy(a->rq_co, a->rq_sco, sizeof a->rq_co);
+        a->rq_dyn = 0;
+    }
+}
+
+int align_room_eq_static(const Aligner* a) { return a ? a->rq_static : 0; }
 
 void align_dir_targets(Aligner* a, const float* gain_db, const float* shelf_db) {
     if (!a) return;
@@ -277,6 +324,7 @@ void align_process(Aligner* a, float* bus, uint32_t n) {
                                                     * envelope glides — the biquad state rides through a
                                                     * coefficient nudge without a step (invariant 4). */
         const float step = a->rq_slew * (float)n;
+        int moving = 0;
         for (uint32_t k = 0; k < a->channels; ++k)
             for (uint8_t s = 0; s < a->rq_n[k]; ++s) {
                 float g = a->rq_gcur[k][s], t = a->rq_gtgt[k][s];
@@ -284,10 +332,15 @@ void align_process(Aligner* a, float* bus, uint32_t n) {
                 if      (g < t - step) g += step;
                 else if (g > t + step) g -= step;
                 else                   g  = t;
+                if (g != t) moving = 1;
                 a->rq_gcur[k][s] = g;
                 bwa_biquad_rbj(BWA_BIQUAD_PEAK, (double)a->rq_cw0[k][s], (double)a->rq_alpha[k][s],
                               pow(10.0, (double)g / 40.0), a->rq_co[k][s]);
             }
+        if (a->rq_static && !a->rq_byp && !moving) {   /* re-engaged and landed: the static filter again */
+            memcpy(a->rq_co, a->rq_sco, sizeof a->rq_co);
+            a->rq_dyn = 0;
+        }
     }
     if (a->any_rq) {                               /* LF modal cuts: per-channel biquad cascade (DF-I) */
         for (uint32_t k = 0; k < a->channels; ++k) {
@@ -295,8 +348,11 @@ void align_process(Aligner* a, float* bus, uint32_t n) {
             if (!S) continue;
             float* x = &bus[(size_t)k * n];
             for (uint8_t s = 0; s < S; ++s) {
-                if (a->rq_dyn && a->rq_gcur[k][s] == 0.f && a->rq_gtgt[k][s] == 0.f)
-                    continue;                      /* settled flat: identity — skip (cold restart is fine) */
+                /* settled flat: identity, skipped (a cold restart is fine for the grid). Not for a
+                 * bypassed static section: it keeps running at 0 dB so its state is warm, and the
+                 * re-engage glide starts from the signal rather than from a history 0.5 s old. */
+                if (a->rq_dyn && !a->rq_static && a->rq_gcur[k][s] == 0.f && a->rq_gtgt[k][s] == 0.f)
+                    continue;
                 const float* co = a->rq_co[k][s];
                 float x1 = a->rq_x1[k][s], x2 = a->rq_x2[k][s], y1 = a->rq_y1[k][s], y2 = a->rq_y2[k][s];
                 for (uint32_t i = 0; i < n; ++i) {

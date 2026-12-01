@@ -2,6 +2,7 @@
  * valid.c — phantom-localization validation. See valid.h for the model and what it does not include.
  */
 #include "calib/valid.h"
+#include "calib/valid_coh.h"   /* the stimulus tones (VALID_NTONES, VALID_F_*) + the coherent kernel */
 
 #include "bw_audio.h"      /* bwa_panner enum only — valid.c calls the panner solves directly */
 #include "spatial/dbap.h"
@@ -19,10 +20,6 @@
 #define M_PI 3.14159265358979323846
 #endif
 #define TWO_PI 6.283185307179586
-
-#define VALID_NTONES 24        /* broadband enough to average the intensity over many bins */
-#define VALID_F_LO   420.0     /* inside zylia_intensity_doa's 400-1200 band, clear of its edges */
-#define VALID_F_HI   1150.0
 
 /* The <= 0 sentinel, in ONE place: either knob <= 0 reverts that one to the default for THIS array.
  * The layout already carries them resolved (spcap_focus is layout_derive_spcap_focus, spcap_density
@@ -129,7 +126,7 @@ static int valid_stimulus(double* phase, double* freq) {
     for (int k = 0; k < VALID_NTONES; ++k) {
         rng = rng * 1664525u + 1013904223u;
         phase[k] = ((double)(rng >> 8) / (double)(1u << 24)) * TWO_PI;
-        freq[k]  = VALID_F_LO + (VALID_F_HI - VALID_F_LO) * (double)k / (double)(VALID_NTONES - 1);
+        freq[k]  = valid_tone_hz(k);
     }
     return VALID_NTONES;
 }
@@ -307,6 +304,10 @@ static int ve_render(const Layout* L, int panner, const ValidRender* Rin, const 
     rt_set_listener(co, solve_pos, q);
     rt_source_set_pos(co, g_ve.src, src_world[0], src_world[1], src_world[2]);
     rt_commit(co);
+    /* A static room_eq bypass is HELD (0.5 s) and then glides, so on this cached core it would carry
+     * from cell to cell and could flip inside a later capture. A cell is a listener SETTLED at its
+     * solve position: put the cuts in that state now, with no hold and no glide. */
+    rt_room_eq_snap(co, solve_pos);
 
     const uint32_t settle = ve_settle(L, R, g_ve.rate);
     /* Record what this cell leaves behind BEFORE rendering, so an early return still marks the core
@@ -650,16 +651,29 @@ int valid_re_proxy(const Layout* L, int panner, const float solve_pos[3], const 
     memset(gains, 0, sizeof gains);
     valid_gains(L, panner, src_world, solve_pos, focus, density, gains);
 
-    /* energy vector, speaker directions taken FROM THE LISTENER (layout_tool does the same) */
+    /* Energy vector of what reaches the MIC: speaker i arrives at amplitude g_i * gain_lin_i / dl_i,
+     * which is exactly what valid_propagate renders (the layout's own trim, then 1/r, the same 5 cm
+     * floor). Weighing the bus gain alone called a panner that leaks onto the speaker you stand next
+     * to well-behaved, while that speaker is the loudest thing you hear (0.5 m against 3 m is about
+     * 15 dB). Calibration does NOT take that 1/r out: calib_solve_corr equalizes each box's
+     * SENSITIVITY (level x distance, cut-only), so identical boxes end with gain_lin near 1 and a
+     * far speaker stays quieter at the mic than a near one, by its distance. A weight of
+     * g * dref / dl (level equalized at the reference point) therefore describes no calibrated
+     * array unless every speaker is at one distance from the reference, where the two forms
+     * agree; on the default cube it overweights the far corners by up to 4.8 dB.
+     * gain_lin stays in HERE because this simulator renders identical boxes and applies the trim
+     * as a real level difference. layout_tool's ear_view weighs g / dl without it: on a rig the
+     * trim cancels a real sensitivity difference, so the ear hears g / dl.
+     * Precedence is not modeled, so a leaky panner is still flattered. */
     double rE[3] = { 0, 0, 0 }, esum = 0.0;
     for (uint32_t i = 0; i < nspk; ++i) {
-        double w = (double)gains[i] * gains[i];
-        double dx = L->speakers[i].pos[0] - mic[0];
-        double dy = L->speakers[i].pos[1] - mic[1];
-        double dz = L->speakers[i].pos[2] - mic[2];
-        double m = sqrt(dx*dx + dy*dy + dz*dz);
-        if (m < 1e-9) continue;
-        rE[0] += w * dx/m; rE[1] += w * dy/m; rE[2] += w * dz/m;
+        const float* sp = L->speakers[i].pos;
+        double dx = sp[0] - mic[0], dy = sp[1] - mic[1], dz = sp[2] - mic[2];
+        double dl = sqrt(dx*dx + dy*dy + dz*dz);
+        if (dl < 0.05) dl = 0.05;
+        double a = (double)gains[i] * L->speakers[i].gain_lin / dl;
+        double w = a * a;
+        rE[0] += w * dx/dl; rE[1] += w * dy/dl; rE[2] += w * dz/dl;
         esum  += w;
     }
     double rl = sqrt(rE[0]*rE[0] + rE[1]*rE[1] + rE[2]*rE[2]);
@@ -676,6 +690,47 @@ int valid_re_proxy(const Layout* L, int panner, const float solve_pos[3], const 
     double mag = rl / esum;
     if (mag > 1.0) mag = 1.0;
     if (spread_deg) *spread_deg = (float)(186.4 * (1.0 - mag) + 10.7);
+    return 1;
+}
+
+int valid_coh_proxy(const Layout* L, int panner, const float solve_pos[3], const float mic[3],
+                    const float src_world[3], float focus, float density, double fs, double c,
+                    float* err_deg, float dir_out[3]) {
+    if (!L || !solve_pos || !mic || !src_world) return 0;
+    if (!(fs > 0.0) || !(c > 0.0)) return 0;
+    uint32_t nspk = L->count;
+    if (nspk < 4u || nspk > (uint32_t)BWA_CHANNELS) return 0;
+
+    /* the same drive valid_re_proxy weighs (g x the layout's trim, kept because the simulator
+     * renders identical boxes; the layout tool's coherent score leaves it out); the kernel adds 1/dl and the
+     * arrival phase, propagation plus the layout's alignment delay, exactly as valid_field does */
+    float amp[BWA_CHANNELS];
+    memset(amp, 0, sizeof amp);
+    valid_gains(L, panner, src_world, solve_pos, focus, density, amp);
+    float  pos[BWA_CHANNELS * 3];
+    double dly[BWA_CHANNELS];
+    for (uint32_t i = 0; i < nspk; ++i) {
+        amp[i] *= L->speakers[i].gain_lin;
+        pos[i*3] = L->speakers[i].pos[0]; pos[i*3+1] = L->speakers[i].pos[1]; pos[i*3+2] = L->speakers[i].pos[2];
+        dly[i] = (double)L->speakers[i].delay_samples / fs;
+    }
+    /* the tones the measurement plays: the broadband set, or the one selected tone */
+    double phase[VALID_NTONES], freq[VALID_NTONES];
+    int nt = valid_stimulus(phase, freq);
+
+    ValidCohView v;                                /* about 26 KB: control-side stack, never a hot path */
+    valid_coh_view(pos, dly, nspk, mic, freq, nt, c, &v);
+    double d[3];
+    if (!valid_coh_eval(&v, amp, d, NULL)) return 0;
+
+    double tx = src_world[0] - mic[0], ty = src_world[1] - mic[1], tz = src_world[2] - mic[2];
+    double tn = sqrt(tx*tx + ty*ty + tz*tz);
+    if (tn < 1e-9) return 0;
+    double dot = (d[0]*tx + d[1]*ty + d[2]*tz) / tn;
+    if (dot >  1.0) dot =  1.0;
+    if (dot < -1.0) dot = -1.0;
+    if (err_deg) *err_deg = (float)(acos(dot) * 180.0 / M_PI);
+    if (dir_out) { dir_out[0] = (float)d[0]; dir_out[1] = (float)d[1]; dir_out[2] = (float)d[2]; }
     return 1;
 }
 

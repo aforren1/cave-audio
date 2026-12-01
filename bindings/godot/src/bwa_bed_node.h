@@ -60,6 +60,12 @@ public:
 	int get_group() const { return group; }
 	void set_paused(bool p);
 	bool get_paused() const { return paused; }
+	/* The onset envelope, BwaSource::set_onset_ramp's rules: on (the default), every play fades the
+	 * whole field in over a fixed 5 ms raised cosine; off plays the bed's channels verbatim from the
+	 * start sample. Methods, not a property (an experimental condition, not scene data); survives a
+	 * play and is replayed if the bed is re-created. */
+	void set_onset_ramp(bool on);
+	bool get_onset_ramp() const { return onset_ramp; }
 
 	/* Yaw/pitch/roll in RADIANS, in SCENE terms. Yaw 0 puts the field's front along Godot
 	 * world +Z, and positive yaw turns it toward +X, the sense of Node3D.rotation.y. The field
@@ -154,6 +160,7 @@ private:
 	int priority = 128;
 	int group = 0;
 	bool paused = false;
+	bool onset_ramp = true; /* the 5 ms onset envelope; see set_onset_ramp */
 	Vector3 orientation;
 	Vector3 pushed_orientation;
 	uint32_t pushed_reg_gen = 0; /* the registration the last push went through */

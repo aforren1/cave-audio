@@ -143,6 +143,16 @@ static inline const BedDecoder* layout_bed_decoder_for(const BedImport* b, int s
     return above ? above : below;
 }
 
+/* `eq_source`: what the speakers' `eq` FIRs correct. SPEAKER (--eq) gates to the direct sound, so
+ * it holds anywhere in the room. ROOM (--room-eq) windows in the room below the HF gate, so it is
+ * room correction at the measurement point like the room_eq cuts, and unlike them it is never
+ * bypassed. UNKNOWN = the file does not say (older files, hand-written ones); the loader infers ROOM
+ * for an untagged file carrying both static room_eq cuts and eq filters, the pair only --room-eq
+ * writes. */
+#define LAYOUT_EQ_UNKNOWN 0
+#define LAYOUT_EQ_SPEAKER 1
+#define LAYOUT_EQ_ROOM    2
+
 /* NEVER A STACK LOCAL (see CLAUDE.md, Traps). At BWA_CHANNELS = 64 a Layout is ~252 KiB, most
  * of it the 512-tap FIR each Speaker embeds (and 72 KiB the imported bed decoders), and a binding
  * may call in from a 512 KiB thread. Keep it a plain value type, but give it heap or static
@@ -173,6 +183,11 @@ typedef struct {
     float    atten_min_lin;
     uint32_t max_delay_samples;     /* max over speakers; sizes the alignment delay lines */
     RoomEqGrid rq_grid;             /* tracked room EQ grid (npos = 0 when the layout has none) */
+    /* Where the static room_eq cuts were measured (`room_eq_point_m`, written by bwa_calibrate
+     * --room-eq --mic). Absent = the mic sat at ref. rt.c bypasses the cuts by distance from it. */
+    uint8_t  has_room_eq_point;
+    float    room_eq_point[3];
+    uint8_t  eq_source;             /* LAYOUT_EQ_*: which measurement produced the `eq` FIRs (`eq_source`) */
     Directivity dir;                /* speaker directivity model (nband = 0 when the layout has none) */
     BedImport bed;                  /* imported bed decoders (ndec = 0 when the layout has none) */
 } Layout;

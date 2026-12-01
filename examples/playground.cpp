@@ -525,6 +525,9 @@ static float loc_t, loc_fly_t, loc_spread;
  * ABI takes. These persist across a scene switch like loc_dual, and loc_enter re-applies them. */
 static int   loc_panner;
 static float loc_focus, loc_density;
+/* DBAP's direction exponent (bwa_set_dbap_direction_exponent): 1 is the engine default, and 2 or 4
+ * narrows DBAP's lobe so it can be heard against SPCAP. Persists like the SPCAP pair. */
+static float loc_dbap_p = 1.0f;
 enum { LOC_TRAIL = 96 };
 static Vector3 loc_trail[LOC_TRAIL];
 static int     loc_trail_len;
@@ -537,6 +540,7 @@ static void loc_enter(void)  {
     bwa_set_dual_band(e, loc_dual);
     bwa_set_panner(e, (bwa_panner)loc_panner);          /* switch_scene reset it to DBAP */
     bwa_set_spcap_focus(e, loc_focus, loc_density);
+    bwa_set_dbap_direction_exponent(e, loc_dbap_p);
 }
 static void loc_update(float dt) {
     if (kp(KEY_SPACE)) { loc_auto = !loc_auto; if (loc_auto) { loc_flyby = 0; loc_t = 0.0f; loc_trail_len = 0; } }
@@ -700,6 +704,11 @@ typedef struct { const char* name; const char* a; const char* b; void (*apply)(i
 static void abx_ap_dual (int v) { bwa_set_dual_band(e, v); }
 static void abx_ap_spcap(int v) { bwa_set_panner(e, v ? BWA_PAN_SPCAP : BWA_PAN_DBAP); }
 static void abx_ap_vbap (int v) { bwa_set_panner(e, v ? BWA_PAN_VBAP  : BWA_PAN_DBAP); }
+/* the sharper DBAP under trial (docs/spatialization.md, "A sharper DBAP"): against the cardioid, and
+ * against SPCAP, which is the comparison the trial is about */
+static void abx_ap_dbp4 (int v) { bwa_set_dbap_direction_exponent(e, v ? 4.0f : 1.0f); }
+static void abx_ap_d4sp (int v) { bwa_set_dbap_direction_exponent(e, 4.0f);
+                                  bwa_set_panner(e, v ? BWA_PAN_SPCAP : BWA_PAN_DBAP); }
 static void abx_ap_sprd (int v) { bwa_source_set_spread(e, src, v ? 0.6f : 0.0f); }
 static void abx_ap_air  (int v) { bwa_source_set_air_absorption(e, src, v); }
 /* the spread-RENDER comparisons need a wide source to have anything to render */
@@ -712,6 +721,8 @@ static const AbxCmp abx_cmps[] = {
     { "dual-band panning",     "single-band (power)", "dual-band (LF amplitude)", abx_ap_dual  },
     { "panner: DBAP vs SPCAP", "DBAP",                "SPCAP",                    abx_ap_spcap },
     { "panner: DBAP vs VBAP",  "DBAP",                "VBAP",                     abx_ap_vbap  },
+    { "DBAP direction exponent", "DBAP p = 1 (default)", "DBAP p = 4",              abx_ap_dbp4  },
+    { "panner: DBAP p = 4 vs SPCAP", "DBAP p = 4",        "SPCAP",                    abx_ap_d4sp  },
     { "source spread",         "point source",        "spread 60%",               abx_ap_sprd  },
     { "spread render: MDAP",   "LOBE (reshape)",      "MDAP (virtual ring)",      abx_ap_mdap  },
     { "spread render: SPECTRAL", "LOBE (reshape)",    "SPECTRAL (freq-dep pan)",  abx_ap_spec  },
@@ -735,6 +746,7 @@ static double abx_pvalue(int n, int k) {         /* one-sided binomial tail P(co
 static void abx_apply_listen(void) {
     bwa_set_dual_band(e, false);
     bwa_set_panner(e, BWA_PAN_DBAP);
+    bwa_set_dbap_direction_exponent(e, 1.0f);
     bwa_source_set_spread(e, src, 0.0f);
     bwa_set_spread_mode(e, BWA_SPREAD_LOBE);
     bwa_set_decorrelation(e, false);
@@ -1185,6 +1197,7 @@ static void switch_scene(int idx) {
     bwa_tuning tune;
     bwa_tuning_preset(BWA_SETUP_ROAMING, &tune);
     bwa_apply_tuning(e, &tune);
+    bwa_set_dbap_direction_exponent(e, 1.0f);   /* not a bwa_tuning field, so the preset leaves it */
     source_yaw = 0.0f;                       /* gain rode the desc above */
     cur_scene = idx;
     scenes[idx].enter();
@@ -1562,14 +1575,15 @@ static void draw_panel(void) {
         bwTip("below ~700 Hz pans amplitude-normalized - sharper bass localization "
               "near the sweet spot; toggle it live and compare");
         {   /* the point-source panner and, under SPCAP, its two live exponents */
-            static const char* pan_names[3] = { "panner: DBAP (moving observer)",
-                                                "panner: SPCAP (fixed observer)",
-                                                "panner: VBAP (fixed, sharpest)" };
+            static const char* pan_names[3] = { "panner: DBAP (default)",
+                                                "panner: SPCAP",
+                                                "panner: VBAP (sharpest)" };
             ImGui::SetNextItemWidth(-FLT_MIN);
             if (ImGui::Combo("##pan", &loc_panner, pan_names, 3)) bwa_set_panner(e, (bwa_panner)loc_panner);
-            bwTip("which panner writes the speaker bus. DBAP re-solves from the tracked position every "
-                  "block (the CAVE case); SPCAP and VBAP solve once for a FIXED sweet spot. The two "
-                  "sliders below are SPCAP's own knobs and do nothing under the other two.");
+            bwTip("which panner writes the speaker bus. All three re-solve from the tracked position "
+                  "every block. DBAP leaks some energy to speakers behind you, and near a wall those "
+                  "are close and loud; SPCAP's narrow lobe does not. The two sliders below are "
+                  "SPCAP's own knobs and do nothing under the other two.");
             ImGui::BeginDisabled(loc_panner != 1);
             ImGui::SetNextItemWidth(-uiScaled(62.0f));
             if (ImGui::SliderFloat("##spcapfocus", &loc_focus, 0.0f, 48.0f,
@@ -1592,6 +1606,21 @@ static void draw_panel(void) {
                   "pushes energy away from wherever speakers crowd together. Rarely worth moving. "
                   "It feeds a cached per-speaker term, so dragging this rebuilds that cache.");
             ImGui::TextDisabled("this array derives focus %.1f", (double)g_spcap_def);
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(loc_panner != 0);
+            ImGui::SetNextItemWidth(-uiScaled(62.0f));
+            if (ImGui::SliderFloat("##dbapp", &loc_dbap_p, 1.0f, 8.0f,
+                                   loc_dbap_p == 1.0f ? "DBAP p 1 (default)" : "DBAP p %.1f"))
+                bwa_set_dbap_direction_exponent(e, loc_dbap_p);
+            bwTip("DBAP's direction exponent: the weight toward the source's bearing is "
+                  "((1 + cos)/2)^p. 1 is the default cardioid, which leaks onto the speakers behind "
+                  "you. 2 or 4 narrows the lobe; 4 is the value under trial against SPCAP. Live.");
+            ImGui::SameLine();
+            if (ImGui::Button("default##dbapp")) {
+                loc_dbap_p = 1.0f;
+                bwa_set_dbap_direction_exponent(e, loc_dbap_p);
+            }
+            bwTip("back to p = 1, the cardioid DBAP has always used");
             ImGui::EndDisabled();
         }
         ImGui::SetNextItemWidth(-FLT_MIN);
@@ -2009,7 +2038,7 @@ static void register_tests(ImGuiTestEngine* te) {
         IM_CHECK_GT(g_spcap_def, 1.0f);                          /* the array derives a usable default */
         IM_CHECK_LT(g_spcap_def, 64.0f);
         ctx->ItemClick("##pan");                                 /* the "##" combo header resolves by ID */
-        ctx->ItemClick("**/panner: SPCAP (fixed observer)");
+        ctx->ItemClick("**/panner: SPCAP");
         IM_CHECK_EQ(loc_panner, 1);
         ctx->ItemInputValue("**/##spcapfocus", 30.0f);           /* the sliders are live only under SPCAP */
         IM_CHECK_EQ(loc_focus, 30.0f);
@@ -2025,13 +2054,31 @@ static void register_tests(ImGuiTestEngine* te) {
         IM_CHECK_EQ(loc_density, 0.0f);
         ctx->Yield(8);
         ctx->ItemClick("##pan");                                 /* leave the scene on the default panner */
-        ctx->ItemClick("**/panner: DBAP (moving observer)");
+        ctx->ItemClick("**/panner: DBAP (default)");
         IM_CHECK_EQ(loc_panner, 0);
         {
             uint32_t n = 0; float m = 0.0f;
             for (int tries = 0; tries < 60 && m <= 1e-6f; ++tries) { ctx->Yield(4); m = meters_max(&n); }
             IM_CHECK_GT(m, 1e-4f);
         }
+    };
+
+    /* DBAP's direction exponent through the real panel: live only under DBAP, the slider pushes p,
+     * "default" puts it back to 1, and the engine keeps rendering across all of it. */
+    t = IM_REGISTER_TEST(te, "viewer", "dbap_exponent");
+    t->TestFunc = [](ImGuiTestContext* ctx) {
+        switch_scene(0);
+        ctx->SetRef("playground");
+        IM_CHECK_EQ(loc_panner, 0);
+        ctx->ItemInputValue("**/##dbapp", 4.0f);
+        IM_CHECK_EQ(loc_dbap_p, 4.0f);
+        {
+            uint32_t n = 0; float m = 0.0f;
+            for (int tries = 0; tries < 60 && m <= 1e-6f; ++tries) { ctx->Yield(4); m = meters_max(&n); }
+            IM_CHECK_GT(m, 1e-4f);
+        }
+        ctx->ItemClick("**/default##dbapp");
+        IM_CHECK_EQ(loc_dbap_p, 1.0f);
     };
 
     t = IM_REGISTER_TEST(te, "viewer", "tooltips");              /* the hover help actually shows */

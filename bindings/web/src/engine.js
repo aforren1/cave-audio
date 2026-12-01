@@ -57,7 +57,7 @@ export const EXTRA_LIS = CONSTANTS.EXTRA_LIS;
 
 const HEALTH_FIELDS = [
   "blocks", "xruns", "droppedFrames", "driverResyncs", "lateBlocks", "streamStarves",
-  "peakLoad", "deviceLost",
+  "peakLoad", "deviceLost", "roomEqBypasses", "roomEqBypassed", "eqRoomMeasured",
 ];
 
 class Handle {
@@ -198,7 +198,7 @@ export class Engine {
     this.blockSize = raw.get_block_size(this.ptr);
     this.channelCount = raw.get_channel_count(this.ptr);
     this.listener = new Listener(this);
-    this._health = raw.alloc(8 * 8);
+    this._health = raw.alloc(8 * HEALTH_FIELDS.length);
   }
 
   /* Strings handed to bwaw_create outlive the call only until bwa_create has copied them, but
@@ -285,7 +285,7 @@ export class Engine {
   get outputLatencyFrames() { return this.raw.get_output_latency_frames(this.ptr); }
   get outputLatencySeconds() { return this.outputLatencyFrames / this.sampleRate; }
 
-  /** @returns {object} the eight bwa_health fields plus `measured` (see bwa_web.c). */
+  /** @returns {object} the eleven bwa_health fields plus `measured` (see bwa_web.c). */
   health() {
     const ok = this.raw.module._bwaw_health(this.ptr, this._health);
     const base = this._health >> 3;

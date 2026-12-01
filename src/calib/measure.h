@@ -273,8 +273,9 @@ int measure_correction(const float* ir, int nir, int direct, int gate_len,
                        int ntaps, float* taps);
 
 /* ---- STATIC-LISTENER room correction (docs/calibration.md). Only valid when the listener sits at
- * the measurement point (the fixed-observer SPCAP/VBAP deployments) — a moving listener keeps the
- * speaker-only measure_correction above. ---- */
+ * the measurement point (a seated deployment, any panner; the engine glides the cuts to bypass while
+ * the listener is more than 0.25 m off that point) — a moving listener
+ * keeps the speaker-only measure_correction above. ---- */
 
 /* Room-correction FIR via a FREQUENCY-DEPENDENT WINDOW: each frequency's magnitude is estimated from
  * the IR windowed to `cycles`/f seconds, clamped to [gate_len .. max_win_s]. At HF the window shrinks

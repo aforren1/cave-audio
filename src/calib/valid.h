@@ -22,9 +22,10 @@
  * by any measurement taken at the sweet spot — which is exactly where such measurements are usually
  * taken, and why they are quiet about the difference that matters here. So the solve position is
  * SEPARATE from the microphone position:
- *   - tracked = 1: the panner solves at the listener's ACTUAL position (what DBAP does per block).
+ *   - tracked = 1: the panner solves at the listener's ACTUAL position (what the engine does for
+ *     every panner, per block).
  *   - tracked = 0: the panner solves at the layout's sweet spot while the listener stands elsewhere
- *     (what a fixed SPCAP/VBAP install does once, at load).
+ *     (what an install with no tracker does).
  * The source sits at a fixed WORLD position, so as the listener moves, the direction they should
  * perceive changes with them and the target follows honestly. Sweep listener positions across the
  * tracked walking envelope and the two renderers separate.
@@ -351,7 +352,13 @@ int valid_reference_cell(const Layout* L, int spk, const float mic[3],
  * measures acoustically — so the two can be compared directly, which is the entire point.
  *
  * `re_err_deg` is the Gerzon energy-vector DIRECTION error and `spread_deg` the Frank perceived
- * source width 186.4(1-|rE|)+10.7 — exactly what layout_tool's Score and Optimize compute. They are
+ * source width 186.4(1-|rE|)+10.7 — exactly what layout_tool's Score and Optimize compute, with the
+ * speaker weighted by its level AT THE MIC rather than its bus gain g: g * gain_lin / dl (dl = speaker
+ * to mic, floored at 5 cm), which is what valid_propagate renders and what a calibrated array delivers:
+ * the trims equalize sensitivity and leave 1/r in (valid.c has the argument). The tool's ear_view
+ * weighs g / dl with no gain_lin: the simulator here plays identical boxes, so a trim is a real level
+ * difference, where on a rig it cancels a sensitivity difference. The error is the plain angle (acos), not the tool's perceptual
+ * azimuth/elevation split. They are
  * gain-domain quantities: a weighted sum of speaker directions, blind to what the speakers' outputs
  * actually do to each other at a point in the room. valid_score, by contrast, sums real acoustic
  * pressure at 19 capsules and reads the intensity vector, so it sees the inter-speaker interference
@@ -361,6 +368,21 @@ int valid_reference_cell(const Layout* L, int spk, const float mic[3],
 int valid_re_proxy(const Layout* L, int panner, const float solve_pos[3], const float mic[3],
                    const float src_world[3], float focus, float density,
                    float* re_err_deg, float* spread_deg);
+
+/* The COHERENT proxy: the same amplitudes as valid_re_proxy, summed as PRESSURES at the mic center
+ * with each speaker's arrival phase (propagation dl/c plus the layout's alignment delay), per tone
+ * of the selected stimulus, and read as the active-intensity direction (calib/valid_coh.h has the
+ * kernel). `err_deg` is the plain angle between that direction and the source, the same unit as
+ * valid_re_proxy's; `dir_out` (optional) is the unit direction itself, mic -> image.
+ *
+ * It is a point model of the ZM-1 MEASUREMENT (first order, 400-1200 Hz, anechoic), not of hearing,
+ * and it is what tracks valid_score's miss where the gain-domain vectors do not (test_valid prints
+ * the comparison; docs/validation.md has the table). Opt-in everywhere: the layout tool's default
+ * score and its optimizer stay on the energy vector. Pure, no allocation, about 27 KB of stack.
+ * Returns 1 on success, 0 on bad arguments or a degenerate solve. */
+int valid_coh_proxy(const Layout* L, int panner, const float solve_pos[3], const float mic[3],
+                    const float src_world[3], float focus, float density, double fs, double c,
+                    float* err_deg, float dir_out[3]);
 
 /* Sweep panners x listeners x targets. Sources are placed at `radius` meters from the layout's sweet
  * spot along each target direction, so every listener is judged against the same physical sources —

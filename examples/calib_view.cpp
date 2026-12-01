@@ -1122,7 +1122,7 @@ static void cap_worker(void) {
     memcpy(J.gain_db, gdb, sizeof gdb);
     memcpy(J.trim_ms, dms, sizeof dms);
     if (!calib_write_layout(J.ran_layout, J.ran_out, gdb, dms, n, err, sizeof err)) { cap_fail(err); return; }
-    if (do_eq && !calib_write_eq(J.ran_out, J.ran_out, eq_taps, eq_lens, n, BWA_EQ_TAPS, err, sizeof err)) { cap_fail(err); return; }
+    if (do_eq && !calib_write_eq(J.ran_out, J.ran_out, eq_taps, eq_lens, n, BWA_EQ_TAPS, LAYOUT_EQ_SPEAKER, err, sizeof err)) { cap_fail(err); return; }
     snprintf(J.msg, sizeof J.msg, "wrote %s%s%s", J.ran_out, do_eq ? " (trims + eq)" : " (trims)",
              zy ? ", the ZM-1's 19 capsules pooled" : "");
     J.state.store(2, std::memory_order_release);

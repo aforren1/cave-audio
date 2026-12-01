@@ -9,7 +9,7 @@ tcheck('commands returns a cell of names', iscell(cmds) && ischar(cmds{1}));
 % Every subcommand maps to a bw_audio.h entry point, except `constants`, which has no C twin.
 % The count is the pin: an entry point added to the header and not bound here shows up as a
 % number that stopped matching, which is the only way a binding gap is noticed at all.
-tcheck('the gateway binds 175 subcommands', numel(cmds) == 175, sprintf('%d', numel(cmds)));
+tcheck('the gateway binds 178 subcommands', numel(cmds) == 178, sprintf('%d', numel(cmds)));
 tcheck('constants is one of them', any(strcmp(cmds, 'constants')));
 tcheck('set_output_capture is listed even though it refuses', ...
        any(strcmp(cmds, 'set_output_capture')));
@@ -36,7 +36,9 @@ tcheck('get_clock returns a pair or a pair of empties', ...
 
 % A bool plus out-struct returns [] on false and a struct on true. The manual sink cannot observe
 % a dropout and must say so rather than report a clean bill.
-tcheck('get_health is [] on the manual sink', isempty(bwa_mex('get_health', h)));
+hs = bwa_mex('get_health', h);
+tcheck('get_health on the manual sink says it measured nothing', isstruct(hs) && ~hs.measured);
+tcheck('...and still carries the render-side fields', isfield(hs, 'room_eq_bypassed') && hs.room_eq_bypassed == 0);
 
 % A char* out-buffer returns a char row, or '' out of range.
 tcheck('an out-of-range device name is empty', ...

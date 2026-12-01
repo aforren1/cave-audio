@@ -37,10 +37,13 @@ def test_null_sink_lifecycle(null_engine):
 def test_health_measured_semantics(manual_engine):
     """The manual sink has no clock and no deadline, so it cannot miss one - and must SAY so.
 
-    None here is not a clean bill of health, it is "never measured". A zero xrun count on its own
-    is indistinguishable from the two.
+    measured=False here is not a clean bill of health, it is "never measured". A zero xrun count on
+    its own is indistinguishable from the two. The render-side fields still come back.
     """
-    assert manual_engine.health is None
+    h = manual_engine.health
+    assert h is not None and h.measured is False
+    assert h.xruns == 0 and h.blocks == 0
+    assert h.room_eq_bypassed == 0 and h.eq_room_measured == 0
     assert manual_engine.xruns == 0
 
 
@@ -48,10 +51,12 @@ def test_health_on_the_null_sink(null_engine):
     """The null sink IS paced, so its counters mean something once it runs."""
     null_engine.start()
     h = null_engine.health
-    assert h is not None
+    assert h.measured is True
     assert h.xruns == 0 and h.dropped_frames == 0
     assert h.device_lost == 0
     assert isinstance(h.peak_load, float)
+    # the render-side fields: no layout file means no static room_eq and no eq filter
+    assert h.room_eq_bypassed == 0 and h.room_eq_bypasses == 0 and h.eq_room_measured == 0
 
 
 def test_context_manager_starts_and_destroys():

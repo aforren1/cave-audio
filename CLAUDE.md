@@ -23,7 +23,7 @@ and a clean, engine-agnostic core. See `docs/architecture.md` for the why.
 
 ## The seam that organizes everything
 
-Sources → per-voice **listener-relative DBAP** panning → an in-memory
+Sources → per-voice **listener-relative** panning (DBAP default, SPCAP, VBAP) → an in-memory
 **N-channel master bus** (N = the layout's speaker count; 24 on the CAVE). The bus has
 *consumers*:
 - **ASIO device** (production): writes the speaker bus straight to the Digiface.
@@ -263,7 +263,13 @@ src/
   spatial/
     dbap.h / dbap.c      listener-relative, constant-power DBAP gain solve. [M4]
     spcap.h / spcap.c    Speaker-Placement Correction Amplitude Panning: the smooth,
-                         all-speaker, power-conserving panner for the FIXED-observer case.
+                         all-speaker, power-conserving panner. Re-solved at the tracked listener
+                         like the other two (it was never fixed-observer in the engine; only the
+                         layout tool's old scoring solved it at the sweet spot). Since 2026-11-30
+                         the RECOMMENDED panner, seated or roaming: in one by-ear case DBAP's
+                         cardioid put a source on the wall behind a near-wall listener and SPCAP
+                         did not. DBAP stays the default until the rig A/B (docs/spatialization.md
+                         "Which panner to pick", which also has SPCAP's open weak spots).
                          [spatialization]
     vbap.h / vbap.c      Vector Base Amplitude Panning: the hull triangle that contains the
                          source bearing carries it, at constant power. [spatialization]
@@ -1362,6 +1368,36 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
   pause, a scene fade) must be applied to EVERY buffer a decoder reads, and its test must run in
   every profile, because the direct render is a second output path, not a second consumer of the
   first. `bindings/web/tests/master_gain.test.mjs` and the two `rt_feature` checks pin it.
+- **An angle error built from the TANGENTIAL deviation alone cannot see a front-back reversal.**
+  The layout tool's perceptual `loc_err_deg` returned `asin(|weighted sideways part|)`, and an
+  image straight behind the target has no sideways part, so a reversal scored about 0 degrees and
+  anything past 90 folded back under it. That was the exact failure heard on 2026-11-30 (DBAP put
+  a source on the wall behind a near-wall listener), and every default score hid it: DBAP's worst
+  cell inside the dome read 84 degrees and is really 132. The first fix, `atan2(weighted sideways,
+  signed cos)`, was wrong twice more: weighting in TANGENT space lost the elevation discount near
+  90 (an 85-degree vertical miss scored 74), and an angle-space form scored a reversal tilted 5
+  degrees up as a vertical miss (52 instead of 175). Now an azimuth arc (faded by
+  `sqrt(cos el_t * cos el_i)` near the poles) plus `elev_wt` x the elevation difference, capped at
+  the great-circle angle; `logic/loc_err` pins six cases including both. The same day showed two
+  more ways a panner score can flatter: solving one panner where the engine does not (auto mode
+  solved SPCAP/VBAP at the sweet spot), and weighting the energy vector by bus gains instead of
+  the level at the ear (a near speaker is 1/r louder). Any new localization metric: test it on a
+  plain reversal, a tilted reversal and a pure vertical miss first.
+- **Calibration equalizes SENSITIVITY, not level at the listening point, and a proxy study on one
+  layout is not a per-panner fact.** `calib_solve_corr` trims level x distance (cut-only), so
+  identical boxes keep `gain_lin` near 1 and the 1/r stays in. The layout tool's at-ear weight was
+  `g * dref / dl` until 2026-12-01, which no calibration produces (up to 4.8 dB too much on the
+  cube's far corners; identical on an equidistant dome). It is `g / dl` now, with NO `gain_lin`: on a rig
+  the trim cancels a real sensitivity difference. `valid_re_proxy` keeps `g * gain_lin / dl`
+  because its simulator renders identical boxes, so a trim there is a real level difference. The same day undid "rE direction predicts DBAP (0.82),
+  Frank spread predicts VBAP (0.77)": those rank correlations came from the unaligned default cube
+  alone, and on the delay-aligned cube and on `dome_24.json` no gain-domain proxy ranks the simulated
+  measurement (the dome: 0.37 at best). The layout tool's per-panner focus weight and map metric
+  keep their values as defaults with nothing behind them. What does rank it everywhere (0.73 to
+  0.97) is the COHERENT point model (`src/calib/valid_coh.h`, `valid_coh_proxy`, `--score
+  proxy=coherent`): the same amplitudes summed as pressures with their arrival phase. It models the
+  ZM-1 instrument, not hearing, so it is opt-in and the optimizer never uses it. `test_valid` prints
+  the table for four arrays; docs/validation.md has it.
 - **A check whose expectation is computed from the value under test cannot catch that value.**
   `bwa_calibrate --verify` first predicted each arrival as latency + distance/c + the layout's own
   `delay_ms`, and a corrupted `delay_ms` then cancelled out of its own residual. The expectation is
@@ -1491,8 +1527,8 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
   driver (a consumer path: its own mixing, resampling, and no timing hooks).
   The array's channel count (24 on the CAVE) requires ASIO. This is settled.
 - Do not pan via pure ambisonics for localized point sources — the listener moves
-  across ~3×3 m and a single sweet spot fails. DBAP is recomputed per frame from
-  tracked position. See `docs/spatialization.md`.
+  across ~3×3 m and a single sweet spot fails. The point-source panner (DBAP, SPCAP or
+  VBAP) is recomputed per frame from tracked position. See `docs/spatialization.md`.
 - Do not assume Steam Audio's Unity/FMOD *integration* limits apply to its C API.
   The C API supports custom speaker layouts; the integrations do not expose them.
 - Do not run the Steam reflection bed AND the ISM early reflections together — the
@@ -1547,7 +1583,8 @@ freely. It still follows the US English rule above.
   `docs/signal-flow.md` is the same diagram as a rendered Mermaid graph (ASCII is canonical).
 - `docs/concurrency.md` — threading model, SPSC rings, commit snapshot, lifetimes. **Most load-bearing.**
 - `docs/api.md` — C ABI reference and per-call threading semantics.
-- `docs/spatialization.md` — DBAP, moving observer, binaural decode (3rd-order), speaker alignment.
+- `docs/spatialization.md` — the three panners and which to pick, moving observer, binaural decode
+  (3rd-order), speaker alignment.
 - `docs/materials.md` — material/geometry model → Steam Audio occlusion + reflections → the bus.
 - `docs/integration.md` — Unity + Godot + Unreal bindings + the per-engine coordinate seams.
 - `docs/build.md` — platform, dependencies, licensing, Dante config.

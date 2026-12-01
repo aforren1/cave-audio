@@ -8,7 +8,7 @@
 void vbap_reset(VbapState* s) { if (s) s->valid = 0; }
 
 /* Rebuild the listener-relative speaker directions + their hull triangulation. Runs only when the
- * listener or layout changes — once, for a fixed observer. */
+ * listener or layout changes: once for a fixed observer, most blocks for a tracked one. */
 static void recompute(VbapState* s, const float lis[3], const Layout* L, uint32_t gen) {
     const uint32_t N = L->count;
     for (uint32_t k = 0; k < N; ++k)

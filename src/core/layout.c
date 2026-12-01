@@ -663,6 +663,42 @@ bool layout_load(const char* path, uint32_t sample_rate, Layout* out, char* err,
             memcpy(out->ref, v, sizeof v);
         }
     }
+    {   /* optional room_eq measurement point (bwa_calibrate --room-eq --mic writes it). The same
+         * bound as listening_point_m: rt.c squares its difference from the listener. */
+        cJSON* rp = cJSON_GetObjectItemCaseSensitive(root, "room_eq_point_m");
+        if (rp) {
+            float v[3] = { NAN, NAN, NAN };
+            if (cJSON_IsArray(rp) && cJSON_GetArraySize(rp) == 3)
+                for (int i = 0; i < 3; ++i) {
+                    cJSON* c = cJSON_GetArrayItem(rp, i);
+                    if (cJSON_IsNumber(c)) v[i] = (float)c->valuedouble;
+                }
+            if (!bwa_finite3_bounded(v, BWA_MAX_COORD)) {
+                set_err(err, errcap, "layout: room_eq_point_m must be [x, y, z], finite, within +/-1e6 m");
+                goto done;
+            }
+            memcpy(out->room_eq_point, v, sizeof v);
+            out->has_room_eq_point = 1;
+        }
+        /* optional eq provenance: an unknown word is refused rather than read as "unknown", so a
+         * typo cannot hide a room-measured filter */
+        cJSON* es = cJSON_GetObjectItemCaseSensitive(root, "eq_source");
+        if (es) {
+            if      (cJSON_IsString(es) && !strcmp(es->valuestring, "speaker")) out->eq_source = LAYOUT_EQ_SPEAKER;
+            else if (cJSON_IsString(es) && !strcmp(es->valuestring, "room"))    out->eq_source = LAYOUT_EQ_ROOM;
+            else { set_err(err, errcap, "layout: eq_source must be \"speaker\" or \"room\""); goto done; }
+        } else {
+            /* An untagged file predates the tag. Only --room-eq writes static room_eq cuts AND eq
+             * filters into one file, and its filter is room-windowed: read that pair as ROOM, so an
+             * old seated file still raises eq_room_measured in a roaming session. */
+            int cuts = 0, fir = 0;
+            for (int i = 0; i < nspk; ++i) {
+                if (out->speakers[i].room_eq_count) cuts = 1;
+                if (out->speakers[i].eq_len)        fir  = 1;
+            }
+            if (cuts && fir) out->eq_source = LAYOUT_EQ_ROOM;
+        }
+    }
     /* speakers with no `aim` face the listening point, now that it is final */
     for (int i = 0; i < nspk; ++i) {
         float* a = out->speakers[i].aim;

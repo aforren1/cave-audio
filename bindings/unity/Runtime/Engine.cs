@@ -253,8 +253,8 @@ namespace BwAudio
         [Range(0.001f, 1f)] public float limiterCeiling = 0.891251f;   // floor > 0: the engine IGNORES <= 0, so a 0 here would silently diverge from it
 
         [Header("Panning")]
-        [Tooltip("DBAP: listener-relative, for a MOVING observer (the CAVE case). SPCAP/VBAP assume a " +
-                 "FIXED listener — sharper, but only at the sweet spot.")]
+        [Tooltip("All three re-solve every block at the tracked listener. DBAP (the default) leaks some " +
+                 "energy to speakers behind you; SPCAP (recommended) has a narrow lobe; VBAP is sharpest.")]
         public BwaPanner panner = BwaPanner.Dbap;
         [Tooltip("Split at ~700 Hz and pan the low band with amplitude normalization: sharper LF " +
                  "localization for a near-centered listener. Sweet-spot dependent.")]
@@ -270,6 +270,10 @@ namespace BwAudio
         [Tooltip("SPCAP only: exponent of the placement-correction kernel that de-biases a clustered " +
                  "array. 0 or less = the 2.0 default, which is rarely worth moving.")]
         public float spcapDensity = 0f;
+        [Tooltip("DBAP only: sharpness of the weight toward the source's bearing, ((1 + cos)/2)^p. 1 is the " +
+                 "default cardioid. Higher takes energy off the speakers behind you, which can pull a " +
+                 "source near a wall onto the wall behind; 4 is the value under trial. 0 or less = 1.")]
+        public float dbapDirectionExponent = 1f;
         [Tooltip("How a source's spread renders. LOBE: one reshaped solve (cheap, smooth). MDAP: a ring of " +
                  "virtual sources panned with the selected panner (panner-true, ~13x the solve cost). " +
                  "SPECTRAL: frequency-dependent panning — 6 bands, each from its own direction in the " +
@@ -878,6 +882,7 @@ namespace BwAudio
             Bwa.bwa_set_dual_band(_eng, dualBand);
             Bwa.bwa_set_dual_band_cap(_eng, dualBandCap);
             Bwa.bwa_set_spcap_focus(_eng, spcapFocus, spcapDensity);
+            Bwa.bwa_set_dbap_direction_exponent(_eng, dbapDirectionExponent);
             Bwa.bwa_set_spread_mode(_eng, spreadMode);
             Bwa.bwa_set_decorrelation(_eng, decorrelation);
             Bwa.bwa_set_near_spread(_eng, nearSpreadRadius);
@@ -1219,6 +1224,11 @@ namespace BwAudio
         /// array geometry, density to 2.0. Every source re-solves next block, static ones included.</summary>
         public void SetSpcapFocus(float focus, float density = 0f)
             { spcapFocus = focus; spcapDensity = density; if (Ready) Bwa.bwa_set_spcap_focus(_eng, focus, density); }
+        /// <summary>DBAP's direction exponent (inert under SPCAP/VBAP). 1 is the default cardioid; a larger
+        /// value narrows DBAP's lobe toward the source's bearing (4 is the value under trial). 0 or less
+        /// reverts to 1. Every DBAP source re-solves next block, static ones included.</summary>
+        public void SetDbapDirectionExponent(float p)
+            { dbapDirectionExponent = p; if (Ready) Bwa.bwa_set_dbap_direction_exponent(_eng, p); }
         public void SetSpreadMode(BwaSpreadMode m){ spreadMode = m;    if (Ready) Bwa.bwa_set_spread_mode(_eng, m); }
         public void SetDecorrelation(bool on)    { decorrelation = on; if (Ready) Bwa.bwa_set_decorrelation(_eng, on); }
         public void SetNearSpread(float radiusM) { nearSpreadRadius = radiusM; if (Ready) Bwa.bwa_set_near_spread(_eng, radiusM); }

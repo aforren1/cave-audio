@@ -847,6 +847,7 @@ GEN_EH_U64(bed_stop_at)
 GEN_EH_FF(bed_fade_to)
 GEN_EH_F(bed_fade_out)
 GEN_EH_B(bed_set_paused)
+GEN_EH_B(bed_set_onset_ramp)
 GEN_EH_U64(bed_seek)
 GEN_EH_U64U64(bed_set_region)
 GEN_EH_I32(bed_set_priority)
@@ -1232,6 +1233,7 @@ CMD(set_test_signal)
 }
 
 GEN_EH_I32(source_set_channel)
+GEN_EH_B(source_set_onset_ramp)
 
 CMD(get_speakers)
 {
@@ -1281,16 +1283,20 @@ GEN_E_RET_U64(get_xruns)
 CMD(get_health)
 {
     const char* cmd = "get_health";
-    static const char* f[] = { "blocks", "xruns", "dropped_frames", "driver_resyncs", "late_blocks",
-                               "stream_starves", "peak_load", "device_lost" };
+    static const char* f[] = { "measured", "blocks", "xruns", "dropped_frames", "driver_resyncs", "late_blocks",
+                               "stream_starves", "peak_load", "device_lost",
+                               "room_eq_bypasses", "room_eq_bypassed", "eq_room_measured" };
     bwa_health hh;
     (void)nlhs; need(nrhs, 1, cmd);
     {
         E;
         memset(&hh, 0, sizeof hh);
-        if (!bwa_get_health(e, &hh)) { plhs[0] = ret_empty(); return; }
+        /* always the struct: the render-side fields mean something whatever the boolean says, so
+         * the boolean rides along as `measured` instead of turning the answer into [] */
+        const bool measured = bwa_get_health(e, &hh);
         {
-            mxArray* s = mxCreateStructMatrix(1, 1, 8, f);
+            mxArray* s = mxCreateStructMatrix(1, 1, (int)(sizeof f / sizeof f[0]), f);
+            sf_bool(s, "measured", measured);
             sf_u64(s, "blocks", hh.blocks);
             sf_u64(s, "xruns", hh.xruns);
             sf_u64(s, "dropped_frames", hh.dropped_frames);
@@ -1299,6 +1305,9 @@ CMD(get_health)
             sf_u64(s, "stream_starves", hh.stream_starves);
             sf_dbl(s, "peak_load", hh.peak_load);
             sf_dbl(s, "device_lost", (double)hh.device_lost);
+            sf_u64(s, "room_eq_bypasses", hh.room_eq_bypasses);
+            sf_dbl(s, "room_eq_bypassed", (double)hh.room_eq_bypassed);
+            sf_dbl(s, "eq_room_measured", (double)hh.eq_room_measured);
             plhs[0] = s;
         }
     }
@@ -1337,6 +1346,7 @@ CMD(render_block)
 
 GEN_E_U32(set_panner, bwa_panner)
 GEN_E_FF(set_spcap_focus)
+GEN_E_F(set_dbap_direction_exponent)
 GEN_E_RET_DBL(get_channel_count)
 GEN_E_B(set_dual_band)
 GEN_E_B(set_dual_band_cap)
@@ -1845,7 +1855,7 @@ static const bwa_cmd_entry g_cmds[] = {
     /* beds */
     ENT(bed_create), ENT(bed_play), ENT(bed_play_at), ENT(bed_play_loop), ENT(bed_set_gain),
     ENT(bed_set_orientation), ENT(bed_stop), ENT(bed_destroy), ENT(bed_stop_at),
-    ENT(bed_fade_to), ENT(bed_fade_out), ENT(bed_set_paused), ENT(bed_seek),
+    ENT(bed_fade_to), ENT(bed_fade_out), ENT(bed_set_paused), ENT(bed_set_onset_ramp), ENT(bed_seek),
     ENT(bed_set_region), ENT(bed_set_priority), ENT(bed_set_group), ENT(bed_is_playing),
     ENT(bed_get_playhead_frames),
     /* materials and geometry */
@@ -1867,11 +1877,13 @@ static const bwa_cmd_entry g_cmds[] = {
     /* the source_desc tier */
     ENT(source_preset), ENT(source_create_desc), ENT(source_apply), ENT(source_get_desc),
     /* diagnostics */
-    ENT(set_test_signal), ENT(source_set_channel), ENT(get_speakers), ENT(get_bus_levels),
+    ENT(set_test_signal), ENT(source_set_channel), ENT(source_set_onset_ramp),
+    ENT(get_speakers), ENT(get_bus_levels),
     ENT(get_active_voices), ENT(get_health), ENT(get_xruns), ENT(set_output_capture),
     ENT(render_block),
     /* panner selection and tuning */
-    ENT(set_panner), ENT(set_spcap_focus), ENT(spcap_focus_default), ENT(get_channel_count),
+    ENT(set_panner), ENT(set_spcap_focus), ENT(set_dbap_direction_exponent), ENT(spcap_focus_default),
+    ENT(get_channel_count),
     ENT(set_dual_band), ENT(set_dual_band_cap), ENT(set_max_re), ENT(set_max_re_split),
     ENT(set_spread_mode), ENT(set_decorrelation), ENT(set_near_spread), ENT(set_hole_spread),
     ENT(set_limiter), ENT(set_limiter_ceiling), ENT(load_headphone_eq), ENT(set_headphone_eq),

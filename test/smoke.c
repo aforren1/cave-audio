@@ -200,17 +200,38 @@ static int run_profile(bwa_profile profile, const char* name) {
     return 0;
 }
 
-/* a valid grid layout whose speaker 0 carries a room_eq section (static-listener room correction) */
-static int write_room_eq_layout(const char* path) {
+/* ---- static room_eq: the audio-thread bypass (rt.c, room_eq_static_track) ----
+ * A 26-speaker grid with the listening point OFF the origin, so a check against the origin instead
+ * of the seat shows, and a glitch pose AT the origin is a real excursion (1.2 m). Every speaker
+ * carries the same -12 dB cut at 100 Hz. A twin layout with no cuts renders the same panning, so the
+ * per-block level RATIO of the two runs is the cut alone, whatever the pose does to the panning. */
+#define RQ_SX     0.10f
+#define RQ_SY     1.20f
+#define RQ_SZ     0.00f
+#define RQ_FAR_DZ 1.0f          /* the far pose: 1 m ahead of the seat, still inside the array */
+#define RQ_NF     256
+#define RQ_MAXB   520
+/* 0.5 s at 48 kHz is 24000 frames = 93.75 blocks of 256, so the 94th block in a row flips: a
+ * condition that starts at block b0 shows in the health read after block b0 + RQ_FLIP. */
+#define RQ_FLIP   93
+
+enum { RQL_PLAIN, RQL_CUTS, RQL_POINT, RQL_EQ_ROOM, RQL_EQ_SPK };
+static int write_rq_layout(const char* path, int kind) {
     FILE* f = fopen(path, "wb");
     if (!f) return 0;
-    const float ax[3] = { -1.5f, 0.f, 1.5f };
+    const float ax[3] = { -1.5f, 0.f, 1.5f }, ay[3] = { 0.f, 1.5f, 3.f };
+    fprintf(f, "{ \"listening_point_m\": [%g, %g, %g],\n", RQ_SX, RQ_SY, RQ_SZ);
+    if (kind == RQL_POINT)   /* the cuts were measured at the FAR pose, not at the seat */
+        fprintf(f, "  \"room_eq_point_m\": [%g, %g, %g],\n", RQ_SX, RQ_SY, RQ_SZ + RQ_FAR_DZ);
+    if (kind == RQL_EQ_ROOM || kind == RQL_EQ_SPK)
+        fprintf(f, "  \"eq_source\": \"%s\",\n", kind == RQL_EQ_ROOM ? "room" : "speaker");
+    fprintf(f, "  \"speakers\": [\n");
     int k = 0;
-    fprintf(f, "{ \"speakers\": [\n");
     for (int yi = 0; yi < 3; ++yi) for (int xi = 0; xi < 3; ++xi) for (int zi = 0; zi < 3; ++zi) {
-        if (ax[xi] == 0 && ax[yi] == 0 && ax[zi] == 0) continue;
-        fprintf(f, "  {\"index\":%d,\"position\":[%g,%g,%g]%s}%s\n", k, ax[xi], ax[yi], ax[zi],
-                k == 0 ? ",\"room_eq\":[{\"fc\":62.5,\"gain_db\":-6.0,\"q\":4.0}]" : "",
+        if (xi == 1 && yi == 1 && zi == 1) continue;
+        fprintf(f, "  {\"index\":%d,\"position\":[%g,%g,%g]%s%s}%s\n", k, ax[xi], ay[yi], ax[zi],
+                (kind == RQL_CUTS || kind == RQL_POINT) ? ",\"room_eq\":[{\"fc\":100,\"gain_db\":-12.0,\"q\":2.0}]" : "",
+                (kind == RQL_EQ_ROOM || kind == RQL_EQ_SPK) ? ",\"eq\":[1.0]" : "",
                 (k == 25) ? "" : ",");
         ++k;
     }
@@ -219,37 +240,229 @@ static int write_room_eq_layout(const char* path) {
     return k == 26;
 }
 
-/* the room_eq start guard: a room_eq'd layout must refuse a moving-listener session (DBAP is the
- * default panner) and start cleanly once the session is a fixed-listener one (SPCAP/VBAP). */
-static int run_room_eq_guard(void) {
-    const char* LAY = "bwa_smoke_room_eq.json";
-    if (!write_room_eq_layout(LAY)) { fprintf(stderr, "FAIL[guard]: cannot write layout\n"); return 1; }
-    bwa_desc cfg = {
-        .profile     = BWA_PROFILE_CAVE,
-        .layout_path = LAY,
-        .hrtf_path   = NULL,
-        .sample_rate = 48000,
-        .block_size  = 256,
-        .sink        = BWA_SINK_NULL,          /* hermetic: no real device */
-    };
+enum { RQS_STAY, RQS_FAR, RQS_WALKIN, RQS_GLITCH, RQS_REFUSED, RQS_MULTI, RQS_EXTRA, RQS_RESTART };
+typedef struct {
+    double   lev[RQ_MAXB];    /* per-block L2 over every output channel */
+    double   step[RQ_MAXB];   /* largest sample-to-sample step in the block, seams included */
+    uint32_t byp[RQ_MAXB];    /* bwa_health.room_eq_bypassed after the block */
+    uint64_t count;           /* room_eq_bypasses after the last block */
+    uint32_t eq_room;         /* eq_room_measured */
+    uint32_t byp_restart;     /* after bwa_stop + bwa_start: the state stays ... */
+    uint64_t count_restart;   /* ... and the count restarts */
+} RqRun;
+static RqRun rq_r[16];   /* [14] is the restart run */
+
+static void rq_pose(bwa_engine* e, float x, float y, float z) { bwa_set_listener_pose(e, x, y, z, 0.f, 0.f, 0.f, 1.f); }
+
+/* One manual-sink engine on `lay` with a 100 Hz push voice (integer-periodic in 48000, so the feed
+ * is phase-continuous), the listener driven by scenario `scen`: every block sets its pose(s) and
+ * commits before the block renders. */
+static int rq_run(const char* lay, bwa_profile prof, int scen, int nblk, RqRun* r) {
+    bwa_desc cfg = { .profile = prof, .layout_path = lay, .sample_rate = 48000,
+                     .block_size = RQ_NF, .sink = BWA_SINK_MANUAL };
     int rc = 1;
+    uint64_t phase = 0;
+    float prev[64] = { 0 };
+    memset(r, 0, sizeof *r);
     bwa_engine* e = bwa_create(&cfg);
-    if (!e) { fprintf(stderr, "FAIL[guard]: bwa_create returned NULL\n"); goto done; }
-    if (bwa_start(e) == 0) { fprintf(stderr, "FAIL[guard]: bwa_start accepted room_eq + DBAP (moving listener)\n"); goto done; }
+    if (!e) { fprintf(stderr, "FAIL[room_eq]: bwa_create\n"); return 1; }
+    bwa_source s = bwa_source_create_push(e);
+    if (!s) { fprintf(stderr, "FAIL[room_eq]: push source: %s\n", bwa_last_error(e)); goto done; }
+    bwa_source_set_pos(e, s, -1.5f, 1.5f, 1.5f);
+    bwa_commit(e);
+    /* the default panner is DBAP, and nothing refuses a room_eq layout at start any more */
+    if (bwa_start(e) != BWA_OK) { fprintf(stderr, "FAIL[room_eq]: start refused: %s\n", bwa_last_error(e)); goto done; }
+    for (int b = 0; b < nblk; ++b) {
+        const float sx = RQ_SX, sy = RQ_SY, sz = RQ_SZ, fz = RQ_SZ + RQ_FAR_DZ;
+        switch (scen) {
+        case RQS_STAY:   rq_pose(e, sx, sy, sz); break;
+        case RQS_FAR:    rq_pose(e, sx, sy, fz); break;
+        case RQS_WALKIN: rq_pose(e, sx, sy, b < 200 ? fz : sz); break;
+        case RQS_GLITCH:                                   /* one origin frame, then 93 far, then 94 */
+            if (b == 40)                                rq_pose(e, 0.f, 0.f, 0.f);
+            else if ((b >= 100 && b < 100 + RQ_FLIP) ||
+                     (b >= 300 && b < 300 + RQ_FLIP + 1)) rq_pose(e, sx, sy, fz);
+            else                                        rq_pose(e, sx, sy, sz);
+            break;
+        case RQS_REFUSED:                                  /* after block 20 only refused poses arrive */
+            if (b < 20) rq_pose(e, sx, sy, sz);
+            else {
+                rq_pose(e, NAN, sy, fz);
+                rq_pose(e, 3e38f, sy, sz);                 /* finite but absurd: past BWA_MAX_COORD */
+                bwa_set_listener_pose(e, sx, sy, fz, NAN, 0.f, 0.f, 1.f);   /* far, with a bad quaternion */
+            }
+            break;
+        case RQS_MULTI:                                    /* two poses per commit: only the LAST counts */
+            if (b < 150) { rq_pose(e, sx, sy, fz); rq_pose(e, sx, sy, sz); }
+            else         { rq_pose(e, sx, sy, sz); rq_pose(e, sx, sy, fz); }
+            break;
+        case RQS_RESTART:                                  /* far throughout, a stop + start at block 60 */
+            if (b == 60 && (bwa_stop(e) != BWA_OK || bwa_start(e) != BWA_OK)) {
+                fprintf(stderr, "FAIL[room_eq]: mid-run restart\n"); goto done; }
+            rq_pose(e, sx, sy, fz);
+            break;
+        case RQS_EXTRA:
+            rq_pose(e, sx, sy, sz);
+            if (b == 20)  { const float xl[3] = { sx + 1.f, sy, sz }; bwa_set_extra_listeners(e, xl, 1); }
+            if (b == 200) bwa_set_extra_listeners(e, NULL, 0);
+            break;
+        }
+        bwa_commit(e);
+        float buf[1024];
+        while (bwa_source_push_space(e, s) >= 1024) {
+            for (int i = 0; i < 1024; ++i)
+                buf[i] = 0.1f * sinf(6.2831853f * 100.0f * (float)((phase + (uint64_t)i) % 48000u) / 48000.0f);
+            phase += 1024;
+            if (bwa_source_push(e, s, buf, 1024) == 0) break;
+        }
+        uint32_t ch = 0, nf = 0;
+        const float* p = bwa_render_block(e, &ch, &nf);
+        if (!p || ch == 0 || ch > 64 || nf != RQ_NF) { fprintf(stderr, "FAIL[room_eq]: render_block\n"); goto done; }
+        double a = 0, m = 0;
+        for (uint32_t k = 0; k < ch; ++k)
+            for (uint32_t i = 0; i < nf; ++i) {
+                const float v = p[k * nf + i];
+                a += (double)v * v;
+                const double d = fabs((double)v - (i ? p[k * nf + i - 1] : prev[k]));
+                if (b && d > m) m = d;
+            }
+        for (uint32_t k = 0; k < ch; ++k) prev[k] = p[k * nf + nf - 1];
+        r->lev[b] = sqrt(a); r->step[b] = m;
+        bwa_health h;
+        bwa_get_health(e, &h);
+        r->byp[b] = h.room_eq_bypassed;
+        r->count = h.room_eq_bypasses;
+        r->eq_room = h.eq_room_measured;
+    }
+    if (bwa_stop(e) != BWA_OK || bwa_start(e) != BWA_OK) { fprintf(stderr, "FAIL[room_eq]: restart\n"); goto done; }
     {
-        const char* err = bwa_last_error(e);
-        if (!err || !strstr(err, "room_eq")) { fprintf(stderr, "FAIL[guard]: error does not name room_eq: %s\n", err ? err : "(none)"); goto done; }
+        bwa_health h;
+        bwa_get_health(e, &h);
+        r->byp_restart = h.room_eq_bypassed; r->count_restart = h.room_eq_bypasses;
     }
-    bwa_set_panner(e, BWA_PAN_SPCAP);                   /* fixed-listener session: the same layout is fine */
-    if (bwa_start(e) != 0) {
-        fprintf(stderr, "FAIL[guard]: bwa_start rejected room_eq + SPCAP: %s\n", bwa_last_error(e));
-        goto done;
-    }
-    bwa_stop(e);
     rc = 0;
 done:
-    if (e) bwa_destroy(e);
-    remove(LAY);
+    bwa_destroy(e);
+    return rc;
+}
+/* the cut alone, in dB: the room_eq run's level against the plain run's, block for block */
+static double rq_ratio_db(const RqRun* cut, const RqRun* plain, int b) {
+    return 20.0 * log10(cut->lev[b] / plain->lev[b]);
+}
+/* every block's bypass flag against the expected one: bypassed from `on` (inclusive) until `off`
+ * (exclusive); -1 = never */
+static int rq_expect(const char* what, const RqRun* r, int nblk, int on, int off) {
+    for (int b = 0; b < nblk; ++b) {
+        const uint32_t want = (on >= 0 && b >= on && (off < 0 || b < off)) ? 1u : 0u;
+        if (r->byp[b] != want) {
+            fprintf(stderr, "FAIL[room_eq]: %s: block %d reads %s, expected %s (bypass from %d to %d)\n", what, b,
+                    r->byp[b] ? "bypassed" : "engaged", want ? "bypassed" : "engaged", on, off);
+            return 1;
+        }
+    }
+    return 0;
+}
+/* the glide: the cut's ratio never jumps a block, and it reaches its new side in about 0.5 s
+ * (12 dB at 24 dB/s is 94 blocks) */
+static int rq_check_glide(const char* what, const RqRun* cut, const RqRun* plain, int nblk, int flip_out, int flip_in) {
+    double worst = 0;
+    for (int b = 10; b < nblk; ++b) {
+        const double d = fabs(rq_ratio_db(cut, plain, b) - rq_ratio_db(cut, plain, b - 1));
+        if (d > worst) worst = d;
+    }
+    int out_at = -1, in_at = -1;
+    for (int b = flip_out; b < nblk && out_at < 0; ++b) if (rq_ratio_db(cut, plain, b) > -1.0)  out_at = b - flip_out;
+    if (flip_in >= 0)
+        for (int b = flip_in; b < nblk && in_at < 0; ++b) if (rq_ratio_db(cut, plain, b) < -11.0) in_at = b - flip_in;
+    printf("smoke[room_eq] %s: engaged %.2f dB, bypassed %.2f dB, worst block step %.3f dB, glide out %d / in %d blocks\n",
+           what, rq_ratio_db(cut, plain, flip_out - 2), rq_ratio_db(cut, plain, flip_out + 100), worst, out_at, in_at);
+    if (!(rq_ratio_db(cut, plain, flip_out - 2) < -11.0)) { fprintf(stderr, "FAIL[room_eq]: %s: the cut is not engaged before the bypass\n", what); return 1; }
+    if (!(rq_ratio_db(cut, plain, flip_out + 100) > -0.5)) { fprintf(stderr, "FAIL[room_eq]: %s: the bypass did not lift the cut\n", what); return 1; }
+    if (!(worst < 0.5)) { fprintf(stderr, "FAIL[room_eq]: %s: a block stepped %.3f dB\n", what, worst); return 1; }
+    if (!(out_at >= 60 && out_at <= 120)) { fprintf(stderr, "FAIL[room_eq]: %s: the bypass took %d blocks, not a ~0.5 s glide\n", what, out_at); return 1; }
+    if (flip_in >= 0 && !(in_at >= 60 && in_at <= 120)) {
+        fprintf(stderr, "FAIL[room_eq]: %s: the re-engage took %d blocks, not a ~0.5 s glide\n", what, in_at); return 1; }
+    return 0;
+}
+
+/* Static room_eq is room correction at ONE point. The audio thread bypasses it while the rendered
+ * listener is more than 0.25 m from that point (or an extra listener is set) and re-engages it under
+ * 0.15 m, each after 0.5 s continuously, gliding both ways. Nothing refuses the layout up front. */
+static int run_room_eq_guard(void) {
+    const char* LP = "bwa_smoke_rq_plain.json", *LC = "bwa_smoke_rq_cuts.json", *LT = "bwa_smoke_rq_point.json",
+              * LR = "bwa_smoke_rq_eqroom.json", *LS = "bwa_smoke_rq_eqspk.json";
+    int rc = 1;
+    if (!write_rq_layout(LP, RQL_PLAIN) || !write_rq_layout(LC, RQL_CUTS) || !write_rq_layout(LT, RQL_POINT) ||
+        !write_rq_layout(LR, RQL_EQ_ROOM) || !write_rq_layout(LS, RQL_EQ_SPK)) {
+        fprintf(stderr, "FAIL[room_eq]: cannot write layouts\n"); goto done;
+    }
+
+    /* (1) walk in, then sit: bypassed on the 94th far block (93 is not enough), engaged again on the
+     * 94th seated block, gliding both ways; the count counts one trip and restarts with the engine,
+     * while the state itself survives the restart */
+    {
+        RqRun* cut = &rq_r[0], *plain = &rq_r[1];
+        if (rq_run(LC, BWA_PROFILE_CAVE, RQS_WALKIN, 500, cut) || rq_run(LP, BWA_PROFILE_CAVE, RQS_WALKIN, 500, plain)) goto done;
+        if (rq_expect("walk-in", cut, 500, RQ_FLIP, 200 + RQ_FLIP)) goto done;
+        if (rq_check_glide("walk-in (cave)", cut, plain, 500, RQ_FLIP, 200 + RQ_FLIP)) goto done;
+        if (!(rq_ratio_db(cut, plain, 499) < -11.0)) { fprintf(stderr, "FAIL[room_eq]: seated again, the cut did not come back\n"); goto done; }
+        /* a glide is a coefficient ramp, so it can never put a sample step past the uncut signal's */
+        double sc = 0, sp = 0;
+        for (int b = RQ_FLIP; b < 500; ++b) { if (cut->step[b] > sc) sc = cut->step[b]; if (plain->step[b] > sp) sp = plain->step[b]; }
+        if (!(sc <= 1.02 * sp)) { fprintf(stderr, "FAIL[room_eq]: a sample step in the glides (%.4f against %.4f uncut)\n", sc, sp); goto done; }
+        if (cut->count != 1) { fprintf(stderr, "FAIL[room_eq]: walk-in counted %llu bypasses\n", (unsigned long long)cut->count); goto done; }
+        if (plain->count != 0 || plain->byp[150]) { fprintf(stderr, "FAIL[room_eq]: a layout without cuts reports a bypass\n"); goto done; }
+    }
+    /* (2) a single glitch frame (the origin, 1.2 m off) and a 93-block excursion change nothing; the
+     * next excursion, 94 blocks, does. The run ends bypassed, which the restart then keeps. */
+    {
+        RqRun* r = &rq_r[2];
+        if (rq_run(LC, BWA_PROFILE_CAVE, RQS_GLITCH, 420, r)) goto done;
+        if (rq_expect("glitch", r, 420, 300 + RQ_FLIP, -1)) goto done;
+        if (r->byp_restart != 1 || r->count_restart != 0 || r->count != 1) {
+            fprintf(stderr, "FAIL[room_eq]: restart: state %u (want 1), count %llu before / %llu after (want 1 / 0)\n",
+                    r->byp_restart, (unsigned long long)r->count, (unsigned long long)r->count_restart); goto done; }
+    }
+    /* (2b) "continuously" means within one run: a stop + start at block 60 restarts the hold, so the
+     * far pose flips 93 blocks after the restart, not 93 after the run began */
+    if (rq_run(LC, BWA_PROFILE_CAVE, RQS_RESTART, 170, &rq_r[14]) ||
+        rq_expect("hold across a restart", &rq_r[14], 170, 60 + RQ_FLIP, -1)) goto done;
+    /* (3) refused poses (NaN, past BWA_MAX_COORD, a far position with a NaN quaternion) never reach
+     * the renderer, so they move nothing */
+    if (rq_run(LC, BWA_PROFILE_CAVE, RQS_REFUSED, 200, &rq_r[3]) || rq_expect("refused poses", &rq_r[3], 200, -1, -1)) goto done;
+    /* (4) several poses before one commit: only the committed (last) one is judged */
+    if (rq_run(LC, BWA_PROFILE_CAVE, RQS_MULTI, 260, &rq_r[4]) || rq_expect("two poses per commit", &rq_r[4], 260, 150 + RQ_FLIP, -1)) goto done;
+    /* (5) an extra listener bypasses the cuts with the primary on the seat; clearing it re-engages */
+    if (rq_run(LC, BWA_PROFILE_CAVE, RQS_EXTRA, 320, &rq_r[5]) || rq_expect("extra listener", &rq_r[5], 320, 20 + RQ_FLIP, 200 + RQ_FLIP)) goto done;
+    /* (6) a recorded measurement point overrides the listening point: the seat is 1 m off it, the far
+     * pose is on it */
+    if (rq_run(LT, BWA_PROFILE_CAVE, RQS_STAY, 120, &rq_r[6]) || rq_expect("room_eq_point_m, at the seat", &rq_r[6], 120, RQ_FLIP, -1)) goto done;
+    if (rq_run(LT, BWA_PROFILE_CAVE, RQS_FAR,  120, &rq_r[7]) || rq_expect("room_eq_point_m, at the point", &rq_r[7], 120, -1, -1)) goto done;
+    /* (7) the sim profiles run the align stage, so the bypass reaches what they render too */
+    {
+        static const struct { bwa_profile p; const char* name; } sims[2] = {
+            { BWA_PROFILE_CAVE_SIM, "walk-in (cave_sim)" }, { BWA_PROFILE_CAVE_BOTH, "walk-in (cave_both)" } };
+        for (int i = 0; i < 2; ++i) {
+            RqRun* cut = &rq_r[8], *plain = &rq_r[9];
+            if (rq_run(LC, sims[i].p, RQS_WALKIN, 400, cut) || rq_run(LP, sims[i].p, RQS_WALKIN, 400, plain)) goto done;
+            if (rq_expect(sims[i].name, cut, 400, RQ_FLIP, 200 + RQ_FLIP)) goto done;
+            if (rq_check_glide(sims[i].name, cut, plain, 400, RQ_FLIP, 200 + RQ_FLIP)) goto done;
+        }
+    }
+    /* (8) BINAURAL never applies room_eq (no align stage), so nothing is ever reported bypassed */
+    if (rq_run(LC, BWA_PROFILE_BINAURAL, RQS_WALKIN, 150, &rq_r[10]) || rq_expect("binaural", &rq_r[10], 150, -1, -1)) goto done;
+    if (rq_r[10].count != 0) { fprintf(stderr, "FAIL[room_eq]: binaural counted a bypass\n"); goto done; }
+    /* (9) eq_room_measured: set for a room-tagged eq filter where the align stage runs, and only there */
+    {
+        if (rq_run(LR, BWA_PROFILE_CAVE,     RQS_STAY, 2, &rq_r[11]) || rq_run(LS, BWA_PROFILE_CAVE, RQS_STAY, 2, &rq_r[12]) ||
+            rq_run(LR, BWA_PROFILE_BINAURAL, RQS_STAY, 2, &rq_r[13])) goto done;
+        if (rq_r[11].eq_room != 1 || rq_r[12].eq_room != 0 || rq_r[13].eq_room != 0 || rq_r[0].eq_room != 0) {
+            fprintf(stderr, "FAIL[room_eq]: eq_room_measured room/speaker/binaural/none = %u/%u/%u/%u, want 1/0/0/0\n",
+                    rq_r[11].eq_room, rq_r[12].eq_room, rq_r[13].eq_room, rq_r[0].eq_room); goto done; }
+    }
+    rc = 0;
+done:
+    remove(LP); remove(LC); remove(LT); remove(LR); remove(LS);
     return rc;
 }
 
@@ -1230,6 +1443,6 @@ int main(int argc, char** argv) {
     if (run_layout_error())                           return 1;
     if (run_tuning())                                 return 1;
     if (run_ergonomics())                             return 1;
-    printf("smoke OK (cave, binaural, cave_sim, cave_both lifecycles; room_eq start guard; dome layout; push kind guards; binaural + cave_sim laterality; headphone EQ; material release/reuse; bed gains batch; bed gains layout + LAYOUT guard; situation tuning; completion events + tuning readback + box mesh)\n");
+    printf("smoke OK (cave, binaural, cave_sim, cave_both lifecycles; static room_eq bypass + re-engage; dome layout; push kind guards; binaural + cave_sim laterality; headphone EQ; material release/reuse; bed gains batch; bed gains layout + LAYOUT guard; situation tuning; completion events + tuning readback + box mesh)\n");
     return 0;
 }

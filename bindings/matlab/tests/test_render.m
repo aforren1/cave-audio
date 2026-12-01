@@ -102,7 +102,7 @@ end
 
 % The manual sink cannot observe a dropout, and must say so rather than report a clean bill.
 % This is the offline blind spot the counters exist to be honest about.
-if ~isempty(e.health)
+if e.health.measured
     error('bwa:golden', 'the manual sink cannot observe a dropout, but health claims it can');
 end
 

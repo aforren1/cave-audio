@@ -665,6 +665,7 @@ void ABwaEngine::ApplyLiveSettings()
 	bwa_set_dual_band(Handle, bDualBand);
 	bwa_set_dual_band_cap(Handle, bDualBandCap);
 	bwa_set_spcap_focus(Handle, SpcapFocus, SpcapDensity);
+	bwa_set_dbap_direction_exponent(Handle, DbapDirectionExponent);
 	bwa_set_spread_mode(Handle, static_cast<bwa_spread_mode>(SpreadMode));
 	bwa_set_decorrelation(Handle, bDecorrelation);
 	bwa_set_near_spread(Handle, NearSpreadRadius);
@@ -895,6 +896,8 @@ FBwaHealth ABwaEngine::GetHealth() const
 	Out.Blocks = (int64)H.blocks; Out.Xruns = (int64)H.xruns; Out.DroppedFrames = (int64)H.dropped_frames;
 	Out.DriverResyncs = (int64)H.driver_resyncs; Out.LateBlocks = (int64)H.late_blocks; Out.StreamStarves = (int64)H.stream_starves;
 	Out.PeakLoad = H.peak_load; Out.bDeviceLost = H.device_lost != 0;
+	Out.bRoomEqBypassed = H.room_eq_bypassed != 0; Out.RoomEqBypasses = (int64)H.room_eq_bypasses;
+	Out.bEqRoomMeasured = H.eq_room_measured != 0;
 	return Out;
 }
 

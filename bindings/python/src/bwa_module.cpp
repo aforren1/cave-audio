@@ -58,6 +58,9 @@ static bwa_engine* live(Engine& e) {
     return e.p;
 }
 
+/* bwa_health with bwa_get_health's boolean folded in (get_health below says why) */
+struct HealthOut : bwa_health { bool measured = false; };
+
 /* ---------------------------------------------------------------- desc mirrors */
 
 /* bwa_desc carries `const char*` fields the engine copies at call time, so the Python mirror owns
@@ -264,9 +267,14 @@ NB_MODULE(_bwa, m) {
         .def_rw("jitter_ns", &bwa_clock_model::jitter_ns)
         .def_rw("stamps", &bwa_clock_model::stamps);
 
-    nb::class_<bwa_health>(m, "health", "Mirror of bwa_health. get_health returns None when the "
-                                        "counters cannot mean anything on this configuration.")
+    /* bwa_health plus get_health's boolean. The render-side fields (room_eq_*, eq_room_measured)
+     * mean something whatever the boolean says, so the struct always comes back and `measured` carries
+     * the answer None used to. */
+    nb::class_<HealthOut>(m, "health", "Mirror of bwa_health, plus `measured`: bwa_get_health's return. "
+                                       "False = the DEVICE counters cannot mean anything on this "
+                                       "configuration; the render-side fields are filled either way.")
         .def(nb::init<>())
+        .def_rw("measured", &HealthOut::measured)
         .def_rw("blocks", &bwa_health::blocks)
         .def_rw("xruns", &bwa_health::xruns)
         .def_rw("dropped_frames", &bwa_health::dropped_frames)
@@ -274,7 +282,10 @@ NB_MODULE(_bwa, m) {
         .def_rw("late_blocks", &bwa_health::late_blocks)
         .def_rw("stream_starves", &bwa_health::stream_starves)
         .def_rw("peak_load", &bwa_health::peak_load)
-        .def_rw("device_lost", &bwa_health::device_lost);
+        .def_rw("device_lost", &bwa_health::device_lost)
+        .def_rw("room_eq_bypasses", &bwa_health::room_eq_bypasses)
+        .def_rw("room_eq_bypassed", &bwa_health::room_eq_bypassed)
+        .def_rw("eq_room_measured", &bwa_health::eq_room_measured);
 
     nb::class_<bwa_source_desc>(m, "source_desc",
         "Mirror of bwa_source_desc. Its zero is NOT its default: always start from source_preset(), "
@@ -604,6 +615,8 @@ NB_MODULE(_bwa, m) {
           "e"_a, "b"_a, "seconds"_a);
     m.def("bed_set_paused", [](Engine& e, bwa_bed b, bool on) { bwa_bed_set_paused(live(e), b, on); },
           "e"_a, "b"_a, "paused"_a);
+    m.def("bed_set_onset_ramp", [](Engine& e, bwa_bed b, bool on) { bwa_bed_set_onset_ramp(live(e), b, on); },
+          "e"_a, "b"_a, "on"_a, "The 5 ms onset envelope (default on); off = verbatim playback.");
     m.def("bed_seek", [](Engine& e, bwa_bed b, uint64_t f) { bwa_bed_seek(live(e), b, f); }, "e"_a, "b"_a, "frame"_a);
     m.def("bed_set_region", [](Engine& e, bwa_bed b, uint64_t a, uint64_t z) { bwa_bed_set_region(live(e), b, a, z); },
           "e"_a, "b"_a, "start_frame"_a, "end_frame"_a);
@@ -794,6 +807,9 @@ NB_MODULE(_bwa, m) {
     m.def("source_set_channel", [](Engine& e, bwa_source s, int32_t ch) {
         bwa_source_set_channel(live(e), s, ch);
     }, "e"_a, "s"_a, "channel"_a, "CHANNEL_AUTO restores normal panning.");
+    m.def("source_set_onset_ramp", [](Engine& e, bwa_source s, bool on) {
+        bwa_source_set_onset_ramp(live(e), s, on);
+    }, "e"_a, "s"_a, "on"_a, "The 5 ms onset envelope (default on); off = verbatim playback.");
     m.def("get_speakers", [](Engine& e) {
         bwa_engine* p = live(e);
         uint32_t n = bwa_get_speakers(p, nullptr, 0);
@@ -810,13 +826,14 @@ NB_MODULE(_bwa, m) {
         return adopt<float, OutF32>(std::move(peaks), {got});
     }, "e"_a, "Last block's per-channel peak |sample| (linear), measured after the limiter.");
     m.def("get_active_voices", [](Engine& e) { return bwa_get_active_voices(live(e)); }, "e"_a);
-    m.def("get_health", [](Engine& e) -> std::optional<bwa_health> {
-        bwa_health h; std::memset(&h, 0, sizeof h);
-        if (!bwa_get_health(live(e), &h)) return std::nullopt;
+    m.def("get_health", [](Engine& e) {
+        HealthOut h; std::memset(static_cast<bwa_health*>(&h), 0, sizeof(bwa_health));
+        h.measured = bwa_get_health(live(e), &h);
         return h;
-    }, "e"_a, "The dropout counters, or None when this configuration cannot observe a dropout at "
-              "all (not started, the manual sink, or a driver with no valid sample position). "
-              "None is not a clean bill of health, and a zero xruns on None means nothing.");
+    }, "e"_a, "The health struct. `measured` is false when this configuration cannot observe a "
+              "dropout at all (not started, the manual sink, or a driver with no valid sample "
+              "position): then a zero xruns means nothing. The render-side fields are filled "
+              "either way.");
     m.def("get_xruns", [](Engine& e) { return bwa_get_xruns(live(e)); }, "e"_a);
 
     /* ---- offline render ---- */
@@ -840,6 +857,8 @@ NB_MODULE(_bwa, m) {
     m.def("set_panner", [](Engine& e, bwa_panner p) { bwa_set_panner(live(e), p); }, "e"_a, "panner"_a);
     m.def("set_spcap_focus", [](Engine& e, float f, float d) { bwa_set_spcap_focus(live(e), f, d); },
           "e"_a, "focus"_a, "density"_a, "Pass <= 0 for either to revert that one to the default.");
+    m.def("set_dbap_direction_exponent", [](Engine& e, float p) { bwa_set_dbap_direction_exponent(live(e), p); },
+          "e"_a, "p"_a, "DBAP's direction exponent: 1 = the default cardioid; <= 0 reverts to 1.");
     m.def("spcap_focus_default", [](ArrF positions) {
         if (positions.size() % 3) throw std::invalid_argument("spcap_focus_default: positions must be n*3");
         return bwa_spcap_focus_default(positions.data(), (uint32_t)(positions.size() / 3));

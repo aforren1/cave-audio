@@ -863,6 +863,26 @@ The checks with no assertion. Bring ears you trust.
 - [ ] **The knob bake-off**: the playground's blind A/B/X harness over the live knobs. A knob you
       cannot tell apart on the rig is a knob to retire. Judge a seated install and a roaming one
       apart.
+      - **DBAP against SPCAP for a roaming listener**: the case that prompted the change. Stand
+        between a source and a wall, with the source across the room. Under DBAP the image can
+        jump to the wall behind you; under SPCAP it should stay on the source
+        ([spatialization.md: Which panner to pick](./spatialization.md#which-panner-to-pick)).
+        Then check SPCAP's three open weak spots, each against DBAP:
+        - **Walk along a wall** past a still source. Listen for the image stepping from speaker
+          to speaker. If it does, lower the focus (`bwa_set_spcap_focus`) and listen again: a
+          wider lobe smooths the steps but leaks toward the near speakers.
+        - **Put a source close to one speaker**, off the line from you to that speaker. SPCAP
+          pans by bearing only, so it may not pull the source onto that speaker the way DBAP does.
+        - **Fly a source quickly past your head**. Listen for steps or a jump as the bearing
+          swings across the narrow lobe.
+      - **DBAP at p = 4 as a third arm** (`bwa_set_dbap_direction_exponent(e, 4)`): the same
+        near-wall case, and the same weak spots, against DBAP at 1 and against SPCAP. The
+        playground's ABX scene has both pairs ("DBAP direction exponent" and "DBAP p = 4 vs
+        SPCAP"). The model puts p = 4 ahead of SPCAP for sources at or beyond the walls and behind
+        it inside the array
+        ([spatialization.md: A sharper DBAP](./spatialization.md#which-panner-to-pick)), so judge
+        both. If p = 4 wins outside and loses inside, the answer depends on where your content sits.
+        Record p beside each verdict: `bwa_tuning` does not carry it.
       - **SPCAP focus** is the trial the instruments cannot settle: the layout tool's score, the rE
         error and the comb depth point different ways. Start at the derived default and bracket it
         both ways.
@@ -885,6 +905,11 @@ The checks with no assertion. Bring ears you trust.
       means the shelf cap is too generous.
 - [ ] **Tracked room EQ** (`bwa_set_tracked_room_eq`, needs the Stage 2 grid): walk the room and
       A/B. Low-frequency evenness improves from position to position with it on.
+- [ ] **Static room EQ bypass** (a `--room-eq` layout, tracked): sit at the measurement point, then
+      stand and walk 0.5 m away. About 0.5 s later the bass should glide to its uncorrected
+      balance, with no click, and `bwa_health.room_eq_bypassed` should read 1. Sit again: the
+      correction glides back after about 0.5 s. A count in `room_eq_bypasses` that climbs while you
+      sit still means the tracked seat is off the measurement point.
 
 To run these trials from a Unity scene, see
 [integration.md: Driving rig-day trials from a Unity scene](./integration.md#driving-rig-day-trials-from-a-unity-scene).

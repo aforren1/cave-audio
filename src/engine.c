@@ -94,7 +94,8 @@ struct bwa_engine {
                                     * string and can run well past an ASIO driver's 32 bytes - and
                                     * cave_both names TWO devices, the array's and the monitor's. */
     bwa_profile   profile;
-    int         panner;            /* mirror of bwa_set_panner (bwa_panner; 0 = DBAP) for the room_eq start guard */
+    uint64_t    rq_bypasses_base;  /* rt's static room_eq bypass count at bwa_start (health reports the
+                                    * difference, so it counts since start like the device counters) */
 
     RtCore*     rt;               /* rings + voice/sound tables + mixer (rt.c) */
     AssetCache* assets;           /* refcounted by-path cache over the same loaders (assets.c);
@@ -575,15 +576,6 @@ static void engine_close_devices(bwa_engine* e) {
     free(e->mon_last);   e->mon_last   = NULL;
 }
 
-/* the room_eq invariant, shared by bwa_start and bwa_tracker_connect: static-listener room
- * correction (bwa_calibrate --room-eq) is only valid for a listener parked at the measurement
- * point (docs/calibration.md). */
-static int layout_has_room_eq(const bwa_engine* e) {
-    for (uint32_t i = 0; i < e->layout.count; ++i)
-        if (e->layout.speakers[i].room_eq_count) return 1;
-    return 0;
-}
-
 /* EVERY reason bwa_start refuses with BWA_ERR_LAYOUT, and the only place they are decided, so
  * bwa_get_layout_error cannot disagree with the start it predicts. Each input is fixed at create,
  * which is what lets the getter promise a stable answer for the engine's life. */
@@ -615,19 +607,10 @@ bwa_result bwa_start(bwa_engine* e) {
         if (why) { set_error(e, why); return BWA_ERR_LAYOUT; }
     }
 
-    /* room_eq guard: a moving-listener session — the DBAP panner and/or a connected tracker — with
-     * a room_eq'd layout is the wrong-file mistake; fail LOUDLY rather than quietly mis-correct the
-     * whole array. (bwa_tracker_connect enforces the same invariant at its end.) */
-    if (layout_has_room_eq(e) && (e->panner == (int)BWA_PAN_DBAP || e->tracker)) {
-        set_error(e, "bwa_start: the layout carries room_eq (room correction at ONE point; static "
-                     "listener only), but this session renders a MOVING listener (DBAP panner "
-                     "and/or a connected tracker). Load the roaming layout, recalibrate with "
-                     "--room-eq-grid (tracked room EQ), or use SPCAP/VBAP with a fixed pose.");
-        return BWA_ERR_CONFIG;
-    }
-
     const uint32_t sr = e->cfg.sample_rate, bs = e->cfg.block_size;
     e->cap = bs;
+    rt_room_eq_state(e->rt, NULL, &e->rq_bypasses_base);   /* health counts bypasses since start */
+    rt_room_eq_start(e->rt);                                /* ... and the hold starts over */
     arraysim_reset(e->asim);          /* no audio thread yet: a restart must not replay the last run's rings */
 
     /* exact_rate is the ARRAY's rule and only the array's: a resampled array shifts every
@@ -805,13 +788,6 @@ bwa_result bwa_stop(bwa_engine* e) {
 bwa_result bwa_tracker_connect(bwa_engine* e, const bwa_tracker_desc* d) {
     if (!e || !d) return BWA_ERR_CONFIG;
     clear_error(e);
-    /* the same invariant bwa_start enforces: static room_eq is room correction at ONE point —
-     * refuse to attach a moving (tracked) listener to it (docs/calibration.md). */
-    if (layout_has_room_eq(e)) {
-        set_error(e, "bwa_tracker_connect: the layout carries static room_eq (fixed listener only) - "
-                     "recalibrate with --room-eq-grid for a tracked session");
-        return BWA_ERR_CONFIG;
-    }
     NatNetConfig nc = {
         .multicast       = (d->multicast && d->multicast[0]) ? d->multicast : "239.255.42.99",
         .server          = (d->server && d->server[0]) ? d->server : NULL,
@@ -1125,6 +1101,7 @@ void  bwa_bed_stop(bwa_engine* e, bwa_bed b)                         { bwa_sourc
 void  bwa_bed_destroy(bwa_engine* e, bwa_bed b)                      { bwa_source_destroy(e, b); }
 /* the rest of the facade: same voice machinery, bed-named (see bw_audio.h — a bed IS a voice) */
 void  bwa_bed_stop_at(bwa_engine* e, bwa_bed b, uint64_t stop_sample) { bwa_source_stop_at(e, b, stop_sample); }
+void  bwa_bed_set_onset_ramp(bwa_engine* e, bwa_bed b, bool on)      { bwa_source_set_onset_ramp(e, b, on); }
 void  bwa_bed_fade_to (bwa_engine* e, bwa_bed b, float gain, float seconds) { bwa_source_fade_to(e, b, gain, seconds); }
 void  bwa_bed_fade_out(bwa_engine* e, bwa_bed b, float seconds)      { bwa_source_fade_out(e, b, seconds); }
 void  bwa_bed_set_paused(bwa_engine* e, bwa_bed b, bool paused)      { bwa_source_set_paused(e, b, paused); }
@@ -1310,6 +1287,14 @@ bool bwa_get_health(bwa_engine* e, bwa_health* out) {
     /* Reported whether or not the device could be measured: "the device went away" is a fact the
      * sink observed, not an inference from a position it may never have been given. */
     out->device_lost    = h.device_lost;
+    /* The static room_eq state is the render's, not the device's: reported under any sink. */
+    uint64_t byp = 0;
+    rt_room_eq_state(e->rt, &out->room_eq_bypassed, &byp);
+    out->room_eq_bypasses = byp - e->rq_bypasses_base;
+    /* a warning, not a state: nothing bypasses this filter, and BINAURAL never applies it */
+    if (e->profile != BWA_PROFILE_BINAURAL && e->layout.eq_source == LAYOUT_EQ_ROOM)
+        for (uint32_t i = 0; i < e->layout.count; ++i)
+            if (e->layout.speakers[i].eq_len) { out->eq_room_measured = 1; break; }
     return h.measured;
 }
 
@@ -1360,12 +1345,16 @@ void bwa_source_set_channel(bwa_engine* e, bwa_source s, int32_t channel) {
     }
     rt_source_set_channel(e->rt, s, (int)channel);
 }
+/* The per-source onset envelope; off = verbatim playback (see bw_audio.h). */
+void bwa_source_set_onset_ramp(bwa_engine* e, bwa_source s, bool on) {
+    if (e) rt_source_set_onset_ramp(e->rt, s, on);
+}
 bool bwa_source_is_playing(bwa_engine* e, bwa_source s)                     { return e ? rt_source_is_playing(e->rt, s) : false; }
 uint64_t bwa_source_get_playhead_frames(bwa_engine* e, bwa_source s)               { return e ? rt_source_get_position(e->rt, s) : 0; }
 void bwa_set_test_signal(bwa_engine* e, uint32_t channel, bwa_test_kind kind, float gain) { if (e) rt_test_signal(e->rt, channel, (uint8_t)kind, gain); }
 
 
-void bwa_set_panner(bwa_engine* e, bwa_panner panner) { if (e) { e->panner = (int)panner; e->cur.panner = panner; rt_set_panner(e->rt, (int)panner); } }
+void bwa_set_panner(bwa_engine* e, bwa_panner panner) { if (e) { e->cur.panner = panner; rt_set_panner(e->rt, (int)panner); } }
 void bwa_set_dual_band(bwa_engine* e, bool on)       { if (e) { e->cur.dual_band = on; rt_set_dual_band(e->rt, on); } }
 void bwa_set_dual_band_cap(bwa_engine* e, bool on)   { if (e) { e->cur.dual_band_cap = on; rt_set_cap(e->rt, on); } }
 void bwa_set_max_re(bwa_engine* e, bool on) {
@@ -1422,11 +1411,12 @@ void bwa_tuning_preset(bwa_setup setup, bwa_tuning* out) {
 
     /* the three that actually depend on the situation */
     if (setup == BWA_SETUP_SEATED) {
-        out->panner        = BWA_PAN_SPCAP;  /* the documented fixed-observer default */
+        out->panner        = BWA_PAN_SPCAP;  /* the recommended panner; a seat is its easy case */
         out->dual_band     = true;           /* sweet-spot dependent, which a seat satisfies */
         out->dual_band_cap = true;           /* its stated target case; UNMEASURED on hardware */
     } else {                                 /* ROAMING, and DEFAULT resolves here */
-        out->panner        = BWA_PAN_DBAP;   /* listener-relative, re-solved per block */
+        out->panner        = BWA_PAN_DBAP;   /* the engine default; SPCAP is now recommended here too
+                                              * (docs/spatialization.md), the preset has not moved */
         out->dual_band     = false;          /* sweet-spot dependent, which roaming does not satisfy */
         out->dual_band_cap = false;          /* inert without dual_band anyway */
     }
@@ -1496,6 +1486,8 @@ void bwa_set_pose_prediction(bwa_engine* e, float lead_s) { if (e) rt_set_pose_p
 void bwa_set_near_spread(bwa_engine* e, float radius_m)    { if (e) { e->cur.near_spread = radius_m; rt_set_near_spread(e->rt, radius_m); } }
 void bwa_set_hole_spread(bwa_engine* e, float strength)    { if (e) { e->cur.hole_spread = strength; rt_set_hole_spread(e->rt, strength); } }
 void bwa_set_spcap_focus(bwa_engine* e, float focus, float density) { if (e) { e->cur.spcap_focus = focus; e->cur.spcap_density = density; rt_set_spcap_focus(e->rt, focus, density); } }
+/* Not in bwa_tuning on purpose: a by-ear trial knob, so a preset applied mid-trial leaves it alone. */
+void bwa_set_dbap_direction_exponent(bwa_engine* e, float p) { if (e) rt_set_dbap_direction_exponent(e->rt, p); }
 void bwa_set_extra_listeners(bwa_engine* e, const float* xyz, uint32_t count) { if (e) rt_set_extra_listeners(e->rt, xyz, count); }
 void bwa_source_set_loudness_comp(bwa_engine* e, bwa_source s, bool on) {
     if (!e) return;
@@ -2770,6 +2762,7 @@ void bwa_set_listener_pose(bwa_engine* e, float px, float py, float pz,
     const float q[4] = { qx, qy, qz, qw };
     rt_set_listener(e->rt, p, q);
 }
+
 
 void bwa_get_listener_pose(bwa_engine* e, float p[3], float q[4]) {
     if (!e || !p || !q) return;

@@ -525,6 +525,19 @@ class Source(_Handle):
         self._e._check_thread()
         _bwa.source_set_channel(self._e._raw, self._h, int(channel))
 
+    def set_onset_ramp(self, on: bool) -> None:
+        """Turn the 5 ms onset envelope on (the default) or off for verbatim playback.
+
+        On, every play fades in over a fixed 5 ms raised cosine from its start sample, the same at
+        any block size or start offset. Off, a play outputs the asset's samples exactly from the
+        start sample, so an asset that does not begin at zero clicks. Onset only; stop, pause,
+        seek and fades still ramp. Sticky across plays. The first block uses the position
+        committed before the play. With ``autocommit`` on, ``play`` and ``play_at`` commit a
+        pending position first; with it off, commit before the play yourself. Or route the
+        source dry with ``set_channel``, which ignores position."""
+        self._e._check_thread()
+        _bwa.source_set_onset_ramp(self._e._raw, self._h, bool(on))
+
     def apply(self, desc) -> bool:
         """Push every field of a ``source_desc`` at once. Start from ``source_preset(kind)``."""
         self._e._check_thread()
@@ -651,6 +664,15 @@ class Bed(_Handle):
     def set_paused(self, paused: bool) -> None:
         self._e._check_thread()
         _bwa.bed_set_paused(self._e._raw, self._h, bool(paused))
+
+    def set_onset_ramp(self, on: bool) -> None:
+        """Turn the 5 ms onset envelope on (the default) or off for verbatim playback.
+
+        ``Source.set_onset_ramp``'s rules: on, every play fades the whole field in over a fixed
+        5 ms raised cosine; off, the bed's channels play exactly from the start sample. Sticky
+        across plays."""
+        self._e._check_thread()
+        _bwa.bed_set_onset_ramp(self._e._raw, self._h, bool(on))
 
     def seek_frames(self, frame: int) -> None:
         self._e._check_thread()
@@ -1114,10 +1136,12 @@ class Engine:
 
     @property
     def health(self):
-        """The dropout counters, or None when this configuration cannot observe a dropout.
+        """The health struct (``bwa_health`` plus ``measured``).
 
-        None is not a clean bill of health. A zero ``xruns`` means "none happened" only when this
-        is not None: on the manual sink, or before start, it means "never measured".
+        ``measured`` False is not a clean bill of health: the device counters cannot mean anything
+        on this configuration (the manual sink, or before start), so a zero ``xruns`` there means
+        "never measured". The render-side fields (``room_eq_bypassed``, ``room_eq_bypasses``,
+        ``eq_room_measured``) are filled either way.
         """
         return _bwa.get_health(self._raw)
 
@@ -1332,6 +1356,15 @@ class Engine:
     def set_panner(self, panner) -> None:
         self._check_thread()
         _bwa.set_panner(self._raw, panner)
+
+    def set_dbap_direction_exponent(self, p: float) -> None:
+        """Sharpen DBAP's weight toward the source's bearing to ``((1 + cos) / 2) ** p``.
+
+        1 is the default cardioid and renders exactly as before; 4 takes most of the energy off
+        the speakers behind the listener. Inert under SPCAP and VBAP. ``p <= 0`` reverts to 1.
+        Live: every DBAP source re-solves on the next block."""
+        self._check_thread()
+        _bwa.set_dbap_direction_exponent(self._raw, float(p))
 
     def set_limiter(self, on: bool) -> None:
         self._check_thread()

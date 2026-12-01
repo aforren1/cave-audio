@@ -291,6 +291,7 @@ func switch_scene(idx: int) -> void:
 	engine.panner = BwaEngine.PAN_DBAP        # the A/B/X scene may have left SPCAP or VBAP on
 	engine.spcap_focus = 0.0                  # ...and the localization scene a dialed SPCAP lobe
 	engine.spcap_density = 0.0
+	engine.dbap_direction_exponent = 1.0      # ...or a sharpened DBAP
 	engine.spread_mode = BwaEngine.SPREAD_LOBE
 	engine.decorrelation = false
 	bed.stop()

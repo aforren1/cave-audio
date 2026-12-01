@@ -82,7 +82,7 @@ if verbose
     fprintf('backend: %s\n', e.backend);
     fprintf('output latency: %d frames (%.1f ms)\n', ...
             e.output_latency_frames, e.output_latency_seconds * 1e3);
-    if isempty(e.health)
+    if ~e.health.measured
         fprintf('dropout counters: NOT measurable on this sink\n');
     else
         fprintf('dropout counters: measurable\n');
@@ -130,7 +130,7 @@ end
 
 if verbose
     h = e.health;
-    if ~isempty(h)
+    if h.measured
         fprintf('xruns %d in %d blocks, peak load %.2f\n', h.xruns, h.blocks, h.peak_load);
     end
 end

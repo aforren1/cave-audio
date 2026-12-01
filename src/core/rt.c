@@ -119,6 +119,10 @@ static const float BWA_PARA_XOVER[3] = { 200.f, 800.f, 3200.f };
  * direction AND parallax as the listener walks. The late tail is the FDN's job (fdn.c). */
 #define BWA_ISM_MAX_M    60.0f         /* longest reflection path the per-voice ring holds (bounds the delay) */
 #define BWA_ISM_TAU      0.020f        /* per-image delay glide (s): a moving source bends, never steps */
+/* the onset envelope (rt_source_set_onset_ramp): a FIXED raised cosine this long, so an onset is the
+ * same samples at any block size and any start offset in the block. 5 ms keeps a sharp onset sharp
+ * (sync probes, percussive content) while taking the click out of an asset that starts off zero. */
+#define BWA_ONSET_S      0.005
 
 typedef struct { Cmd slots[RING_CAP]; _Atomic uint32_t write, read; } CmdRing;
 typedef struct { Evt slots[EVT_CAP];  _Atomic uint32_t write, read; } EvtRing;
@@ -170,6 +174,18 @@ typedef struct {
      * vector is installed (compute_gains), so it ramps like any other gain change and every output
      * stage downstream still runs. NOT the bwa_set_test_signal path, which injects after align. */
     uint8_t  out_ch_on, out_ch;
+    /* ONSET ENVELOPE (point voices and beds alike). no_onset is the sticky opt-out
+     * (CMD_SET_ONSET), stored inverted so the create memset leaves the envelope ON. onset_first is
+     * set by every CMD_PLAY and cleared by the first block that actually mixes the play: that block
+     * starts every gain at its target and decides whether the envelope runs, which is why a set
+     * after the play but before its first block still applies. onset_k is the envelope position in
+     * OUTPUT samples from the start sample (so pitch does not stretch it); >= RtCore.onset_len means
+     * done (or skipped). */
+    uint8_t  no_onset, onset_first;
+    uint8_t  stop_late;                     /* the stop closing this play's FIRST block came from a stop_at
+                                             * strictly after its first sample (rt_render): a short play,
+                                             * not a cancel, so mix_voice lets that block sound */
+    uint32_t onset_k;
     float    gtarget[BWA_CHANNELS], gcur[BWA_CHANNELS];
     float    gtarget_lo[BWA_CHANNELS], gcur_lo[BWA_CHANNELS];   /* dual-band low (amplitude-norm) band gains */
     float    xover_lp;                                        /* dual-band crossover one-pole LP state */
@@ -463,6 +479,15 @@ struct RtCore {
     _Atomic int room_eq_dyn;     /* tracked room EQ enable (default ON when a grid is present); live A/B */
     float     rq_lis[3];
     int       rq_state;
+    /* static room_eq bypass (room_eq_static_track): audio-thread state, the two counters published
+     * for health. rq_static/rq_point/rq_hold_need are set while the audio thread is stopped. */
+    int       rq_static;         /* the aligner carries static cuts */
+    float     rq_point[3];       /* room_eq_point_m, else Layout.ref */
+    int       rq_byp;            /* 1 = bypassed */
+    uint32_t  rq_hold;           /* frames the condition opposite to rq_byp has held */
+    uint32_t  rq_hold_need;      /* BWA_ROOM_EQ_HOLD_S in frames */
+    _Atomic uint32_t rq_byp_pub;
+    _Atomic uint64_t rq_bypasses;
     /* tracked listener alignment (rt_set_tracked_align; OFF by default): the same shape one layer down
      * in the output stage — per block the audio thread re-derives the aligner's per-speaker delay/gain
      * from the LIVE listener instead of Layout.ref (listener_align_track) and align_process slews
@@ -481,7 +506,7 @@ struct RtCore {
     float     dir_lis[3];
     int       dir_state;
     float     dir_ref_lo[BWA_CHANNELS], dir_ref_hi[BWA_CHANNELS];
-    _Atomic int panner;      /* 0 = DBAP (moving observer); 1 = SPCAP; 2 = VBAP (both fixed observer); atomic for A/B */
+    _Atomic int panner;      /* 0 = DBAP (default); 1 = SPCAP; 2 = VBAP (all tracked); atomic for A/B */
     _Atomic int dual_band;   /* 0 = single (power) panning; 1 = dual-band (amplitude LF / power HF); atomic for A/B */
     _Atomic int cap_on;      /* compensated amplitude panning on the LF band (cap.c). INERT unless dual_band
                               * is on — the mixer only reads gtarget_lo there. Atomic for A/B. */
@@ -575,6 +600,12 @@ struct RtCore {
      * Resolved ONCE per block into spcap_focus_blk/_density_blk so no block mixes two values. */
     _Atomic float spcap_focus, spcap_density;
     float      spcap_focus_blk, spcap_density_blk;
+    /* DBAP direction exponent (rt_set_dbap_direction_exponent): the p in ((1+cos)/2)^p. 1 is the
+     * first-order cardioid dbap_gains always ran, and dbap_gains_dir at exactly 1 is bit-identical to
+     * it, so an engine that never sets the knob renders as before. Same per-block latch as the SPCAP
+     * pair, and the same pan_gen ordering. */
+    _Atomic float dbap_dir_exp;
+    float      dbap_dir_exp_blk;
     /* Panner-parameter generation. A live SPCAP knob changes the gain vector of EVERY source,
      * static ones included, so a dirty-only gate would leave a still scene deaf to the knob. The
      * two dirty-all sites (rt_set_layout, rt_set_direct_ambi) write v->dirty from the CONTROL
@@ -595,6 +626,11 @@ struct RtCore {
     float      hole_spread_blk;
     float      ldc_a;        /* loudness-comp shelf one-pole coeff (~250 Hz), rate-derived at create */
     float      nf_a;         /* near-field proximity shelf one-pole coeff (BWA_NF_FC), rate-derived at create */
+    /* the onset envelope (Voice.onset_k): onset_env[k] = 0.5 - 0.5 cos(pi k / onset_len) for k in
+     * [0, onset_len), onset_len = round(BWA_ONSET_S x rate). Built once at create so the mixer only
+     * indexes it: no transcendental on the audio thread. Past the table the envelope is exactly 1. */
+    float*     onset_env;
+    uint32_t   onset_len;
     _Atomic float sos;       /* engine-wide speed of sound (m/s; default BWA_SPEED_OF_SOUND) — live
                               * (rt_set_speed_of_sound); Doppler + ISM delays derive from it per block */
     int        bed_decoder;  /* 1 = AllRAD (robust on irregular arrays); 2 = EPAD (energy-preserving,
@@ -1106,6 +1142,18 @@ static inline void eq_block_land(VoiceEq* e, const float co_tgt[3][5], int flat)
     }
 }
 
+/* A play's first mixed block (mix_voice's `first`): start a VoiceEq at this block's target instead of
+ * gliding into it. eq_onset sets the band gains before eq_block_setup (whose glide then has nothing
+ * to move); eq_onset_coeffs installs the target coeffs it computed and zeroes their per-sample step.
+ * The DF-I history was cleared by CMD_PLAY, so the filter starts from rest on the new content. */
+static inline void eq_onset(VoiceEq* e, const float tgt[3]) {
+    for (int b = 0; b < 3; ++b) e->g_cur[b] = tgt[b];
+}
+static inline void eq_onset_coeffs(VoiceEq* e, const float co_tgt[3][5], float co_step[3][5]) {
+    if (!e->engaged) return;                     /* bypassed: co/co_step are not read this block */
+    for (int b = 0; b < 3; ++b) for (int k = 0; k < 5; ++k) { e->co[b][k] = co_tgt[b][k]; co_step[b][k] = 0.f; }
+}
+
 /* (re)start a voice's Doppler delay line clean: clear its ring slice + snap the delay next block, so a
  * fresh enable or a replay doesn't bleed the previous tail through the line. Audio thread (bounded). */
 static void dop_line_reset(RtCore* c, Voice* v, uint16_t idx) {
@@ -1283,16 +1331,30 @@ static void drain_commands(RtCore* c) {
                           v->queue_head = v->queue_len = 0;      /* and the pending chain (queue AFTER play) */
                           v->start_sample = cmd->u.play.start;  /* 0 = now; else hold output until this dsp-sample */
                           v->refl_g_cur = 0.f;                  /* fresh start: ramp the wet send up from 0, no stale burst */
-                          /* Click-free start: ramp the per-channel gains up from silence over the first
-                           * block. gcur is the FINAL per-channel multiply, so 0 -> gtarget fades in the
-                           * whole direct path (every pre-pan filter included) — a REPLAYED slot otherwise
-                           * keeps the prior solve's gains and hits the asset's first sample at full level
-                           * (a click if it isn't near zero). A fresh voice is already zero here (create
-                           * memset), so first-plays/goldens are unchanged; fs_on = 0 makes a replayed
-                           * spectral-spread voice re-engage and re-seed from the zeroed gains too. */
+                          /* Click-free start. Every voice, point or bed, takes the fixed onset envelope
+                           * (mix_voice / mix_bed), and its first mixed block overwrites every one of these
+                           * ramp starts with its target (onset_first), so the envelope is the only onset
+                           * shaping. fs_on = 0 makes a replayed spectral-spread voice re-engage. */
                           memset(v->gcur,    0, sizeof v->gcur);
                           memset(v->gcur_lo, 0, sizeof v->gcur_lo);
                           v->fs_on = 0;
+                          v->onset_first = 1; v->onset_k = 0; v->stop_late = 0;
+                          /* Because a point voice's gains start AT target, any per-voice SIGNAL state the
+                           * previous play left behind would come out at full level on the new onset. Reset
+                           * every per-voice filter memory and delay line (the Doppler line below). The
+                           * filter COEFFICIENTS and band gains are not reset here: the first mixed block
+                           * starts them at this play's targets. (Bed-only state is reset further down.) */
+                          v->air_y1 = 0.f;                      /* air-absorption one-pole */
+                          v->ldc_lp = 0.f; v->nf_lp = 0.f;      /* loudness-comp + proximity shelves */
+                          for (int b = 0; b < 3; ++b) {         /* occlusion + pathing EQ DF-I histories */
+                              v->eq.x1[b] = v->eq.x2[b] = v->eq.y1[b] = v->eq.y2[b] = 0.f;
+                              v->path_eq.x1[b] = v->path_eq.x2[b] = v->path_eq.y1[b] = v->path_eq.y2[b] = 0.f;
+                          }
+                          /* The spectral-spread splitter (fs_lp) needs nothing here: fs_on = 0 above makes
+                           * the first solve re-engage, and engaging clears it (fs_solve). */
+                          /* NOT the image-source ring: a replay leaves the previous play's reflections
+                           * ringing out through their own delay lines and gains, as the room would, and
+                           * clearing it cost a whole ring of memset per retrigger on the audio thread. */
                           v->xover_lp = 0.f;                    /* fresh dual-band crossover state */
                           /* ...and fresh bed band-split state: a replayed slot must not ring the
                            * previous sound's low band (or allpass memory) into the new one */
@@ -1300,6 +1362,12 @@ static void drain_commands(RtCore* c) {
                           memset(v->imp_lz1, 0, sizeof v->imp_lz1);
                           memset(v->imp_lz2, 0, sizeof v->imp_lz2);
                           memset(v->imp_ap,  0, sizeof v->imp_ap);
+                          /* ...and the parametric renderer's splitter and field analysis: a bed's gains
+                           * start at target too, so a stale band-split memory would come out at full
+                           * level, and a stale analysis would steer the new field's first blocks to the
+                           * OLD field's direction. Zeroed, the first block reads the field as fully
+                           * diffuse (no direction yet), exactly as a bed's first-ever play does. */
+                          if (s->channels > 1) memset(&c->para[BWA_H_IDX(cmd->handle)], 0, sizeof(ParaBed));
                           v->dual_mix = (!c->direct_on &&                                                       /* start in the current mode; direct
                                                                                                                  * has no dual-band (SH gains, and
                                                                                                                  * gtarget_lo is never solved there) */
@@ -1374,6 +1442,10 @@ static void drain_commands(RtCore* c) {
             if (v) { v->out_ch_on = cmd->u.outch.on; v->out_ch = cmd->u.outch.ch;
                      v->dirty = true; }   /* re-solve: the gain vector IS the route (compute_gains) */
             } break;
+        case CMD_SET_ONSET: { Voice* v = voice_for(c, cmd->handle);
+            /* Sticky. mix_voice reads it on each play's first mixed block (onset_first), so it
+             * applies to a play already queued whose first block has not rendered yet. */
+            if (v) v->no_onset = cmd->u.onset.on ? 0u : 1u; } break;
         case CMD_SET_REFLECTIONS: { Voice* v = voice_for(c, cmd->handle);
             if (v) v->refl_send = cmd->u.refl.on != 0; } break;
         case CMD_SET_PATHING: { Voice* v = voice_for(c, cmd->handle);
@@ -1665,7 +1737,7 @@ static void panner_gains_at(RtCore* c, int p, const float lis[3], SpcapState* ss
     else if (p == 2)
         vbap_gains(vs, src, lis, &c->layout, c->layout_gen, user_gain, out);
     else
-        dbap_gains(src, lis, &c->layout, user_gain, out);
+        dbap_gains_dir(src, lis, &c->layout, user_gain, c->dbap_dir_exp_blk, out);
 }
 
 /* The primary listener's solve (the voice solve below, MDAP's virtual sources, the parametric bed). */
@@ -2104,9 +2176,11 @@ static void resolve_loop_region(const Voice* v, uint32_t frames, uint32_t* lbeg,
  * to mix); else fills the block's starting gate value + per-sample step. The gate ramps across one
  * whole block (invariant 4); a pending seek lands only once the gate is silent, so a seek on a
  * running voice is ramp-out -> jump -> ramp-in and never clicks. */
+static inline int gate_closed(const RtCore* c, const Voice* v) {
+    return v->paused || c->all_paused_blk || c->group_paused[v->group] || v->seek_pending || v->stopping;
+}
 static int pause_gate(RtCore* c, Voice* v, uint16_t idx, uint32_t n, float* pg, float* pg_step) {
-    float tgt = (v->paused || c->all_paused_blk || c->group_paused[v->group] ||
-                 v->seek_pending || v->stopping) ? 0.f : 1.f;
+    float tgt = gate_closed(c, v) ? 0.f : 1.f;
     if (v->pause_g == 0.f && tgt == 0.f) {
         if (v->stopping) {                           /* faded to silence: finalize the stop/steal */
             uint8_t how = v->stopping; v->stopping = 0; v->playing = false;
@@ -2151,7 +2225,10 @@ static int pause_gate(RtCore* c, Voice* v, uint16_t idx, uint32_t n, float* pg, 
             v->cursor = (uint32_t)f;
             v->cur_frac = 0.f;                       /* the fractional cursor lands with it */
             v->seek_pending = 0;
-            if (!v->paused) tgt = 1.f;               /* not paused: ramp back in this block */
+            /* Ramp back in this block only when NO pause holds the voice: its own, the engine's or
+             * its group's. Checking the voice's alone let a seek under an engine or group pause sound
+             * a block at full level and advance the playhead through the pause. */
+            if (!v->paused && !c->all_paused_blk && !c->group_paused[v->group]) tgt = 1.f;
         }
         if (tgt == 0.f) return 0;                    /* paused: skip mixing, playhead stays frozen */
     }
@@ -2218,13 +2295,55 @@ static const SoundData* queue_pop_valid(Voice* v) {
     return NULL;
 }
 
+/* The onset rules both mixers share (mix_voice, mix_bed), in one place so a point source and a bed
+ * cannot start differently.
+ *
+ * onset_cancel_gate, before pause_gate: a play CANCELLED before it could sound (an explicit stop,
+ * fade-out stop or steal issued before its first block; a stop_at at or before its start sample; a
+ * pause in the same frame; an engine or group pause in effect at its first block; a seek issued with
+ * the play) has produced nothing yet, so the click-free answer is to produce nothing: start the gate
+ * CLOSED instead of fading it 1 -> 0 across a block of the new content. pause_gate then finalizes
+ * the stop, freezes the paused playhead at the start, or lands the seek, exactly as for a voice that
+ * was already silent. CMD_PLAY opens the gate, so without this the first block mixed a fade-out of a
+ * sound that never started, which under the onset envelope peaks near 0.29 of full level for a
+ * 256-frame block and 0.57 for a 512-frame one (start on the block's first frame; measured 0.13 to
+ * 0.53 at the test's offsets). A stop_at strictly AFTER the start sample (stop_late) is NOT a
+ * cancel: that is a short play, and it sounds as the envelope times the stop's one-block fade.
+ *
+ * onset_begin, after it: the play's first MIXED block, where the caller starts every ramp at its
+ * target. Returns whether this is that block. The envelope runs unless the voice opted out AND the
+ * gate is fully open for this whole block; a block that moves the gate (the un-pause of a never-heard
+ * play, a seek's ramp-in, a stop_at landing inside the play's first block) keeps the envelope even
+ * when opted out, so the opt-out can never turn a gate transition into a full-level step. */
+static inline void onset_cancel_gate(const RtCore* c, Voice* v) {
+    if (!v->onset_first) return;
+    const int cancelled = v->paused || c->all_paused_blk || c->group_paused[v->group] ||
+                          v->seek_pending || (v->stopping && !v->stop_late);
+    if (cancelled) v->pause_g = 0.f;
+}
+static inline int onset_begin(const RtCore* c, Voice* v, float pg, float pg_step) {
+    if (!v->onset_first) return 0;
+    v->onset_first = 0; v->stop_late = 0;
+    v->onset_k = (v->no_onset && pg == 1.f && pg_step == 0.f) ? c->onset_len : 0u;
+    return 1;
+}
+
 static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, uint32_t start, float* aux) {
     const SoundData* snd = v->sound;
     const uint32_t nr = n - start;      /* rendered samples this block: every per-sample ramp spans the AUDIBLE
                                          * part [start,n), so a scheduled start (start>0) lands its gains exactly
                                          * instead of snapping the unspent start/n fraction at the block end */
     float pg, pg_step;
+    onset_cancel_gate(c, v);
     if (!pause_gate(c, v, idx, nr, &pg, &pg_step)) return;
+    /* THE PLAY'S FIRST MIXED BLOCK. compute_gains solved this block's targets just before this call
+     * (CMD_PLAY dirtied the voice), so every ramp below starts AT its target this block (`first`):
+     * the per-speaker gains, the mode-2 point share, the dual-band low band and its crossfade, the
+     * spectral bands, occlusion and its EQ, directivity, the reverb send, the air coefficient, both
+     * shelves, the decorrelated split, the playback rate, and the pathing field and its EQ (not the
+     * image-source gains: see below). The onset envelope is then the ONLY onset shaping
+     * (onset_begin decides whether it runs). */
+    const int first = onset_begin(c, v, pg, pg_step);
     /* DIRECT output-channel route (compute_gains installed the one-hot vector): this voice is the
      * dry single-speaker REFERENCE, so every per-sample spatial and propagation stage below is
      * suppressed as well. Each suppression drives the stage's own TARGET rather than switching it
@@ -2237,13 +2356,22 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
      * the target). The gain arrays are BWA_CHANNELS-wide either way; nch == c->channels outside
      * direct mode, so nothing changes for the speaker render. */
     const uint32_t nch = c->mix_nch;
-    float step[BWA_CHANNELS];
-    for (uint32_t ch = 0; ch < nch; ++ch)
-        step[ch] = (v->gtarget[ch] - v->gcur[ch]) / (float)nr;
     /* direct mode 2: the voice's point share renders into its OWN mono slot (per-voice HRTF needs
      * unsummed signals) with a scalar ramp — gcur[BWA_AMBI_CH], solved beside the SH gains and
      * landed with them. Published to the dv_view at the end of the mix (consumer: steam_decode). */
     const int pv = c->direct_blk && c->direct_on == 2;
+    if (first) {                                            /* onset: the gain vectors start at target */
+        for (uint32_t ch = 0; ch < nch; ++ch) { v->gcur[ch] = v->gtarget[ch]; v->gcur_lo[ch] = v->gtarget_lo[ch]; }
+        if (pv) v->gcur[BWA_AMBI_CH] = v->gtarget[BWA_AMBI_CH];
+        if (v->fs_on)                                       /* engaged by this block's solve, seeded from
+                                                             * the zeroed gcur: start the bands at target */
+            for (int b = 0; b < BWA_FS_BANDS; ++b)
+                for (uint32_t ch = 0; ch < nch; ++ch) v->fs_g[b][ch] = v->fs_t[b][ch];
+        if (v->pitch_cur != v->pitch) v->pitch_cur = v->pitch;   /* the configured rate from the first sample */
+    }
+    float step[BWA_CHANNELS];
+    for (uint32_t ch = 0; ch < nch; ++ch)
+        step[ch] = (v->gtarget[ch] - v->gcur[ch]) / (float)nr;
     float* pv_slot = NULL;
     float  pv_g = 0.f, pv_step = 0.f;
     if (pv) {
@@ -2262,6 +2390,7 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
                                                              * SH gains have no amplitude/power split */
                                   : atomic_load_explicit(&c->dual_band, memory_order_acquire);
     const float target_mix = dual ? 1.f : 0.f;
+    if (first) v->dual_mix = target_mix;                    /* onset: no LF re-weighting crossfade */
     const int use_dual = (v->dual_mix > 0.f) || dual;
     float dmix = v->dual_mix;
     const float dmix_step = (target_mix - v->dual_mix) / (float)nr;
@@ -2283,6 +2412,7 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
     const uint32_t myh = BWA_MK_H(idx, v->gen);
     const bool mine = atomic_load_explicit(&c->occ_handle[idx], memory_order_acquire) == myh;
     const float occ_tgt = (mine && !dch) ? atomic_load_explicit(&c->occ_val[idx], memory_order_relaxed) : 1.0f;
+    if (first) v->occ_cur = occ_tgt;                              /* onset: begin at the target */
     const float occ_step = (occ_tgt - v->occ_cur) / (float)nr;   /* occlusion ramp (invariant 4) */
 
     /* per-band EQ: read the gated tilt once + glide the band gains; compute this block's TARGET
@@ -2292,7 +2422,9 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
     float gt[3];
     eq_unpack((mine && !dch) ? atomic_load_explicit(&c->occ_eq[idx], memory_order_relaxed) : EQ_FLAT, gt);
     float co_tgt[3][5], co_step[3][5];
+    if (first) eq_onset(&v->eq, gt);                             /* onset: the band gains at target */
     int flat = eq_block_setup(&v->eq, gt, c->eq_proto, nr, co_tgt, co_step);
+    if (first) eq_onset_coeffs(&v->eq, co_tgt, co_step);         /* ...and the live coeffs too */
 
     /* propagation (opt-in): a distance-driven air-absorption low-pass + a glided Doppler delay line.
      * Both ride the block: the air coeff ramps (invariant 4); the Doppler delay glides toward
@@ -2319,6 +2451,7 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
         uint32_t fb; memcpy(&fb, &dir_tgt, sizeof fb);
         atomic_store_explicit(&c->dir_pub[idx], ((uint64_t)myh << 32) | fb, memory_order_relaxed);
     }
+    if (first) v->dir_cur = dir_tgt;                             /* onset: begin at the target */
     const float dir_step = (dir_tgt - v->dir_cur) / (float)nr;
     /* engine-wide speed of sound (live, atomic): Doppler + ISM delays derive from it this block */
     const float sos = atomic_load_explicit(&c->sos, memory_order_relaxed);
@@ -2333,16 +2466,23 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
             refl_tgt *= BWA_REFL_NEAR_SEND + (1.f - BWA_REFL_NEAR_SEND) * t;
         }
     }
+    if (first) v->refl_g_cur = refl_tgt;                         /* onset: CMD_PLAY zeroed the send */
     const float refl_step = (refl_tgt - v->refl_g_cur) / (float)nr;
     const bool do_send = aux && (v->refl_send || v->refl_g_cur > 1e-6f);
     float air_a_tgt = 1.f, air_a_step = 0.f;
     if (v->air_on) {
-        float fc = BWA_AIR_FC_NEAR - (dch ? 0.f : dist) * BWA_AIR_FC_PER_M;   /* routed: glide to the near (transparent) end */
-        if (fc < BWA_AIR_FC_FLOOR) fc = BWA_AIR_FC_FLOOR;
-        air_a_tgt = 1.f - expf(-6.28318530718f * fc / (float)c->sample_rate);
-        if (air_a_tgt > 1.f) air_a_tgt = 1.f;
+        if (dch) air_a_tgt = 1.f;                 /* routed: an exact pass-through (the one-pole is y = x at
+                                                   * a = 1), so the dry reference is not filtered at all */
+        else {
+            float fc = BWA_AIR_FC_NEAR - dist * BWA_AIR_FC_PER_M;
+            if (fc < BWA_AIR_FC_FLOOR) fc = BWA_AIR_FC_FLOOR;
+            air_a_tgt = 1.f - expf(-6.28318530718f * fc / (float)c->sample_rate);
+            if (air_a_tgt > 1.f) air_a_tgt = 1.f;
+        }
+        if (first) v->air_a_cur = air_a_tgt;                     /* onset: the cutoff for this distance */
         air_a_step = (air_a_tgt - v->air_a_cur) / (float)nr;
     }
+    const int air_pass = v->air_on && v->air_a_cur == 1.f && air_a_tgt == 1.f;
     /* equal-loudness distance compensation (opt-in): as the panner's distance attenuation takes
      * level away, the ear also loses LF sensitivity (ISO 226), so an attenuated source reads THIN,
      * not just far. Restore part of the body with a one-pole LF shelf whose boost tracks the same
@@ -2361,6 +2501,7 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
         if (sh_db > 8.f) sh_db = 8.f; else if (sh_db < 0.f) sh_db = 0.f;
         ldc_tgt = powf(10.f, sh_db / 20.f);
     }
+    if (first) v->ldc_g_cur = ldc_tgt;                           /* onset: the shelf at target (1 = off) */
     const int use_ldc = v->ldc_on || v->ldc_g_cur > 1.f + 1e-4f;   /* keep ramping a just-disabled voice flat */
     if (use_ldc) ldc_step = (ldc_tgt - v->ldc_g_cur) / (float)nr;
     /* near-field proximity boost (opt-in): the LF shelf rises linearly to BWA_NF_MAX_DB as the
@@ -2372,6 +2513,7 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
         const float nf_db = BWA_NF_MAX_DB * (1.f - dist / BWA_NF_RADIUS);
         nf_tgt = powf(10.f, nf_db / 20.f);
     }
+    if (first) v->nf_g_cur = nf_tgt;                             /* onset: the shelf at target (1 = off) */
     const int use_nf = v->nf_on || v->nf_g_cur > 1.f + 1e-4f;      /* keep ramping a just-disabled voice flat */
     if (use_nf) nf_step = (nf_tgt - v->nf_g_cur) / (float)nr;
     float dop_ds = 0.f, dop_k = 0.f, *dring = NULL; uint32_t dmask = 0;
@@ -2412,8 +2554,9 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
                                                               * meaningless on SH channels (direct) */
         const float sp = v->spread_eff;                   /* the SOLVED width (user + near-listener floor) */
         const float dc_tgt = dc_on ? sqrtf(sp) : 0.f;
-        use_dc  = (dc_tgt > 0.f || v->dc_amp > 0.f);
-        dc_step = (dc_tgt - v->dc_amp) / (float)nr;
+        if (first) dc_a = dc_tgt;                 /* onset: the split begins where it lands */
+        use_dc  = (dc_tgt > 0.f || dc_a > 0.f);
+        dc_step = (dc_tgt - dc_a) / (float)nr;
         v->dc_amp = dc_tgt;                       /* land exactly (the loop advances the local) */
         if (use_dc) c->dc_wrote = 1;
     }
@@ -2489,6 +2632,10 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
                 ism_gstep[m][k] = (ism_gtgt[m][k] - v->ism_g[m][k]) / (float)nr;
         }
         v->ism_init = false;
+        /* NOT snapped at a play's first block like the other gains: the ring still carries the
+         * previous play's reflections (CMD_PLAY leaves them ringing), and a snap would step their
+         * level. They keep their ordinary one-block ramp; the new onset reaches them a path delay
+         * later, already shaped by the envelope. */
         iring = c->ism_ring + (size_t)idx * c->ism_ringlen;
         imask = c->ism_ringlen - 1;
     }
@@ -2520,13 +2667,16 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
         const PathPub* pp = &c->path_pub[(size_t)idx * 2 + (size_t)pf];
         const int mine_path = (pp->handle == myh) && !dch;   /* routed: ramp the indirect field out */
         for (uint32_t k = 0; k < pac; ++k) path_tgt[k] = mine_path ? pp->sh[k] : 0.f;
+        if (first) for (uint32_t k = 0; k < pac; ++k) v->path_sh_cur[k] = path_tgt[k];   /* onset: at target */
         for (uint32_t k = 0; k < pac; ++k) path_step[k] = (path_tgt[k] - v->path_sh_cur[k]) / (float)nr;
         /* bending-loss EQ: the same low-shelf/peak/high-shelf cascade the occlusion EQ uses, applied
          * to s_raw pre-encode (phonon's own path effect: EQ the mono signal, then scale each SH
          * channel — path_effect.cpp). Target is flat when the field isn't ours. Same eq_block_setup. */
         float peq_tgt[3];
         for (int b = 0; b < 3; ++b) peq_tgt[b] = mine_path ? pp->eq[b] : 1.f;
+        if (first) eq_onset(&v->path_eq, peq_tgt);
         path_flat = eq_block_setup(&v->path_eq, peq_tgt, c->eq_proto, nr, pco_tgt, pco_step);
+        if (first) eq_onset_coeffs(&v->path_eq, pco_tgt, pco_step);
     }
 
     uint32_t cur = v->cursor;
@@ -2535,6 +2685,19 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
     uint32_t lbeg, lend;
     resolve_loop_region(v, streaming ? 0u : snd->frames, &lbeg, &lend);
     bool ended = false;
+    /* The onset envelope: one table read per sample while k < onset_len, applied to the mono signal
+     * right beside the pause gate, so every path the voice feeds (EQ, the sends, the image-source
+     * ring, pathing, propagation, every pan output) carries the identical onset. A separate factor
+     * rather than folded into pg: pg is the gate's closed-form linear ramp, and pause_gate's state
+     * machine (freeze when silent, land a seek, finalize a stop) reads pause_g, while the envelope is
+     * a table position counted in output samples across blocks; mixing the two would make the gate
+     * learn about onsets. k counts OUTPUT samples (not asset frames), so pitch does not stretch it.
+     * One exception, below the loop: a stream (file or push) that has delivered NOTHING since the
+     * play does not spend it, so its first real sample still meets k = 0. Once content has arrived,
+     * a later underrun spends it like any other output sample. */
+    const float* const oenv = c->onset_env;
+    const uint32_t olen = c->onset_len;
+    uint32_t ok = v->onset_k;
     /* Two passes per chunk. The source chain below is inherently serial (cursor, filters, delay
      * lines), so it runs per sample and writes its outputs into contiguous rows of c->mix_scr. Every
      * per-CHANNEL gain ramp then runs channel-major over those rows (ramp_mac). Done the other way,
@@ -2574,6 +2737,7 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
                 s = snd->pcm[cur] + v->cur_frac * (snd->pcm[i2] - snd->pcm[cur]);
             } else s = snd->pcm[cur];
             s *= pg;                                               /* pause/seek gate (also gates the sends below) */
+            if (ok < olen) s *= oenv[ok++];                        /* the onset envelope (exactly 0 at the start sample) */
             const float s_raw = s;                                 /* pre-occlusion source, for the indirect (pathing) field */
             if (v->eq.engaged) s = eq_block_apply(&v->eq, s, co_step);   /* 3 biquads (DF-I), coeffs interpolated per sample */
             s *= v->occ_cur * v->dir_cur;                           /* occlusion level + directivity, pre-pan */
@@ -2596,7 +2760,9 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
                 }
                 v->ism_w++;
             }
-            if (v->air_on) {                                        /* air absorption: distance one-pole LPF (direct path) */
+            if (air_pass) v->air_y1 = s;                            /* settled at a = 1: y1 + (s - y1) need not
+                                                                     * round back to s, so assign it */
+            else if (v->air_on) {                                   /* air absorption: distance one-pole LPF (direct path) */
                 v->air_y1 += v->air_a_cur * (s - v->air_y1); s = v->air_y1; v->air_a_cur += air_a_step;
             }
             if (use_ldc) {                                          /* loudness comp: one-pole LF shelf (direct path) */
@@ -2693,6 +2859,11 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
                 ramp_mac(c->path_accum + (size_t)k * n + c0, r_sp, cn, k0, v->path_sh_cur[k], path_step[k]);
     }
     v->cursor = cur;
+    /* A stream that has not delivered its first sample yet (stream_pos is still 0 and this block
+     * pulled nothing) rendered only underrun silence: keep the envelope at its start, or it would be
+     * spent on zeros and the first real sample would step in at full level. A pull is contiguous from
+     * the block's start, so once anything arrives it arrives at k = this block's first sample. */
+    if (!(streaming && strm_got == 0 && v->stream_pos == 0)) v->onset_k = ok;
     if (ism_on) {                                               /* land the image gains exactly (invariant 4) */
         for (int m = 0; m < ism_n; ++m)
             for (uint32_t ch = 0; ch < nch; ++ch) v->ism_g[m][ch] = ism_gtgt[m][ch];
@@ -2841,7 +3012,18 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
     const SoundData* snd = v->sound;
     const uint32_t nr = n - start;      /* rendered samples: ramp over the audible part (see mix_voice) */
     float pg, pg_step;
+    onset_cancel_gate(c, v);                  /* a bed starts the way a point source does */
     if (!pause_gate(c, v, idx, nr, &pg, &pg_step)) return;
+    /* THE PLAY'S FIRST MIXED BLOCK: the bed gain, the orientation, the max-rE crossfade and its split
+     * share, and the parametric renderer's crossfade and stream gains all start AT their targets, so
+     * the onset envelope (applied to every SH channel beside the gate, before the decode, so the whole
+     * field fades in together) is the only onset shaping. */
+    const int first = onset_begin(c, v, pg, pg_step);
+    if (first) {
+        v->gcur[0] = v->gtarget[0];
+        v->yaw_cur = v->yaw; v->bpitch_cur = v->bpitch; v->broll_cur = v->broll;
+        v->rot_full = 0;                /* re-seed below at the snapped angles, not the previous play's matrix */
+    }
     const int nch = (int)snd->channels;
     const float g_step = (v->gtarget[0] - v->gcur[0]) / (float)nr;   /* master gain ramp (invariant 4) */
     ParaBed* pb = &c->para[idx];
@@ -2912,6 +3094,7 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
      * diffuse stream see the raw field (see RtCore.max_re). */
     const int   re_on    = (direct || idec) ? 0 : atomic_load_explicit(&c->max_re, memory_order_acquire);
     const float re_tgt   = re_on ? 1.f : 0.f;
+    if (first) v->re_mix = re_tgt;                                /* onset: the taper at target */
     const int   use_re   = !idec && (re_on || v->re_mix > 0.f);   /* never on an imported matrix */
     float       rem      = v->re_mix;
     const float rem_step = (re_tgt - rem) / (float)nr;
@@ -2920,6 +3103,7 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
      * click-free; the splitter state wipes while the taper is disengaged (re-engage is clean, and
      * the rem ramp from 0 masks the one-pole's ~1.4 ms settle anyway). */
     const float sm_tgt   = (re_on && atomic_load_explicit(&c->max_re_split, memory_order_acquire)) ? 1.f : 0.f;
+    if (first) v->re_sm = sm_tgt;                                 /* onset: the split share at target */
     float       resm     = v->re_sm;
     const float sm_step  = (sm_tgt - resm) / (float)nr;
     const float re_xa    = c->xover_a;
@@ -2936,6 +3120,13 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
     uint32_t lbeg, lend;
     resolve_loop_region(v, snd->frames, &lbeg, &lend);
     bool ended = false;
+    /* The onset envelope (see mix_voice): one table read per OUTPUT sample while k < onset_len,
+     * folded into the bed gain g that already carries the gate, so it scales every SH channel before
+     * the decode (and before the SH->SH pass in direct mode). Past the table the factor is 1, and
+     * x * 1 is exact, so a settled bed renders the samples the pre-envelope mixer did. */
+    const float* const oenv = c->onset_env;
+    const uint32_t olen = c->onset_len;
+    uint32_t ok = v->onset_k;
 
     if (!use_p) {                       /* pure matrix decode: the settled default stays this cheap */
         /* Two passes per chunk, like mix_voice: the per-sample chain (cursor, rotation, taper, gain)
@@ -2946,6 +3137,7 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
         for (uint32_t c0 = start; c0 < n; c0 += BWA_MIX_CHUNK) {
             const uint32_t cn = (n - c0 < BWA_MIX_CHUNK) ? n - c0 : BWA_MIX_CHUNK;
             for (uint32_t j = 0; j < cn; ++j) {
+                const float oe = (ok < olen) ? oenv[ok++] : 1.f;
                 if (cur >= lend) { if (v->loop && lend > lbeg) cur = loop_wrap(c, v, idx, cur, lbeg, lend); else ended = true; }
                 if (!ended) {
                     const float* sh = &snd->pcm[(size_t)cur * nch];
@@ -2969,7 +3161,7 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
                         }
                         sh = shw;
                     }
-                    const float g = v->gcur[0] * pg;   /* master gain x the pause/seek gate */
+                    const float g = v->gcur[0] * pg * oe;   /* master gain x the pause/seek gate x the onset */
                     if (imp2) {                        /* HF reads the allpass, (LF - HF) the low band */
                         float ap[BWA_AMBI_CH], lp[BWA_AMBI_CH];
                         imp_split(v, sh, nch, iac, ilc, ap, lp);
@@ -3029,6 +3221,13 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
             }                                          /* |I| ~ 0: direction undefined; keep the last gains
                                                         * (da -> 0 there anyway, psi -> 1) */
         }
+        if (first) {                                   /* onset: the renderer crossfade and the streams at target */
+            pb->mix = want_p ? 1.f : 0.f;
+            for (int b = 0; b < BWA_PARA_BANDS; ++b) {
+                pb->da_cur[b] = da_tgt[b]; pb->fa_cur[b] = fa_tgt[b];
+                for (uint32_t ch = 0; ch < c->channels; ++ch) pb->g_cur[b][ch] = pb->g_tgt[b][ch];
+            }
+        }
         float g_stp[BWA_PARA_BANDS][BWA_CHANNELS], da_stp[BWA_PARA_BANDS], fa_stp[BWA_PARA_BANDS];
         for (int b = 0; b < BWA_PARA_BANDS; ++b) {
             da_stp[b] = (da_tgt[b] - pb->da_cur[b]) / (float)nr;
@@ -3045,6 +3244,7 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
 
         for (uint32_t i = 0; i < n; ++i) {
             if (i < start) continue;
+            const float oe = (ok < olen) ? oenv[ok++] : 1.f;
             if (cur >= lend) { if (v->loop && lend > lbeg) cur = loop_wrap(c, v, idx, cur, lbeg, lend); else ended = true; }
             if (!ended) {
                 const float* sh = &snd->pcm[(size_t)cur * nch];
@@ -3060,7 +3260,7 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
                     sh = shr;
                     for (int j = 0; j < rot_n; ++j) v->rot_m[j] += rot_step[j];
                 }
-                const float g = v->gcur[0] * pg;
+                const float g = v->gcur[0] * pg * oe;  /* x the onset envelope */
                 float ap2[BWA_AMBI_CH], lo2[BWA_AMBI_CH];   /* imported two-band: the split, run every
                                                              * sample so a crossfade back is clean */
                 if (imp2) imp_split(v, sh, nch, iac, ilc, ap2, lo2);
@@ -3136,6 +3336,7 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
     }
 
     v->cursor = cur;
+    v->onset_k = ok;
     v->gcur[0] = v->gtarget[0];
     v->re_mix = re_tgt;                                            /* land the max-rE crossfade */
     if (use_re) v->re_sm = sm_tgt;                                 /* land the split share too */
@@ -3154,6 +3355,33 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
             evt_push(&c->events, &ev);
         }
     }
+}
+
+/* Static room_eq bypass (rt.h, BWA_ROOM_EQ_*). Reads the position this block renders with, which
+ * both listener paths write (CMD_COMMIT and the tracker block at the top of rt_render, prediction
+ * included), so a pushed and a tracked pose are judged alike. Counting rendered frames rather than
+ * commits makes the hold a duration, and a refused pose never reaches lis.p_active at all.
+ * One distance per block; audio thread, no alloc/locks. */
+static void room_eq_static_track(RtCore* c, uint32_t nframes) {
+    if (!c->rq_static) return;
+    const float* lp = c->lis.p_active;   /* bounded by BWA_MAX_COORD on both paths: the square is finite */
+    const float dx = lp[0] - c->rq_point[0], dy = lp[1] - c->rq_point[1], dz = lp[2] - c->rq_point[2];
+    const float d2 = dx*dx + dy*dy + dz*dz;
+    const int extra = c->lis.nex_active > 0;   /* a second listener has no seat the cuts fit */
+    const int flip = c->rq_byp
+        ? (!extra && d2 < BWA_ROOM_EQ_ENGAGE_M * BWA_ROOM_EQ_ENGAGE_M)
+        : ( extra || d2 > BWA_ROOM_EQ_BYPASS_M * BWA_ROOM_EQ_BYPASS_M);
+    if (!flip) { c->rq_hold = 0; return; }       /* must hold CONTINUOUSLY: one good block resets it */
+    c->rq_hold += nframes;
+    if (c->rq_hold < c->rq_hold_need) return;
+    c->rq_hold = 0;
+    c->rq_byp = !c->rq_byp;
+    align_room_eq_bypass(c->aligner, c->rq_byp);
+    if (c->rq_byp)   /* single writer: load + store, no RMW needed */
+        atomic_store_explicit(&c->rq_bypasses,
+                              atomic_load_explicit(&c->rq_bypasses, memory_order_relaxed) + 1,
+                              memory_order_relaxed);
+    atomic_store_explicit(&c->rq_byp_pub, (uint32_t)c->rq_byp, memory_order_relaxed);
 }
 
 /* Tracked room EQ (layout room_eq_grid): interpolate the grid's per-speaker section-cut depths at
@@ -3578,6 +3806,8 @@ void rt_render(RtCore* c, float* bus, uint32_t nframes, const bwa_timestamp* ts)
         c->spcap_focus_blk   = sf > 0.f ? sf : c->layout.spcap_focus;
         c->spcap_density_blk = sd > 0.f ? sd : c->layout.spcap_density;
     }
+    /* DBAP direction exponent, same rule (after the pan_gen acquire; the setter already clamped it) */
+    c->dbap_dir_exp_blk = atomic_load_explicit(&c->dbap_dir_exp, memory_order_relaxed);
     /* hole-aware spread floor, same rule: one load, after the pan_gen acquire above, so every voice
      * this block agrees on the strength AND on which generation it belongs to (rt_set_hole_spread). */
     c->hole_spread_blk = atomic_load_explicit(&c->hole_spread, memory_order_relaxed);
@@ -3621,12 +3851,21 @@ void rt_render(RtCore* c, float* bus, uint32_t nframes, const bwa_timestamp* ts)
             if (d >= nframes) continue;                /* starts in a later block: nothing to mix yet */
             off = (uint32_t)d;
         }
-        /* scheduled stop (rt_source_stop_at): once this block reaches stop_at, begin the click-free
-         * one-block fade — the SAME path as an explicit rt_source_stop, never a hard cut, so it can't
-         * pop. Block-granular: silence lands within one block of stop_at. */
-        if (v->stop_sched && block_start + nframes >= v->stop_at) {
+        /* scheduled stop (rt_source_stop_at): in the block that CONTAINS stop_at (or any later one),
+         * begin the click-free one-block fade — the SAME path as an explicit rt_source_stop, never a
+         * hard cut, so it can't pop. Block-granular: silence lands within one block of stop_at. The
+         * block [block_start, block_start + nframes) contains stop_at iff stop_at < its end; this used
+         * to read `>=`, which fired a stop_at on the NEXT block's first sample one block early. */
+        if (v->stop_sched && block_start + nframes > v->stop_at) {
             v->stop_sched = false;
-            if (v->playing && v->stopping != 2) v->stopping = 1;
+            if (v->playing && v->stopping != 2) {
+                /* A stop_at strictly AFTER the first sample of a play that has not sounded yet is a
+                 * SHORT play, not a cancelled one: mix_voice must let this block sound (envelope x
+                 * the stop's fade) rather than start the gate closed. At or before the first sample
+                 * it is a cancel, like an explicit stop issued first (already stopping here). */
+                if (v->onset_first && !v->stopping && v->stop_at > block_start + off) v->stop_late = 1;
+                v->stopping = 1;
+            }
         }
         if (v->fade_rate != 0.f) {                     /* timed fade: glide gain_user, re-solve each block
                                                         * (the per-channel gcur ramp keeps it click-free) */
@@ -3767,6 +4006,7 @@ void rt_render(RtCore* c, float* bus, uint32_t nframes, const bwa_timestamp* ts)
      * no trims ran align as exact identity (x * 1.0f, delay 0), so that case is bit-identical to
      * before the skip. */
     if (!c->direct_on) {
+        room_eq_static_track(c, nframes);      /* static room_eq: bypass off the seat, re-engage on it */
         room_eq_track(c);                      /* tracked room EQ: re-aim the align biquads at the pose */
         listener_align_track(c);               /* tracked alignment: re-aim the align delays at the pose */
         directivity_track(c);                  /* tracked directivity: re-aim each speaker's off-axis loss */
@@ -4685,6 +4925,16 @@ void rt_source_set_channel(RtCore* c, uint32_t h, int channel) {
     cmd_push(&c->cmds, &cmd);
 }
 
+/* Per-voice onset envelope (enqueue-only; mix_voice reads it on each play's first mixed block). Not
+ * carried on a held play: the setting lands on the voice now and is sticky, so the CMD_PLAY a
+ * publish re-issues later finds it already in place. */
+void rt_source_set_onset_ramp(RtCore* c, uint32_t h, bool on) {
+    if (!c) return;
+    Cmd cmd = { .type = CMD_SET_ONSET, .handle = h };
+    cmd.u.onset.on = on ? 1u : 0u;
+    cmd_push(&c->cmds, &cmd);
+}
+
 void rt_set_listener(RtCore* c, const float p[3], const float q[4]) {
     if (!p || !q) return;
     /* Same finite guard rt_source_set_pos has, and for a worse reason: a NaN listener NaNs EVERY
@@ -5037,12 +5287,23 @@ RtCore* rt_create(uint32_t req_voice_cap, uint32_t sound_cap, uint32_t sample_ra
         ambi_max_re_weights(o, c->re_w[o - 1]);
     c->ldc_a = 1.f - expf(-6.2831853f * 250.f / (float)sample_rate);   /* loudness-comp shelf corner */
     c->nf_a  = 1.f - expf(-6.2831853f * BWA_NF_FC / (float)sample_rate);   /* near-field shelf corner */
+    {   /* the onset envelope's table. k = 0 is exactly 0 (the start sample is silent) and the formula
+         * reaches exactly 1 at k = onset_len, which is where the mixer stops indexing, so the joint
+         * is continuous. At least one entry, so a very low rate still starts from 0. */
+        double len = floor(BWA_ONSET_S * (double)sample_rate + 0.5);
+        if (len < 1.0) len = 1.0;
+        c->onset_len = (uint32_t)len;
+        c->onset_env = (float*)malloc(sizeof(float) * c->onset_len);
+        if (c->onset_env)
+            for (uint32_t k = 0; k < c->onset_len; ++k)
+                c->onset_env[k] = (float)(0.5 - 0.5 * cos(3.14159265358979323846 * (double)k / len));
+    }
     atomic_store_explicit(&c->sos, BWA_SPEED_OF_SOUND, memory_order_relaxed);
     if (!c->voices || !c->occ_handle || !c->occ_val || !c->occ_eq || !c->occ_dir || !c->dir_pub || !c->play_pub || !c->pos_pub || !c->aux ||
         !c->stream_scratch || !c->mix_scr || !c->streams || !c->path_accum || !c->path_pub || !c->path_idx ||
         !c->gen || !c->inuse || !c->priority || !c->group || !c->stealing || !c->push_sound || !c->retire_park ||
         !c->play_seq || !c->done_seq || !c->ended || !c->looped || !c->freelist || !c->sounds || !c->sfreelist ||
-        !c->dop_ring || !c->dc_bus || !c->dc_hist || !c->para || !c->ism_ring) {
+        !c->dop_ring || !c->dc_bus || !c->dc_hist || !c->para || !c->ism_ring || !c->onset_env) {
         rt_destroy(c); return NULL;
     }
     const uint64_t eq_flat = eq_pack((float[3]){ 1.f, 1.f, 1.f });
@@ -5070,6 +5331,7 @@ RtCore* rt_create(uint32_t req_voice_cap, uint32_t sound_cap, uint32_t sample_ra
     c->lis.q_active[3]  = 1.0f;        /* default head orientation = identity (facing +z) */
     c->lis.q_pending[3] = 1.0f;
     atomic_store_explicit(&c->room_eq_dyn, 1, memory_order_relaxed);   /* tracked room EQ: on when a grid is present */
+    c->rq_hold_need = (uint32_t)(BWA_ROOM_EQ_HOLD_S * (float)sample_rate + 0.5f);
     atomic_store_explicit(&c->lc_on, 0, memory_order_relaxed);         /* tracked alignment: OFF (opt-in) */
     atomic_store_explicit(&c->dir_on, 1, memory_order_relaxed);        /* tracked directivity: on when a model is present */
     atomic_store_explicit(&c->lc_dead_m, 0.f, memory_order_relaxed);   /* 0 = the built-in defaults */
@@ -5077,6 +5339,8 @@ RtCore* rt_create(uint32_t req_voice_cap, uint32_t sound_cap, uint32_t sample_ra
     atomic_store_explicit(&c->master_gain, 1.f, memory_order_relaxed);
     atomic_store_explicit(&c->spcap_focus,   0.f, memory_order_relaxed);   /* 0 = the layout's own */
     atomic_store_explicit(&c->spcap_density, 0.f, memory_order_relaxed);   /* derived / constant default */
+    atomic_store_explicit(&c->dbap_dir_exp,  1.f, memory_order_relaxed);   /* the first-order cardioid */
+    c->dbap_dir_exp_blk = 1.f;
     atomic_store_explicit(&c->pan_gen, 0u, memory_order_relaxed);
     c->master_g_cur = 1.f;
     for (int j = 0; j < BWA_GROUPS; ++j) c->group_gain[j] = 1.f;        /* mix groups start at unity, unpaused */
@@ -5136,6 +5400,12 @@ bool rt_set_layout(RtCore* c, const Layout* L) {
     memcpy(c->lis.p_pending, c->layout.ref, sizeof c->lis.p_pending);   /* readback: see rt_create */
     build_bed_decode(c);                         /* re-derive the bed decode for the new geometry */
     c->rq_state = 0;                             /* new aligner starts flat: re-send the room-EQ targets */
+    /* ... and its static room_eq engaged, judged against the point the cuts were measured at */
+    c->rq_static = align_room_eq_static(a);
+    memcpy(c->rq_point, c->layout.has_room_eq_point ? c->layout.room_eq_point : c->layout.ref, sizeof c->rq_point);
+    c->rq_byp = 0; c->rq_hold = 0;
+    atomic_store_explicit(&c->rq_byp_pub, 0u, memory_order_relaxed);
+    atomic_store_explicit(&c->rq_bypasses, 0u, memory_order_relaxed);
     c->lc_state = 0;                             /* ... and the tracked-alignment targets */
     c->dir_state = 0;                            /* ... and the directivity targets, against the new ref */
     dir_seed_ref(c);
@@ -5185,7 +5455,7 @@ uint32_t rt_direct_voices(RtCore* c, const RtDirectVoice** out) {
     return c->voice_cap;
 }
 
-/* Select the panner: 0 = DBAP (default, moving observer), 1 = SPCAP, 2 = VBAP (both fixed observer).
+/* Select the panner: 0 = DBAP (default), 1 = SPCAP, 2 = VBAP. All three solve at the live listener.
  * Atomic-release store, and the SPCAP/VBAP caches self-invalidate on listener/layout change, so this
  * is safe to call at runtime (live A/B) as well as before bwa_start. */
 void rt_set_panner(RtCore* c, int panner) {
@@ -5245,6 +5515,24 @@ void rt_set_max_re_split(RtCore* c, int on) {
 void rt_set_room_eq_dyn(RtCore* c, int on) {
     if (!c) return;
     atomic_store_explicit(&c->room_eq_dyn, on ? 1 : 0, memory_order_release);
+}
+
+void rt_room_eq_start(RtCore* c) { if (c) c->rq_hold = 0; }
+
+void rt_room_eq_snap(RtCore* c, const float p[3]) {
+    if (!c || !p || !c->rq_static || !bwa_finite3_bounded(p, BWA_MAX_COORD)) return;
+    const float dx = p[0] - c->rq_point[0], dy = p[1] - c->rq_point[1], dz = p[2] - c->rq_point[2];
+    const int byp = c->lis.nex_pending > 0 || c->lis.nex_active > 0 ||
+                    dx*dx + dy*dy + dz*dz > BWA_ROOM_EQ_BYPASS_M * BWA_ROOM_EQ_BYPASS_M;
+    c->rq_byp  = byp;
+    c->rq_hold = 0;
+    align_room_eq_snap(c->aligner, byp);
+    atomic_store_explicit(&c->rq_byp_pub, (uint32_t)byp, memory_order_relaxed);
+}
+
+void rt_room_eq_state(RtCore* c, uint32_t* bypassed, uint64_t* bypasses) {
+    if (bypassed) *bypassed = c ? atomic_load_explicit(&c->rq_byp_pub, memory_order_relaxed) : 0u;
+    if (bypasses) *bypasses = c ? atomic_load_explicit(&c->rq_bypasses, memory_order_relaxed) : 0u;
 }
 
 /* Tracked directivity compensation (directivity_track): default ON; off slews every channel's comp
@@ -5379,6 +5667,25 @@ void rt_set_spcap_focus(RtCore* c, float focus, float density) {
     atomic_store_explicit(&c->spcap_focus,   focus,   memory_order_relaxed);
     atomic_store_explicit(&c->spcap_density, density, memory_order_relaxed);
     atomic_fetch_add_explicit(&c->pan_gen, 1u, memory_order_release);
+}
+
+/* DBAP direction exponent p, the sharpness of DBAP's direction weight ((1+cos)/2)^p. <= 0 reverts to
+ * 1 (the first-order cardioid, the default); a non-finite value is dropped and the previous p stays.
+ * The ceiling is dbap_gains_dir's own (it treats anything past 64 as 1, which would read as the
+ * knob snapping BACK to soft at the top of a slider). Bumps pan_gen for the reason rt_set_spcap_focus
+ * gives: p moves the gains of every DBAP source, static ones included, and this setter must not
+ * write v->dirty. The store precedes the release bump and rt_render acquires pan_gen before it
+ * latches dbap_dir_exp_blk, so a block can never pair the new generation with the old p. */
+void rt_set_dbap_direction_exponent(RtCore* c, float p) {
+    if (!c || !bwa_finite(p)) return;
+    if (p <= 0.f) p = 1.f;
+    else (void)bwa_finite_clamp(&p, 0.f, 64.f);
+    atomic_store_explicit(&c->dbap_dir_exp, p, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c->pan_gen, 1u, memory_order_release);
+}
+
+float rt_get_dbap_direction_exponent(RtCore* c) {
+    return c ? atomic_load_explicit(&c->dbap_dir_exp, memory_order_relaxed) : 1.f;
 }
 
 /* Per-voice equal-loudness distance compensation (enqueue-only; the mixer ramps the shelf). */
@@ -5603,6 +5910,7 @@ void rt_destroy(RtCore* c) {
     stream_set_destroy(c->streams);     /* stops the streaming thread, releases every open stream + ring */
     free(c->stream_scratch);
     free(c->mix_scr);
+    free(c->onset_env);
     free(c->ambi_direct);
     free(c->path_accum);
     free(c->path_pub);

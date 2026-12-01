@@ -1,6 +1,7 @@
 /*
  * spcap.h — Speaker-Placement Correction Amplitude Panning: a smooth, all-speaker, power-conserving
- * sweet-spot panner for the FIXED-observer case (docs/spatialization.md). Same gain-vector interface
+ * panner with a narrow lobe toward the source's bearing; the recommended panner, seated or roaming
+ * (docs/spatialization.md, "Which panner to pick"). Same gain-vector interface
  * as dbap.c, so it drops in behind the bus seam as a selectable alternative (bwa_set_panner). The
  * placement correction (1/local-density) de-biases an uneven array so a source isn't pulled toward a
  * cluster of speakers. The cached state (speaker directions + per-speaker correction) is recomputed
@@ -24,12 +25,13 @@ typedef struct {
  * thereafter self-invalidates when the listener moves or the layout generation `gen` changes. */
 void spcap_reset(SpcapState* s);
 
-/* Per-speaker target gains for a source at `src` heard by a fixed listener at `lis`, scaled by
+/* Per-speaker target gains for a source at `src` heard by a listener at `lis`, scaled by
  * `user_gain`. Direction-based + placement-corrected + constant-power, with the same source->listener
  * distance attenuation as DBAP. `gen` is the caller's layout generation — the cached placement
  * correction is rebuilt when it changes (or the listener moves). Writes L->count gains into out[]
- * (caller provides >= BWA_CHANNELS). SPCAP assumes a FIXED observer; with a moving (tracked) listener
- * the correction rebuilds every block — use DBAP for a moving observer.
+ * (caller provides >= BWA_CHANNELS). With a tracked listener the correction rebuilds on most blocks:
+ * O(N^2), alloc-free. The lobe width is derived from the spacing seen from the listening point, so a
+ * listener near a wall (nearest speakers far apart in angle) is SPCAP's open weak spot.
  *
  * `focus` (lobe sharpness) and `density` (placement-correction kernel exponent) are the two tuning
  * knobs, both dimensionless. Callers pass the layout's values (Layout.spcap_focus /

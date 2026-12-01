@@ -74,6 +74,9 @@ void BwaSource::apply_all() {
 	if (channel != CHANNEL_AUTO) {
 		bwa_source_set_channel(ENG, src, (int32_t)channel);
 	}
+	if (!onset_ramp) {
+		bwa_source_set_onset_ramp(ENG, src, false);
+	}
 	if (occ_manual_set) {
 		if (occ_manual_banded) {
 			const float b[3] = { (float)occ_manual_bands.x, (float)occ_manual_bands.y,
@@ -429,6 +432,15 @@ void BwaSource::set_channel(int ch) {
 	}
 }
 
+/* --- onset envelope --- */
+
+void BwaSource::set_onset_ramp(bool on) {
+	onset_ramp = on;
+	if (LIVE) {
+		bwa_source_set_onset_ramp(ENG, src, on);
+	}
+}
+
 /* --- extent --- */
 
 void BwaSource::set_spread(float amount) {
@@ -636,6 +648,8 @@ void BwaSource::_bind_methods() {
 	 * not be serialized into a scene the way gain or spread is. See the header. */
 	ClassDB::bind_method(D_METHOD("set_channel", "channel"), &BwaSource::set_channel);
 	ClassDB::bind_method(D_METHOD("get_channel"), &BwaSource::get_channel);
+	ClassDB::bind_method(D_METHOD("set_onset_ramp", "on"), &BwaSource::set_onset_ramp);
+	ClassDB::bind_method(D_METHOD("get_onset_ramp"), &BwaSource::get_onset_ramp);
 
 	ClassDB::bind_method(D_METHOD("set_spread", "amount"), &BwaSource::set_spread);
 	ClassDB::bind_method(D_METHOD("get_spread"), &BwaSource::get_spread);

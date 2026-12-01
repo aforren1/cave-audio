@@ -75,7 +75,7 @@ static uint32_t rng_u32(Rng* r) {
 #define FZ_GRAVE     32     /* stale-handle graveyard depth (a ring; old entries overwritten) */
 #define FZ_MAX_DYN   8
 
-#define FZ_NUM_SEEDS     18
+#define FZ_NUM_SEEDS     20
 #define FZ_DEFAULT_ITERS 1500   /* 16 x 1500 = 24k ops in a few seconds WITH the Steam SDK (whose
                                  * sim threads and BVH rebuilds are the cost); soak with --iters */
 
@@ -104,6 +104,7 @@ typedef struct {
     int      cap_set;        /* output capture callback installed */
     uint64_t cap_count;      /* fires of the capture callback (single-threaded: exact) */
     bwa_profile profile;
+    int      rq;             /* the static room_eq overlay: the layout carries cuts + a room eq tag */
     uint32_t chan;           /* bwa_get_channel_count at create — must never change */
     uint32_t out_ch;         /* expected bwa_render_block channel count for this profile */
     uint32_t block;
@@ -235,6 +236,8 @@ static bwa_sound pick_snd(Fz* z, SClass* cls) {
 #define FZ_GARBAGE    "bwa_fuzz_garbage.bin"
 #define FZ_EQ         "bwa_fuzz_eq.txt"
 #define FZ_LAYOUT8    "bwa_fuzz_cube8.json"
+#define FZ_LAYOUT8_RQ "bwa_fuzz_cube8_rq.json"         /* the same cube with static room_eq */
+#define FZ_LAYOUT_RQ  "bwa_fuzz_grid_rq.json"          /* the default grid's shape with static room_eq */
 #define FZ_NO_LAYOUT  "bwa_fuzz_no_such_layout.json"   /* never created */
 
 /* 16-bit PCM interleaved wav, 48 kHz, per-channel phase-offset sine. */
@@ -265,16 +268,21 @@ static int write_wav(const char* path, uint32_t channels, uint32_t frames) {
 
 /* 8 speakers on the corners of a 3 m cube — a valid, sub-capacity layout so some seeds run a
  * runtime channel count other than 26. */
-static int write_layout8(const char* path) {
+/* Static room_eq on every speaker, an identity eq tagged as room-measured, and a measurement point
+ * off the listening point: what the room_eq overlay (fz_rq_overlay) loads, so the audio thread's
+ * bypass runs under every pose the fuzzer throws. */
+#define FZ_RQ_SPK ",\"room_eq\":[{\"fc\":80,\"gain_db\":-9,\"q\":3},{\"fc\":140,\"gain_db\":-4,\"q\":6}],\"eq\":[1.0]"
+#define FZ_RQ_TOP "\"eq_source\": \"room\", \"room_eq_point_m\": [0.1, 1.4, 0.2],\n"
+static int write_layout8_ex(const char* path, int rq) {
     FILE* f = fopen(path, "wb");
     if (!f) return 0;
     int k = 0;
-    fprintf(f, "{ \"speakers\": [\n");
+    fprintf(f, "{ %s\"speakers\": [\n", rq ? FZ_RQ_TOP : "");
     for (int x = -1; x <= 1; x += 2)
         for (int y = 0; y <= 1; ++y)
             for (int zz = -1; zz <= 1; zz += 2) {
-                fprintf(f, "  {\"index\":%d,\"position\":[%g,%g,%g]}%s\n",
-                        k, 1.5 * x, y ? 2.4 : 0.4, 1.5 * zz, k == 7 ? "" : ",");
+                fprintf(f, "  {\"index\":%d,\"position\":[%g,%g,%g]%s}%s\n",
+                        k, 1.5 * x, y ? 2.4 : 0.4, 1.5 * zz, rq ? FZ_RQ_SPK : "", k == 7 ? "" : ",");
                 ++k;
             }
     /* an imported bed decoder, so a seed that takes BWA_DECODE_LAYOUT has one to start with: a
@@ -298,6 +306,26 @@ static int write_layout8(const char* path) {
     fclose(f);
     return k == 8;
 }
+static int write_layout8(const char* path) { return write_layout8_ex(path, 0); }
+
+/* the default grid's 26 positions (layout_default), so a seed that takes the overlay without the
+ * cube keeps the channel count it would have had */
+static int write_layout_rq26(const char* path) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    const float ax[3] = { -1.5f, 0.f, 1.5f }, ay[3] = { 0.f, 1.5f, 3.f };
+    int k = 0;
+    fprintf(f, "{ %s\"speakers\": [\n", FZ_RQ_TOP);
+    for (int yi = 0; yi < 3; ++yi) for (int xi = 0; xi < 3; ++xi) for (int zi = 0; zi < 3; ++zi) {
+        if (xi == 1 && yi == 1 && zi == 1) continue;
+        fprintf(f, "  {\"index\":%d,\"position\":[%g,%g,%g]%s}%s\n", k, ax[xi], ay[yi], ax[zi], FZ_RQ_SPK,
+                k == 25 ? "" : ",");
+        ++k;
+    }
+    fprintf(f, "] }\n");
+    fclose(f);
+    return k == BWA_DEFAULT_GRID;
+}
 
 static int write_text(const char* path, const char* text) {
     FILE* f = fopen(path, "wb");
@@ -309,7 +337,7 @@ static int write_text(const char* path, const char* text) {
 
 static void remove_fixtures(void) {
     remove(FZ_WAV_SHORT); remove(FZ_WAV_LONG); remove(FZ_WAV_AMBIX);
-    remove(FZ_GARBAGE); remove(FZ_EQ); remove(FZ_LAYOUT8);
+    remove(FZ_GARBAGE); remove(FZ_EQ); remove(FZ_LAYOUT8); remove(FZ_LAYOUT8_RQ); remove(FZ_LAYOUT_RQ);
 }
 
 /* ---------------------------------------------------------------- output capture ---------- */
@@ -426,6 +454,13 @@ static int health(Fz* z) {
             FAIL("bwa_get_health returned false but did not zero the device-side counters");
         if (bwa_get_xruns(z->e) != 0)
             FAIL("bwa_get_xruns nonzero on the unmeasurable manual sink");
+        /* the render-side fields: a flag, a count that only a static room_eq layout can move, and the
+         * room-eq tag where the align stage runs */
+        if (h.room_eq_bypassed > 1u) FAIL("room_eq_bypassed is %u, not a flag", h.room_eq_bypassed);
+        if (!z->rq && (h.room_eq_bypassed || h.room_eq_bypasses))
+            FAIL("a layout without static room_eq reports a bypass");
+        if (h.eq_room_measured != (uint32_t)(z->rq && z->profile != BWA_PROFILE_BINAURAL))
+            FAIL("eq_room_measured %u for overlay %d, profile %d", h.eq_room_measured, z->rq, (int)z->profile);
     }
     if (bwa_get_output_latency_frames(z->e) != 0)
         FAIL("manual sink reports a nonzero output latency");
@@ -988,6 +1023,18 @@ static int do_op(Fz* z) {
             case 1: {
                 float fo = hfin(z, -2.f, 50.f), de = hfin(z, -1.f, 8.f);
                 bwa_set_spcap_focus(e, fo, de);
+                /* DBAP's direction exponent rides this case with NO draw of its own: a new draw would
+                 * shift the stream and re-map every pinned seed. The value derives from fo's bits and
+                 * covers the absurd ones (NaN, +-Inf, 3e38, 0, negative) beside the useful range. The
+                 * finite asserts stay armed, because the setter is documented to drop or clamp all of
+                 * them. */
+                {
+                    uint32_t fb; memcpy(&fb, &fo, sizeof fb);
+                    static const float pv[10] = { 1.f, 4.f, 2.f, 64.f, 0.f, -3.f, 1.0e6f, 3.0e38f, NAN, INFINITY };
+                    float pd = pv[(fb ^ (fb >> 13)) % 10u];
+                    if (((fb >> 7) & 3u) == 0u) pd = -INFINITY;
+                    bwa_set_dbap_direction_exponent(e, pd);
+                }
                 break;
             }
             case 2:  bwa_set_dual_band(e, chance(z, 1, 2)); break;
@@ -1448,6 +1495,18 @@ static int fz_layout_overlay(unsigned long long seed) {
     rng_seed(&r, (uint64_t)(seed ^ FZ_LAYOUT_SALT));
     return rng_u32(&r) % 4u == 0u;
 }
+/* The static room_eq overlay, the same shape with its own salt: it swaps the layout file for the
+ * same geometry carrying static room_eq (FZ_LAYOUT8_RQ / FZ_LAYOUT_RQ), so the channel count and
+ * every draw stay what the seed always had. The salt keeps every pinned seed AND the two layout
+ * coverage seeds (94, 44) off it; main() re-checks that. */
+#define FZ_RQ_SALT 0x500E0EC0DE0002B3ULL
+#define FZ_RQ_SEED_A 30   /* CAVE on the grid-shaped file */
+#define FZ_RQ_SEED_B 27   /* CAVE_BOTH on the grid-shaped file */
+static int fz_rq_overlay(unsigned long long seed) {
+    Rng r;
+    rng_seed(&r, (uint64_t)(seed ^ FZ_RQ_SALT));
+    return rng_u32(&r) % 4u == 0u;
+}
 
 static int run_seed(unsigned long long seed, uint32_t iters) {
     Fz zz;
@@ -1517,6 +1576,7 @@ static int run_seed(unsigned long long seed, uint32_t iters) {
      * so it changes the decoder and nothing else. The pinned seeds never take it (main checks). */
     if (use_layout8 && fz_layout_overlay(seed)) d.bed_decoder = BWA_DECODE_LAYOUT;
     if (use_layout8) d.layout_path = FZ_LAYOUT8;
+    if (fz_rq_overlay(seed)) { z->rq = 1; d.layout_path = use_layout8 ? FZ_LAYOUT8_RQ : FZ_LAYOUT_RQ; }
 
     z->e = bwa_create(&d);
     if (!z->e) FAIL("bwa_create returned NULL for a valid desc (profile %d)", (int)z->profile);
@@ -1608,13 +1668,14 @@ static int run_seed(unsigned long long seed, uint32_t iters) {
 
 /* ---------------------------------------------------------------- main -------------------- */
 
-/* The fixed ctest set. Arbitrary but FROZEN: reproducibility is the point. The last two were
+/* The fixed ctest set. Arbitrary but FROZEN: reproducibility is the point. 94 and 44 were
  * appended for BWA_DECODE_LAYOUT coverage: they are seeds whose main stream picks the 8-speaker
- * fixture and whose side stream takes the overlay (94: CAVE, 44: CAVE_SIM). */
+ * fixture and whose side stream takes the overlay (94: CAVE, 44: CAVE_SIM). The last two take the
+ * static room_eq overlay (FZ_RQ_SEED_A / _B). */
 static const unsigned long long FZ_SEEDS[FZ_NUM_SEEDS] = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
     42, 0xC0FFEEULL, 0xDEADBEEFULL, 0x123456789ABCDEFULL,
-    94, 44
+    94, 44, FZ_RQ_SEED_A, FZ_RQ_SEED_B
 };
 /* Seeds whose configuration is PINNED: the first 16 of FZ_SEEDS, and the regression seeds that found
  * real defects (CLAUDE.md, Traps: 12648430 = 0xC0FFEE, 126, 142, 185). None may take the overlay. */
@@ -1646,7 +1707,7 @@ int main(int argc, char** argv) {
     if (!write_wav(FZ_WAV_SHORT, 1, 480) ||
         !write_wav(FZ_WAV_LONG, 1, 48000) ||
         !write_wav(FZ_WAV_AMBIX, 4, 4800) ||
-        !write_layout8(FZ_LAYOUT8) ||
+        !write_layout8(FZ_LAYOUT8) || !write_layout8_ex(FZ_LAYOUT8_RQ, 1) || !write_layout_rq26(FZ_LAYOUT_RQ) ||
         !write_text(FZ_GARBAGE, "this is not any kind of audio, layout, or EQ file\n") ||
         !write_text(FZ_EQ, "Preamp: -3.0 dB\nFilter 1: ON PK Fc 660 Hz Gain -6.0 dB Q 2.00\n")) {
         fprintf(stderr, "fuzz_api: cannot write fixture files\n");
@@ -1661,6 +1722,18 @@ int main(int argc, char** argv) {
             remove_fixtures();
             return 1;
         }
+    for (size_t i = 0; i < sizeof FZ_PINNED / sizeof FZ_PINNED[0]; ++i)
+        if (fz_rq_overlay(FZ_PINNED[i]) || fz_rq_overlay(94) || fz_rq_overlay(44)) {
+            fprintf(stderr, "fuzz_api: a pinned or layout coverage seed takes the room_eq overlay; FZ_RQ_SALT "
+                            "must keep their configurations\n");
+            remove_fixtures();
+            return 1;
+        }
+    if (!fz_rq_overlay(FZ_RQ_SEED_A) || !fz_rq_overlay(FZ_RQ_SEED_B)) {
+        fprintf(stderr, "fuzz_api: the room_eq coverage seeds no longer take the overlay\n");
+        remove_fixtures();
+        return 1;
+    }
     if (!fz_layout_overlay(94) || !fz_layout_overlay(44)) {
         fprintf(stderr, "fuzz_api: the LAYOUT coverage seeds (94, 44) no longer take the overlay\n");
         remove_fixtures();
@@ -1684,7 +1757,7 @@ int main(int argc, char** argv) {
 
     double secs = (double)(clock() - t0) / CLOCKS_PER_SEC;
     printf("fuzz_api OK (%s%llu ops across %s, %llu rendered blocks, %.1f s)\n",
-           have_seed ? "" : "18 seeds, ",
+           have_seed ? "" : "20 seeds, ",
            (unsigned long long)g_total_ops,
            have_seed ? "1 seed" : "the fixed set",
            (unsigned long long)g_total_renders, secs);

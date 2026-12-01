@@ -97,7 +97,7 @@ end
 
 function reportHealth(e)
 h = e.health;
-if isempty(h)
+if ~h.measured
     fprintf('dropout counters: NOT measurable on this sink\n');
 else
     fprintf('xruns %d, late blocks %d, in %d blocks (peak load %.2f)\n', ...
@@ -426,9 +426,9 @@ f = f + chk('the render is finite', all(isfinite(blk(:))));
 f = f + chk('the binaural profile renders stereo', size(blk, 2) == 2, mat2str(size(blk)));
 
 % health.blocks has to advance, so the engine really rendered rather than the loop spinning.
-% The manual sink cannot observe a DROPOUT, so it reports [] rather than a clean bill: the
-% block counter comes from the dsp clock instead, which is exact here.
-f = f + chk('the manual sink is honest about not measuring dropouts', isempty(e.health));
+% The manual sink cannot observe a DROPOUT, so it reports measured = false rather than a clean
+% bill: the block counter comes from the dsp clock instead, which is exact here.
+f = f + chk('the manual sink is honest about not measuring dropouts', ~e.health.measured);
 f = f + chk('the dsp clock advanced across the run', ...
             double(e.dsp_time_frames) >= ITERS * 4 * double(e.block_size), ...
             num2str(e.dsp_time_frames));

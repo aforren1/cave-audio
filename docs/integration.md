@@ -249,6 +249,13 @@ The snippet shows the essential calls. The shipped `Bwa.cs` binds every `BWA_API
   ground truth while it is still panned. `CHANNEL_AUTO` is the only negative that means anything.
   Every other negative is refused too, and refused before the source is live, because a negative
   needs no channel count to judge.
+- **Onset envelope**: `bwa_source_set_onset_ramp` (`SourceBase.OnsetRamp`, default true). Every
+  play fades in over a fixed 5 ms raised cosine. Set it false for verbatim playback, the asset's
+  samples exactly from the start sample, for a stimulus with its own onset or a photodiode-and-mic
+  sync probe. `Emitter.Play` pushes the play before the frame's commit, so the first block uses
+  the previous position: pair it with `Channel`, or `PlayAt` a few blocks ahead. Script-only and
+  replayed across a re-enable, like `Channel`. `AmbisonicBed.OnsetRamp` is the bed's
+  (`bwa_bed_set_onset_ramp`): a bed fades its whole field in over the same envelope.
 - **Mixing**: `bwa_source_fade_to` / `bwa_source_fade_out` (engine-side timed
   fades, no coroutines), `bwa_source_set_pitch`, `bwa_set_master_gain`, and mix
   groups (`bwa_source_set_group` + `bwa_group_set_gain` / `bwa_group_set_paused`).
@@ -284,7 +291,8 @@ The snippet shows the essential calls. The shipped `Bwa.cs` binds every `BWA_API
   `bwa_spcap_focus_default`, for layout scoring from
   C# tooling. They never touch a running engine.
 - **Rendering A/B (live)**: `bwa_set_panner`, `bwa_set_dual_band`, `bwa_set_dual_band_cap`,
-  `bwa_set_spcap_focus`, `bwa_set_spread_mode`, `bwa_set_max_re` + `bwa_set_max_re_split`,
+  `bwa_set_spcap_focus`, `bwa_set_dbap_direction_exponent` (outside `bwa_tuning`),
+  `bwa_set_spread_mode`, `bwa_set_max_re` + `bwa_set_max_re_split`,
   `bwa_set_decorrelation`, `bwa_set_near_spread`, `bwa_set_hole_spread`,
   `bwa_set_bed_renderer`, `bwa_set_tracked_align` + `bwa_set_tracked_align_guards`,
   `bwa_set_tracked_room_eq`, `bwa_set_tracked_directivity` (the bed *decoder* is
@@ -640,6 +648,9 @@ What to know:
   scope. Change the value until the two edges meet. Whatever your swap estimate is off by, the
   same amount every frame, is then inside that number. So is the travel time from the speakers
   to the microphone, about 3 ms per meter, which the device's output latency does not include.
+  Give the probe a sharp onset: set `OnsetRamp = false` and `Channel` on its emitter, or keep
+  the envelope and start the asset with at least 5 ms of silence (see "Make the probe's onset
+  sample-exact" in [api.md](./api.md#land-a-sound-on-a-visual-event)).
 - **Schedule far enough ahead.** The start must still be in the future after the output latency
   is subtracted. Lead by more than `Engine.OutputLatencySeconds` plus one audio block. Three or
   more frames at 60 Hz covers a Dante rig. A start already past plays at once, which is late, and
@@ -1152,7 +1163,8 @@ engine-free `BwaSource.get_preset`.
 and `BwaEngine.get_ended_this_frame()` / `get_looped_this_frame()` hand back THIS FRAME'S batch rather than
 draining again. `get_ended_events_dropped()` and `get_loop_events_dropped()` carry the running
 dropped totals. `BwaEmitter` gains `set_region_frames` / `set_region_seconds`, and every source
-gains `set_channel` with `BwaSource.CHANNEL_AUTO`. `BwaBed` carries the same region pair,
+gains `set_channel` with `BwaSource.CHANNEL_AUTO`, and `set_onset_ramp` / `get_onset_ramp` (the
+5 ms onset envelope; off for verbatim playback). `BwaBed` carries the same region pair,
 plus `play_at` / `play_loop` / `stop_at` and the `finished` / `looped` signals. The unit lives in the region call's name for
 the reason `seek_frames` carries one: the seconds spelling differs from the frames one by a
 factor of the sample rate. `BwaEngine.get_dsp_time_frames()` / `get_dsp_time_seconds()` is the same

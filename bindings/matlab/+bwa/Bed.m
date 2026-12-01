@@ -76,6 +76,12 @@ classdef Bed < handle
         end
 
         function setPaused(obj, paused), bwa_mex('bed_set_paused', obj.e_.handle(), obj.handle, paused); end
+        function setOnsetRamp(obj, on)
+            %SETONSETRAMP  The 5 ms onset envelope (default on), with Source.setOnsetRamp's rules:
+            %   on, every play fades the whole field in; off, the bed's channels play verbatim
+            %   from the start sample. Survives a play.
+            bwa_mex('bed_set_onset_ramp', obj.e_.handle(), obj.handle, logical(on));
+        end
         function seek(obj, frame),       bwa_mex('bed_seek', obj.e_.handle(), obj.handle, uint64(frame)); end
 
         function fadeTo(obj, gain, seconds)

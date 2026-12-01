@@ -2030,9 +2030,11 @@ int main(int argc, char** argv) {
         fprintf(stderr, "calibrate: --sim-room is a --simulate knob (a real rig brings its own room)\n"); return 2; }
     if (sim_room != 0.0) calib_sim_set_room((float)sim_room);
     if (room_eq)
-        printf("calibrate: --room-eq corrects the ROOM at the mic position - valid only for a STATIC\n"
-               "           listener seated there (SPCAP/VBAP deployments); a roaming listener wants plain --eq.\n"
-               "           Place the mic at the listening position, ear height.\n");
+        printf("calibrate: --room-eq corrects the ROOM at the mic position - valid only for a listener\n"
+               "           seated there. The engine bypasses the LF cuts while the listener is more than\n"
+               "           0.25 m from that point and re-engages them under 0.15 m; the eq filter (200 Hz\n"
+               "           up, room-windowed) stays on everywhere. A roaming listener wants plain --eq.\n"
+               "           Place the mic at the layout's listening point, ear height.\n");
     if (rq_grid && !rq_rows_file)
         printf("calibrate: --room-eq-grid measures this mic position's LF modal cuts and merges them into\n"
                "           the layout's room_eq_grid - one run per mic placement, --mic x y z IS the grid\n"
@@ -3924,15 +3926,24 @@ int main(int argc, char** argv) {
     printf("calibrate: wrote %s\n", out_path);
 
     if (eq) {   /* write the correction filters into the file the trims just wrote */
-        if (!calib_write_eq(out_path, out_path, eq_taps, eq_lens, n, BWA_EQ_TAPS, err, sizeof err))
+        /* --room-eq's FIR is room-windowed below the HF gate: tag it, so the engine can say so */
+        if (!calib_write_eq(out_path, out_path, eq_taps, eq_lens, n, BWA_EQ_TAPS,
+                            room_eq ? LAYOUT_EQ_ROOM : LAYOUT_EQ_SPEAKER, err, sizeof err))
             fprintf(stderr, "calibrate: eq writeback: %s\n", err);
         else printf("calibrate: wrote per-speaker correction filters to %s\n", out_path);
         free(eq_taps); free(eq_lens);
     }
     if (room_eq) {   /* the LF modal cuts ride the same file (align.c renders them as biquads) */
-        if (!calib_write_room_eq(out_path, out_path, rq_cuts, rq_counts, n, BWA_ROOM_EQ_MAX, err, sizeof err))
+        /* the engine bypasses the cuts by distance from where they were measured: record the mic
+         * (--mic, or the tracked center), else the listening point the mic sat at. Written either
+         * way, because the file's listening point can move later (an edited listening_point_m, a
+         * centroid that follows a re-survey) and the cuts must not move with it. */
+        const float* rq_at = mic_set ? mic : L.ref;
+        if (!calib_write_room_eq(out_path, out_path, rq_cuts, rq_counts, n, BWA_ROOM_EQ_MAX,
+                                 rq_at, err, sizeof err))
             fprintf(stderr, "calibrate: room-eq writeback: %s\n", err);
-        else printf("calibrate: wrote LF modal cuts (room_eq) to %s\n", out_path);
+        else printf("calibrate: wrote LF modal cuts (room_eq) measured at (%.3f %.3f %.3f)%s to %s\n",
+                    rq_at[0], rq_at[1], rq_at[2], mic_set ? "" : ", the listening point", out_path);
     }
     if (rq_grid) {   /* merge this mic position into room_eq_grid (replace-within-5cm or append) */
         if (!calib_write_room_eq_grid_skip(out_path, out_path, 1, (const float (*)[3])mic, rq_cuts, rq_counts,

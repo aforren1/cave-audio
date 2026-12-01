@@ -93,6 +93,7 @@ bool UBwaSourceComponent::TryInit()
 	// The standing script-set state (extent, the attenuation override) rides in the desc.
 	ApplySettings();
 	if (Channel != BWA_CHANNEL_AUTO) bwa_source_set_channel(Engine->GetHandle(), Src, Channel);
+	if (!bOnsetRamp) bwa_source_set_onset_ramp(Engine->GetHandle(), Src, false);
 	SyncTransform();
 	if (bPaused) bwa_source_set_paused(Engine->GetHandle(), Src, true);
 	Engine->RegisterSource(this);
@@ -239,6 +240,13 @@ void UBwaSourceComponent::SetChannel(int32 InChannel)
 	}
 	Channel = InChannel;
 	if (Exists()) bwa_source_set_channel(Eng(), Src, InChannel);
+}
+
+void UBwaSourceComponent::SetOnsetRamp(bool bOn)
+{
+	// Kept when there is no voice yet, and applied at the create, like the channel route.
+	bOnsetRamp = bOn;
+	if (Exists()) bwa_source_set_onset_ramp(Eng(), Src, bOn);
 }
 
 void UBwaSourceComponent::SetOcclusionManual(float Level, FVector Bands)

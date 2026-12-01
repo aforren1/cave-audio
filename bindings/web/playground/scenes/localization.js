@@ -24,6 +24,7 @@ export const localization = {
     panner: 0,
     focus: 0,
     density: 0,
+    dbapP: 1,
     dualBand: false,
     doppler: false,
     air: false,
@@ -41,6 +42,7 @@ export const localization = {
     const s = this.state;
     ctx.set("set_panner", s.panner);
     ctx.set("set_spcap_focus", s.focus, s.density);
+    ctx.set("set_dbap_direction_exponent", s.dbapP);
     ctx.set("set_dual_band", s.dualBand);
     ctx.set("source_set_spread", ctx.srcHandle, s.spread);
     ctx.set("source_set_doppler", ctx.srcHandle, s.doppler);
@@ -51,6 +53,7 @@ export const localization = {
     ctx.world.setTrail(false);
     /* Leave the engine at its defaults so the next scene starts from a known place. */
     ctx.set("set_panner", 0);
+    ctx.set("set_dbap_direction_exponent", 1);
     ctx.set("set_dual_band", false);
     ctx.set("source_set_spread", ctx.srcHandle, 0);
     ctx.set("source_set_doppler", ctx.srcHandle, false);
@@ -101,6 +104,13 @@ export const localization = {
         set: (v) => { s.focus = v; ctx.set("set_spcap_focus", v, s.density); },
         format: (v) => (v <= 0 ? "geometry default" : v.toFixed(1)),
         hint: "Inert under DBAP and VBAP: neither has a lobe to sharpen.",
+      },
+      {
+        kind: "slider", label: "DBAP direction exponent", min: 1, max: 8, step: 0.5,
+        get: () => s.dbapP,
+        set: (v) => { s.dbapP = v; ctx.set("set_dbap_direction_exponent", v); },
+        format: (v) => (v === 1 ? "1 (default)" : v.toFixed(1)),
+        hint: "DBAP only. Higher narrows its lobe and takes energy off the speakers behind you. Compare 4 against SPCAP.",
       },
       {
         kind: "slider", label: "spread", min: 0, max: 1, step: 0.01,

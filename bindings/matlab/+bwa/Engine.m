@@ -69,7 +69,7 @@ classdef Engine < handle
         xruns
         speakers                 % (n,3) single, the effective layout in channel order
         bus_levels               % (n,1) single, last block's per-channel peak
-        health                   % struct, or [] when this configuration cannot observe a dropout
+        health                   % struct; .measured is false when this configuration cannot observe a dropout
         pending                  % is a commit-gated write waiting for a commit
         last_error               % the most recent failure or degradation, or ''
         layout_error             % why start will refuse with ERR_LAYOUT, or ''; set at create, never overwritten

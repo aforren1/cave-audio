@@ -23,6 +23,20 @@ void     align_process(Aligner* a, float* bus, uint32_t nframes);  /* in place; 
  * as align_process — plain stores, no atomics needed); no-op for a gridless layout. */
 void     align_room_eq_targets(Aligner* a, const float (*gain_db)[BWA_ROOM_EQ_MAX]);
 
+/* Static room_eq bypass: hand the layout's fixed modal cuts to the tracked-room-EQ slew and aim
+ * every section at 0 dB (bypass = 1) or back at its measured depth (bypass = 0), so the cuts GLIDE
+ * (24 dB/s) instead of stepping. Idempotent; a no-op for a layout with no static room_eq (or with a
+ * grid, which slews on its own). A re-engage that lands restores the exact static coefficients, so
+ * an engaged run is the static path again. rt.c decides when (room_eq_static_track). AUDIO thread,
+ * like align_process; no alloc. Until the first bypass the static path is untouched. */
+void     align_room_eq_bypass(Aligner* a, int bypass);
+/* The same two states with NO glide: the sections land at once. For an offline render that must not
+ * depend on what it rendered before (rt_room_eq_snap, bwa_validate's cached core); never on a live
+ * stream, where a jump is a click (invariant 4). The biquad state is kept. */
+void     align_room_eq_snap(Aligner* a, int bypass);
+/* Nonzero when the aligner carries static room_eq cuts (at least one section survived the rate). */
+int      align_room_eq_static(const Aligner* a);
+
 /* ---- tracked listener alignment (bwa_set_tracked_align + _guards; OFF by default) ----------------
  * The layout's delay/gain trims align the array at ONE point (Layout.ref). These three calls add an
  * EXTRA per-channel delay and gain on top, re-referencing that alignment onto the tracked listener:

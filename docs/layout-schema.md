@@ -46,6 +46,8 @@ To author or optimize a layout with `bwa_layout_tool`, see
   "units":            { "position": "meters", "gain": "decibels", "delay": "milliseconds" },
   "coordinate_space": "room, right-handed, +y up, +z forward (matches OptiTrack/Motive default); origin ON THE FLOOR at the working-area center (x/z); y = height above the floor",
   "listening_point_m": [0.0, 1.5, 0.0],     // optional; omit it and the engine uses the array centroid
+  "room_eq_point_m":   [0.0, 1.5, 0.3],     // optional; where --room-eq measured the room_eq cuts
+  "eq_source":         "speaker",           // optional; "speaker" (--eq) or "room" (--room-eq)
   "reference": {
     "alignment":          "max-distance",   // how delay_ms was derived (documentation only)
     "ears_m":             1.4,              // the listening-point height it was derived AT
@@ -75,6 +77,8 @@ To author or optimize a layout with `bwa_layout_tool`, see
 | `units` | object | documentation only. The loader always converts dB → linear gain and ms → samples at the engine rate (positions are read as meters); changing this field has no effect. |
 | `coordinate_space` | string | documentation of the frame; positions MUST match the `coordinate_space` value above (**room space**, floor origin). The engine works in it and the Unity/Unreal binding converts at its boundary; full seam: [`integration.md`](./integration.md) → "Coordinate seam". The engine's **nominal listening point** (world-locked bed/monitor decode directions + the default listener position) is `listening_point_m` when the file has it, else the array centroid, so the origin's exact spot is not load-bearing. |
 | `listening_point_m` | `[x, y, z]` float (optional) | the nominal listening point, in room meters in the same frame as the speakers. Omit it and the engine uses the array centroid, which is right for a symmetric array. Set it for a top-heavy one: a floor-cut dome or a rig with more speakers overhead puts the centroid above your ears. It sets where a pose-less listener stands, where the world-locked decodes aim from, and the point the derived `rolloff_r` and SPCAP focus measure the array from. Exactly three finite numbers, each within ±1e6 m, or the file is rejected. `bwa_layout_tool` keeps it on save, with `y` following its ear-height slider. |
+| `room_eq_point_m` | `[x, y, z]` float (optional) | where the static `room_eq` cuts were measured, written by `bwa_calibrate --room-eq`: the mic position (`--mic`, or the measured center with `--track`), else the listening point the mic sat at, recorded so a later change to the listening point does not move it. Omit it and the cuts count as measured at the listening point. The engine bypasses the cuts while the listener is more than 0.25 m from this point and re-engages them within 0.15 m ([`calibration.md`](./calibration.md#modes)). Same check as `listening_point_m`: three finite numbers within ±1e6 m. The `room_eq_grid` writer removes it. |
+| `eq_source` | string (optional) | which measurement produced the speakers' `eq` filters: `"speaker"` (`bwa_calibrate --eq`, gated to the direct sound, valid anywhere in the room) or `"room"` (`--room-eq`, room-windowed below the direct-sound gate, so room correction at the measurement point). Any other value rejects the file. Omit it and the source is unknown, which the engine treats like `"speaker"`, with one exception: a file that carries static `room_eq` cuts and `eq` filters but no tag loads as `"room"`, because only `--room-eq` writes that pair. The engine never bypasses the `eq` filter; `"room"` only sets `bwa_health.eq_room_measured`. The `eq` writer sets it on every run and removes it when no speaker keeps a filter. |
 | `reference` | object | provenance for the alignment values. Informational - the engine applies `delay_ms` as written. |
 | `reference.speed_of_sound_mps` | float (optional) | the room-temperature speed of sound the survey and the delay derivation assumed. `bwa_calibrate` records the value it used (`--temp` / `--c`) and reads it back on the next run, so a rig sets its temperature once; `bwa_layout_tool` reads it too, so both tools agree on one file. Range `306..380` m/s. Absent means the 20 C reference, 343.0. See [`calibration.md`](./calibration.md) -> "Air temperature". |
 | `reference.ears_m` | float (optional) | authoring only, engine-ignored: the listening-point height (meters above the floor) that `delay_ms` was time-aligned at, and the anchor the optimizer scored against. `bwa_layout_tool` writes it from `ears=<m>` and reads it back on load, so a file reopens at its own anchor. Without it, reopening a 1.2 m layout and saving silently re-aligns every delay to the 1.4 m default. An explicit `ears=<m>` on the command line still wins (it parses after the load). |
@@ -92,9 +96,9 @@ To author or optimize a layout with `bwa_layout_tool`, see
 | `position` | `[x, y, z]` float (required) | the speaker's **acoustic center** in room space (meters, RH): not its front baffle and not its mounting point. See "Positions are acoustic centers" below. Each component must be finite and within ±1000 m. |
 | `gain_db` | float (optional, default 0) | measured per-speaker level trim, applied in the align stage (`align_process`). `0.0` = no trim. Must be in **[-100, 24]**; anything outside rejects the file. A non-number counts as 0. |
 | `delay_ms` | float (optional, default 0) | per-speaker delay to time-align arrival to the reference; rounded to the nearest whole sample at `sample_rate` on load. `0.0` = the reference (farthest) speaker. A negative value clamps to `0`; anything **over 1000 ms rejects the file**. A non-number counts as 0. |
-| `eq` | float array (optional) | minimum-phase correction-FIR taps (up to 512), written by `bwa_calibrate --eq` / `--room-eq`; applied per channel in the align stage before gain+delay. Each tap must be a finite number within ±100, or the file is rejected. |
+| `eq` | float array (optional) | minimum-phase correction-FIR taps (up to 512), written by `bwa_calibrate --eq` / `--room-eq` (the top-level `eq_source` says which); applied per channel in the align stage before gain+delay, and never bypassed. Each tap must be a finite number within ±100, or the file is rejected. |
 | `pin` | string (optional) | authoring only, engine-ignored: `"plane"` holds this speaker to the ear-plane slab (`pin_slab_m`) during optimization and snap. See [Pins](./layout-authoring.md#pins). |
-| `room_eq` | object array (optional) | up to 8 LF modal-cut sections `{fc, gain_db, q}` (RBJ peaking, **cuts only**: `gain_db` in `[-24, 0]`, `fc` in `[10, 1000]`, `q` in `[0.25, 24]`), written by `bwa_calibrate --room-eq`. **Static-listener room correction** - see [`calibration.md`](./calibration.md); rendered as biquads at the engine rate. |
+| `room_eq` | object array (optional) | up to 8 LF modal-cut sections `{fc, gain_db, q}` (RBJ peaking, **cuts only**: `gain_db` in `[-24, 0]`, `fc` in `[10, 1000]`, `q` in `[0.25, 24]`), written by `bwa_calibrate --room-eq`. **Room correction at one point** (`room_eq_point_m`, else the listening point): the engine bypasses the cuts while the listener is off that point - see [`calibration.md`](./calibration.md); rendered as biquads at the engine rate. |
 | `aim` | `[x, y, z]` float (optional) | the speaker's acoustic axis as a direction vector in room space (any length; normalized on load). Omit it and the speaker is aimed at the listening point, which is the CAVE's case. A zero or non-finite vector rejects the file. In the engine, only the `directivity` model reads it (the tracked compensation and the array sim). The tools read it too: `bwa_calibrate --aim-sheet` and `--check-aim`, and the layout tool's beam display. |
 | `plan_position` | `[x, y, z]` float (optional) | tools only, engine-ignored: where the installer planned this speaker's acoustic center. The first survey writes it (see "Plan versus as-built" below). Same checks as `position`: three finite numbers within ±1000 m. |
 | `plan_aim` | `[x, y, z]` float (optional) | tools only, engine-ignored: the planned acoustic axis. Same checks as `aim`. Needs `plan_position` in the same record. Omit it and the plan points at the listening point from `plan_position`. |
@@ -281,7 +285,8 @@ if any of:
   or beyond ±1000 m;
 - `dbap.rolloff_r` is a number ≤ 0, `dbap.distance_attenuation.reference_distance_m` or
   `.rolloff` is a number ≤ 0, or `.min_gain_db` is a number > 0;
-- `listening_point_m` is present but not three finite numbers within ±1e6 m;
+- `listening_point_m` or `room_eq_point_m` is present but not three finite numbers within ±1e6 m;
+- `eq_source` is present but not `"speaker"` or `"room"`;
 - `gain_db` is outside `[-100, 24]`, or `delay_ms` exceeds 1000 ms (a negative
   `delay_ms` is not an error: it clamps to 0);
 - an `eq` array has more than 512 taps, or a tap is non-numeric, non-finite, or beyond ±100;
@@ -336,8 +341,8 @@ reloads it.
 `bwa_calibrate` writes its results back into this file, and it does so
 non-destructively. Every `calib_write_*` function (`src/calib/calib.c`) re-parses the
 original JSON, mutates only its target fields (`gain_db`/`delay_ms` for the trims,
-`eq`, `room_eq`, `room_eq_grid`, `position` for the survey, `reference.speed_of_sound_mps`
-for the air temperature), and re-serializes the
+`eq` with `eq_source`, `room_eq` with `room_eq_point_m`, `room_eq_grid`, `position` for the
+survey, `reference.speed_of_sound_mps` for the air temperature), and re-serializes the
 whole root. The position writer also records the plan once, by the rule above
 (`layout_json_keep_plan` in `layout.c`, which `bwa_speaker_survey` calls too). Every writer
 finds a speaker's record by its `index`, not its place in the array, so the records can sit in

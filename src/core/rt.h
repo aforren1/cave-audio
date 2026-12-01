@@ -121,7 +121,9 @@ enum {
     CMD_SET_CHANNEL,/* per-voice DIRECT output-channel route (rt_source_set_channel): the solve installs a
                      * one-hot gain vector instead of the panner's, so the reference condition stays on the
                      * same ramp + output stage as the phantom it is A/B'd against */
-    CMD_SET_REGION  /* per-voice play region [start,end) in content frames (rt_source_set_region) */
+    CMD_SET_REGION, /* per-voice play region [start,end) in content frames (rt_source_set_region) */
+    CMD_SET_ONSET   /* per-voice onset envelope enable (rt_source_set_onset_ramp): off = verbatim
+                     * playback from the start sample, sticky across plays */
 };
 typedef struct {
     uint8_t  type;
@@ -148,6 +150,7 @@ typedef struct {
         struct { uint64_t frame; }                     seek;  /* content position to jump to (in-memory sounds) */
         struct { uint32_t channel; uint8_t kind; float gain; } test;  /* debug channel injection */
         struct { uint8_t on, ch; }                     outch; /* direct output-channel route (on = 0 restores panning) */
+        struct { uint8_t on; }                         onset; /* per-voice onset envelope (on = 1 is the default) */
         struct { uint64_t beg, end; }                  region;/* play region in content frames (end 0 = asset end) */
         struct { uint8_t on; }                         ldc;   /* per-voice loudness-compensated attenuation */
         struct { float p[BWA_EXTRA_LIS][3]; uint8_t n; } exlis; /* extra listeners (compromise panning) */
@@ -240,6 +243,35 @@ void    rt_set_spread_mode(RtCore* c, int mode);     /* spread render: 0 = lobe,
 void    rt_set_max_re(RtCore* c, int on);            /* max-rE bed-decode weighting (matrix paths + FDN); live A/B */
 void    rt_set_max_re_split(RtCore* c, int on);      /* band-split max-rE: taper only > ~700 Hz (rV decode below); live A/B */
 void    rt_set_room_eq_dyn(RtCore* c, int on);       /* tracked room EQ (room_eq_grid layouts): default on; live A/B */
+/* Static room_eq (per-speaker LF modal cuts, bwa_calibrate --room-eq) is room correction at ONE
+ * point: the layout's room_eq_point_m, else Layout.ref. The AUDIO thread bypasses the cuts while the
+ * listener it renders (pushed or tracked, after pose prediction) is more than BWA_ROOM_EQ_BYPASS_M
+ * from that point or any extra listener is set, and re-engages them under BWA_ROOM_EQ_ENGAGE_M with
+ * no extra listener. Each condition must hold for BWA_ROOM_EQ_HOLD_S of rendered audio before the
+ * state flips, and the flip glides through align's slew (24 dB/s) either way.
+ * Why 0.25 m: a seated head sways a few cm, so a quarter meter has left the seat. It also stays
+ * under the scale the cuts vary on (the tracked grid's 0.5-1 m spacing), so the cuts are still close
+ * when the bypass starts. The 0.10 m gap stops a listener parked near the edge from toggling, and
+ * the hold stops a single bad frame (a tracking loss that sends the pose to the origin) from
+ * flipping anything. */
+#define BWA_ROOM_EQ_BYPASS_M 0.25f
+#define BWA_ROOM_EQ_ENGAGE_M 0.15f
+#define BWA_ROOM_EQ_HOLD_S   0.5f
+/* The audio thread's static room_eq state, for bwa_get_health: `bypassed` = the cuts are bypassed
+ * (gliding out or out); `bypasses` = transitions into bypass since the layout was set. Both 0 for a
+ * layout with no static room_eq, or in the direct-binaural render (no align stage). Control thread;
+ * relaxed atomic reads. Either pointer may be NULL. */
+void    rt_room_eq_state(RtCore* c, uint32_t* bypassed, uint64_t* bypasses);
+/* Restart the hold: "held continuously" means within one run, so bwa_start drops whatever count the
+ * last run left. Call only while no audio thread renders. */
+void    rt_room_eq_start(RtCore* c);
+/* OFFLINE ONLY (bwa_validate's cached core, rendered on the caller's thread; never with a live audio
+ * thread, and never on a stream a listener hears: it jumps). Put the static room_eq in the state a
+ * listener SETTLED at `p` hears, with no hold and no glide, so a render does not depend on the poses
+ * rendered before it: bypassed past BWA_ROOM_EQ_BYPASS_M from the measurement point (or with an extra
+ * listener pending), engaged otherwise. The 0.15-0.25 m band reads engaged, the state a listener who
+ * sat down and drifted there keeps. Not counted in rt_room_eq_state's bypasses. */
+void    rt_room_eq_snap(RtCore* c, const float p[3]);
 /* Tracked listener alignment (align.h): re-reference the output stage's per-speaker delay + gain from
  * Layout.ref onto the live listener. Default OFF. `dead_zone_m` is how far the listener must move
  * before anything is recomputed, `slew_frames_per_s` the ceiling on delay change (the resampling
@@ -262,6 +294,11 @@ void    rt_set_hole_spread(RtCore* c, float strength);
  * layout's default (derived focus, constant density). Live: bumps the panner generation so even a
  * motionless voice re-solves (rt.c, RtCore.pan_gen). */
 void    rt_set_spcap_focus(RtCore* c, float focus, float density);
+/* DBAP's direction exponent p in ((1+cos)/2)^p (dbap_gains_dir); <= 0 reverts to 1, the default,
+ * non-finite is ignored, clamped to 64. Live: bumps the panner generation like the SPCAP knobs.
+ * The getter reads back the stored (clamped) value. */
+void    rt_set_dbap_direction_exponent(RtCore* c, float p);
+float   rt_get_dbap_direction_exponent(RtCore* c);
 void    rt_set_extra_listeners(RtCore* c, const float* xyz, uint32_t n);   /* compromise panning; commit-gated */
 void    rt_set_master_gain(RtCore* c, float linear);      /* one ramped scalar over the whole mix; live */
 /* Image-source early reflections: the shoebox room (NULL/invalid = no reflections) and the live
@@ -426,6 +463,15 @@ void rt_source_set_region(RtCore* c, uint32_t h, uint64_t start_frame, uint64_t 
  * the reference LEVEL-COMPARABLE with the phantom. An out-of-range channel is refused here (the
  * control thread; c->channels is fixed for the engine's life). Beds ignore it. */
 void rt_source_set_channel(RtCore* c, uint32_t h, int channel);
+/* ONSET ENVELOPE (default ON, sticky across plays). On: every play of a voice (point or bed) fades in
+ * over a fixed 5 ms raised cosine counted in output samples from its start sample, with every gain
+ * already at its target, so the onset is identical at any block size and start offset. Off: the
+ * asset verbatim from the start sample (an asset not starting at 0 clicks) - except that a play
+ * whose first mixed block does not have the pause gate fully open still takes the envelope. Takes
+ * effect at the play's first mixed block, so a set after the play but before that block applies to
+ * it. A bed takes the same envelope on its SH channels before the decode. Enqueue-only,
+ * generation-gated like every per-source command. */
+void rt_source_set_onset_ramp(RtCore* c, uint32_t h, bool on);
 void rt_source_set_doppler(RtCore* c, uint32_t h, bool on);          /* propagation: glided delay -> pitch from radial motion */
 void rt_source_set_air_absorption(RtCore* c, uint32_t h, bool on);   /* propagation: distance-driven HF low-pass */
 void rt_source_set_loudness_comp(RtCore* c, uint32_t h, bool on);    /* equal-loudness LF shelf vs attenuation */

@@ -153,6 +153,8 @@ static void null_engine_sweep(void) {
     }
     bwa_source_set_channel(NULL, 1, 0);       /* void setters on a NULL engine: must not crash */
     bwa_source_set_region(NULL, 1, 0, 100);
+    bwa_source_set_onset_ramp(NULL, 1, false);
+    bwa_bed_set_onset_ramp(NULL, 1, false);
     CHECK(bwa_source_create(NULL) == 0 && bwa_source_create_push(NULL) == 0,
           "source create on a NULL engine returns 0");
     CHECK(bwa_bed_create(NULL) == 0, "bed create on a NULL engine returns 0");
@@ -235,6 +237,7 @@ static void null_engine_sweep(void) {
     bwa_source_set_spread(NULL, 1, 0.5f);   bwa_source_set_extent(NULL, 1, 0.5f, 0.5f);
     bwa_source_set_size(NULL, 1, 1.f);      bwa_set_test_signal(NULL, 0, BWA_TEST_SINE, 0.1f);
     bwa_set_panner(NULL, BWA_PAN_DBAP);     bwa_set_spcap_focus(NULL, 0, 0);
+    bwa_set_dbap_direction_exponent(NULL, 4.f);
     bwa_set_dual_band(NULL, true);          bwa_set_dual_band_cap(NULL, true);
     bwa_set_max_re(NULL, true);             bwa_set_max_re_split(NULL, true);
     bwa_set_spread_mode(NULL, BWA_SPREAD_MDAP); bwa_set_decorrelation(NULL, true);
@@ -840,6 +843,9 @@ static void poison_reject_class(bwa_engine* e, bwa_source s) {
     bwa_set_limiter_ceiling(e, -1.f);
     bwa_set_limiter_ceiling(e, 2.f);         /* documented: clamps to 1 */
     bwa_set_spcap_focus(e, NAN, NAN);        /* <= 0 sentinel catches NaN */
+    bwa_set_dbap_direction_exponent(e, NAN); /* dropped: the previous exponent stays */
+    bwa_set_dbap_direction_exponent(e, INFINITY);
+    bwa_set_dbap_direction_exponent(e, 3.0e38f);   /* clamps to 64 */
     bwa_bed_set_orientation(e, s, NAN, NAN, NAN);
 }
 /* the occlusion/directivity family is probed one call at a time: their clamps are the

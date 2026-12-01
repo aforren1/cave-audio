@@ -105,7 +105,10 @@ int main(void) {
     /* committed references (this test's own printout); relative tolerance absorbs minor FP/codegen drift.
      * Golden the large, stable energies; the tiny +x spill is left to the laterality check below. To
      * regenerate after an intended DSP change, run test_golden and paste the printed total / -x. */
-    const double G_TOTAL = 168.172397, G_NEGX = 167.502218, TOL = 2e-3;
+    /* 2026-11-30: +0.283 (+0.17%) for the fixed 5 ms onset envelope. Only the first block moved
+     * (the old linear one-block ramp vs the envelope with gains at target); blocks 1..47 were
+     * bit-identical old vs new, checked with a dump of both renders. */
+    const double G_TOTAL = 168.455884, G_NEGX = 167.784576, TOL = 2e-3;
     int golden_ok = fabs(t1 - G_TOTAL) <= TOL * G_TOTAL
                  && fabs(nx1 - G_NEGX) <= TOL * G_NEGX;
 

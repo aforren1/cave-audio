@@ -56,7 +56,7 @@ def run(sink, profile, trials, lead_seconds, device=None, verbose=True):
             print("clock offset measured to within {0:.1f} us".format(clock.error_ns * 1e-3))
             h = e.health
             print("dropout counters: {0}".format(
-                "measurable" if h is not None else "NOT measurable on this sink"))
+                "measurable" if h.measured else "NOT measurable on this sink"))
 
         click = make_click()
         src = e.create_push_source()
@@ -95,7 +95,7 @@ def run(sink, profile, trials, lead_seconds, device=None, verbose=True):
             print("device drift: {0}".format(
                 "not fitted yet" if ppm is None else "{0:+.2f} ppm".format(ppm)))
             h = e.health
-            if h is not None:
+            if h.measured:
                 print("xruns {0} in {1} blocks, peak load {2:.2f}".format(h.xruns, h.blocks, h.peak_load))
     finally:
         e.close()

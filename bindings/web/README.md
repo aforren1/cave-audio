@@ -159,7 +159,7 @@ The ACTIVE count is `engine.info.channelCount`: the layout's speaker count, anyw
 | `stop()`, `destroy()` | promise | |
 | `createSource()`, `createPushSource()`, `createBed()` | promise | |
 | `pushFrame()` | sync | publishes the staged frame |
-| `health()` | promise | `blocks`, `xruns`, `droppedFrames`, `driverResyncs`, `lateBlocks`, `streamStarves`, `peakLoad`, `deviceLost`, `measured`. On the worklet sink `xruns` and `droppedFrames` are the browser's own output underruns (see "Reading the health numbers") |
+| `health()` | promise | `blocks`, `xruns`, `droppedFrames`, `driverResyncs`, `lateBlocks`, `streamStarves`, `peakLoad`, `deviceLost`, `roomEqBypasses`, `roomEqBypassed`, `eqRoomMeasured`, `measured`. On the worklet sink `xruns` and `droppedFrames` are the browser's own output underruns (see "Reading the health numbers") |
 | `renderBlock()` | promise | manual sink only. `{channels, nframes, data}`, planar, a copy |
 | `setMasterGain(linear)` | promise | |
 | `invoke(name, ...args)` | promise | any raw call that takes the engine pointer |

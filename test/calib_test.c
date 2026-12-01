@@ -554,7 +554,7 @@ int main(void) {
             float taps[12] = { 0.5f, 0.25f, -0.1f, 0.f,   0,0,0,0,   1.0f, 0,0,0 };
             uint16_t lens[3] = { 3, 0, 1 };
             char err[256] = {0};
-            CHECK(calib_write_eq(EIN, EOUT, taps, lens, 3, MT, err, sizeof err), err[0] ? err : "calib_write_eq");
+            CHECK(calib_write_eq(EIN, EOUT, taps, lens, 3, MT, LAYOUT_EQ_ROOM, err, sizeof err), err[0] ? err : "calib_write_eq");
             FILE* rf = fopen(EOUT, "rb");
             if (rf) {
                 fseek(rf, 0, SEEK_END); long len = ftell(rf); fseek(rf, 0, SEEK_SET);
@@ -570,9 +570,72 @@ int main(void) {
                     CHECK(e0 && fabs(cJSON_GetArrayItem(e0, 1)->valuedouble - 0.25) < 1e-6, "eq tap value round-trips");
                     CHECK(e1 == NULL, "speaker 1 (length 0) gets no eq array");
                     CHECK(cJSON_IsArray(e2) && cJSON_GetArraySize(e2) == 1, "speaker 2 eq has 1 tap");
+                    cJSON* es = cJSON_GetObjectItem(root, "eq_source");
+                    CHECK(cJSON_IsString(es) && !strcmp(es->valuestring, "room"), "eq_source records the room-windowed filter");
                     cJSON_Delete(root);
                 }
                 free(buf);
+            }
+            /* the tag round-trips through the loader (a 3-speaker file is under the loader's 4, so
+             * a 4-speaker one), a speaker-only rewrite replaces it, and no filter at all removes it */
+            {
+                static Layout EL;
+                FILE* f4 = fopen(EIN, "wb");
+                CHECK(f4 != NULL, "open eq 4-speaker in.json");
+                if (f4) {
+                    fputs("{ \"speakers\": [ {\"index\":0,\"position\":[1,0,0]}, {\"index\":1,\"position\":[-1,0,0]},"
+                          " {\"index\":2,\"position\":[0,0,1]}, {\"index\":3,\"position\":[0,1,0]} ] }\n", f4);
+                    fclose(f4);
+                    float t4[4] = { 1.f, 1.f, 1.f, 1.f };
+                    uint16_t l4[4] = { 1, 1, 1, 1 }, z4[4] = { 0, 0, 0, 0 };
+                    CHECK(calib_write_eq(EIN, EOUT, t4, l4, 4, 1, LAYOUT_EQ_ROOM, err, sizeof err) &&
+                          layout_load(EOUT, 48000, &EL, err, sizeof err) && EL.eq_source == LAYOUT_EQ_ROOM,
+                          "eq_source room loads as LAYOUT_EQ_ROOM");
+                    CHECK(calib_write_eq(EOUT, EOUT, t4, l4, 4, 1, LAYOUT_EQ_SPEAKER, err, sizeof err) &&
+                          layout_load(EOUT, 48000, &EL, err, sizeof err) && EL.eq_source == LAYOUT_EQ_SPEAKER,
+                          "a speaker-only rewrite replaces the room tag");
+                    CHECK(calib_write_eq(EOUT, EOUT, t4, z4, 4, 1, LAYOUT_EQ_ROOM, err, sizeof err) &&
+                          layout_load(EOUT, 48000, &EL, err, sizeof err) && EL.eq_source == LAYOUT_EQ_UNKNOWN,
+                          "no filter left: the tag goes with the filters");
+                    CHECK(layout_load(EIN, 48000, &EL, err, sizeof err) && EL.eq_source == LAYOUT_EQ_UNKNOWN &&
+                          !EL.has_room_eq_point, "an untagged file reads as unknown, with no room_eq point");
+                    /* the loader refuses a word it does not know (a typo must not hide a room filter)
+                     * and a point that is not three bounded numbers */
+                    static const char* const bad[3] = {
+                        "{ \"eq_source\": \"rooms\", ",
+                        "{ \"room_eq_point_m\": [0, 1], ",
+                        "{ \"room_eq_point_m\": [0, 1, 3e38], " };
+                    for (int b = 0; b < 3; ++b) {
+                        FILE* fb = fopen(EIN, "wb");
+                        if (!fb) continue;
+                        fputs(bad[b], fb);
+                        fputs("\"speakers\": [ {\"index\":0,\"position\":[1,0,0]}, {\"index\":1,\"position\":[-1,0,0]},"
+                              " {\"index\":2,\"position\":[0,0,1]}, {\"index\":3,\"position\":[0,1,0]} ] }\n", fb);
+                        fclose(fb);
+                        err[0] = 0;
+                        CHECK(!layout_load(EIN, 48000, &EL, err, sizeof err) &&
+                              (strstr(err, "eq_source") || strstr(err, "room_eq_point_m")),
+                              "a malformed eq_source / room_eq_point_m is refused with its name");
+                    }
+                    /* An untagged file from before the tag: only --room-eq writes static cuts AND eq
+                     * filters into one file, so that pair reads as ROOM. Either one alone stays
+                     * unknown (plain --eq, or cuts with no filter). */
+                    static const char* const legacy[3] = {
+                        ",\"room_eq\":[{\"fc\":80,\"gain_db\":-6,\"q\":3}],\"eq\":[1.0]",
+                        ",\"room_eq\":[{\"fc\":80,\"gain_db\":-6,\"q\":3}]",
+                        ",\"eq\":[1.0]" };
+                    static const int want[3] = { LAYOUT_EQ_ROOM, LAYOUT_EQ_UNKNOWN, LAYOUT_EQ_UNKNOWN };
+                    for (int b = 0; b < 3; ++b) {
+                        FILE* fl = fopen(EIN, "wb");
+                        if (!fl) continue;
+                        fprintf(fl, "{ \"speakers\": [ {\"index\":0,\"position\":[1,0,0]%s}, {\"index\":1,\"position\":[-1,0,0]},"
+                                    " {\"index\":2,\"position\":[0,0,1]}, {\"index\":3,\"position\":[0,1,0]} ] }\n", legacy[b]);
+                        fclose(fl);
+                        CHECK(layout_load(EIN, 48000, &EL, err, sizeof err) && EL.eq_source == want[b],
+                              b == 0 ? "an untagged legacy --room-eq file (cuts + eq) reads as ROOM"
+                                     : "an untagged file with only cuts or only eq stays unknown");
+                    }
+                }
             }
             remove(EIN); remove(EOUT);
         }
@@ -594,7 +657,8 @@ int main(void) {
             cuts[1].fc = 118.f; cuts[1].gain_db = -3.5f; cuts[1].q = 2.0f;
             int counts[2] = { 2, 0 };                                        /* speaker 1: none */
             char err[256] = {0};
-            CHECK(calib_write_room_eq(RIN, ROUT, cuts, counts, 2, BWA_ROOM_EQ_MAX, err, sizeof err),
+            const float rq_mic[3] = { 0.25f, 1.2f, -0.5f };
+            CHECK(calib_write_room_eq(RIN, ROUT, cuts, counts, 2, BWA_ROOM_EQ_MAX, rq_mic, err, sizeof err),
                   err[0] ? err : "calib_write_room_eq");
             FILE* rf = fopen(ROUT, "rb");
             if (rf) {
@@ -615,6 +679,11 @@ int main(void) {
                               "room_eq section values round-trip");
                     }
                     CHECK(r1 == NULL, "a speaker with no cuts gets no room_eq array");
+                    cJSON* rp = cJSON_GetObjectItem(root, "room_eq_point_m");
+                    CHECK(cJSON_IsArray(rp) && cJSON_GetArraySize(rp) == 3 &&
+                          fabs(cJSON_GetArrayItem(rp, 0)->valuedouble - 0.25) < 1e-6 &&
+                          fabs(cJSON_GetArrayItem(rp, 1)->valuedouble - 1.2)  < 1e-6 &&
+                          fabs(cJSON_GetArrayItem(rp, 2)->valuedouble + 0.5)  < 1e-6, "room_eq_point_m records the mic");
                     cJSON_Delete(root);
                 }
                 free(buf);
@@ -623,9 +692,22 @@ int main(void) {
              * serialized it becomes JSON `null`, and out_path is usually the layout itself */
             cuts[1].gain_db = NAN;
             err[0] = 0;
-            CHECK(!calib_write_room_eq(RIN, ROUT, cuts, counts, 2, BWA_ROOM_EQ_MAX, err, sizeof err) && err[0],
+            CHECK(!calib_write_room_eq(RIN, ROUT, cuts, counts, 2, BWA_ROOM_EQ_MAX, NULL, err, sizeof err) && err[0],
                   "a NaN room_eq section is refused with a reason");
             cuts[1].gain_db = -3.5f;
+            /* a rerun with the mic at the listening point drops the old run's point, or the engine
+             * would judge the new cuts against a seat they were not measured at */
+            CHECK(calib_write_room_eq(ROUT, ROUT, cuts, counts, 2, BWA_ROOM_EQ_MAX, NULL, err, sizeof err),
+                  err[0] ? err : "calib_write_room_eq (no point)");
+            {
+                FILE* rf2 = fopen(ROUT, "rb");
+                if (rf2) {
+                    fseek(rf2, 0, SEEK_END); long len = ftell(rf2); fseek(rf2, 0, SEEK_SET);
+                    char* buf = (char*)malloc((size_t)len + 1); size_t rd = fread(buf, 1, (size_t)len, rf2); buf[rd] = 0; fclose(rf2);
+                    CHECK(!strstr(buf, "room_eq_point_m"), "a rerun at the listening point removes room_eq_point_m");
+                    free(buf);
+                }
+            }
             remove(RIN); remove(ROUT);
         }
     }
@@ -1298,7 +1380,7 @@ int main(void) {
             CHECK(calib_write_sos(POUT, POUT, 344.0, e, sizeof e), e[0] ? e : "plan: sos writer");
             float taps[4 * 2] = { 1.f, 0.f, 1.f, 0.f, 1.f, 0.f, 1.f, 0.f };
             uint16_t lens[4] = { 2, 2, 2, 2 };
-            CHECK(calib_write_eq(POUT, POUT, taps, lens, 4, 2, e, sizeof e), e[0] ? e : "plan: eq writer");
+            CHECK(calib_write_eq(POUT, POUT, taps, lens, 4, 2, LAYOUT_EQ_SPEAKER, e, sizeof e), e[0] ? e : "plan: eq writer");
             MeasureEqSection gc[4 * BWA_ROOM_EQ_MAX]; int gn[4] = { 1, 0, 0, 0 };
             memset(gc, 0, sizeof gc); gc[0].fc = 50.f; gc[0].gain_db = -4.f; gc[0].q = 5.f;
             const float gm[3] = { 0.f, 1.5f, 0.f };

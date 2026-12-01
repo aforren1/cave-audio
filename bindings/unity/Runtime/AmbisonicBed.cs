@@ -64,6 +64,7 @@ namespace BwAudio
         bool _startRan;                        // see SourceBase: the first create waits for Start
         bool _autoPlayDone;                    // this create's auto-play ran, or a play call replaced it
         bool _paused;                          // SourceBase._paused, same life: kept across the create, cleared by a play and by OnDisable
+        bool _onsetRamp = true;                // the 5 ms onset envelope (standing state; see OnsetRamp)
         int _roomRevision;                     // the Room.Revision the orientation was last pushed for
 
         // onFinished has Emitter's one feed, because a bed IS a voice: the engine's ended event,
@@ -131,6 +132,7 @@ namespace BwAudio
             ApplyOrientation();                  // always: yaw 0 is world +Z, which a turned origin moves
             // A Paused set before the bed existed is kept, not reset (OnDisable resets it).
             if (_paused) Bwa.bwa_bed_set_paused(engine.Handle, _bed, true);
+            if (!_onsetRamp) Bwa.bwa_bed_set_onset_ramp(engine.Handle, _bed, false);
             engine.RegisterBed(this);            // the completion / loop event route
             if (_startRan) AutoPlay();
             return true;
@@ -357,6 +359,16 @@ namespace BwAudio
         /// decode reads false until the data lands. False on a node that does not own audio. For
         /// completion, prefer onFinished: a soundfield shorter than a frame is never seen playing.</summary>
         public bool IsPlaying => Live && Bwa.bwa_bed_is_playing(Eng, _bed);
+
+        /// <summary>The ONSET ENVELOPE (default true), with <see cref="SourceBase.OnsetRamp"/>'s rules: every
+        /// play fades the whole soundfield in over a fixed 5 ms raised cosine. Set false for VERBATIM
+        /// playback of the bed's channels from the start sample. Script-only; it survives a Play and is
+        /// replayed across a re-enable.</summary>
+        public bool OnsetRamp
+        {
+            get => _onsetRamp;
+            set { _onsetRamp = value; if (Live) Bwa.bwa_bed_set_onset_ramp(Eng, _bed, value); }
+        }
 
         /// <summary>Current playhead into the soundfield clip, in engine-rate FRAMES (latest-wins
         /// readback, ~one audio block of lag; freezes while the bed is paused). 0 while idle.

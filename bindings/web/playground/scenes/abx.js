@@ -31,6 +31,14 @@ const COMPARISONS = [
     apply: (ctx, v) => ctx.set("set_panner", v ? 2 : 0),
   },
   {
+    name: "DBAP direction exponent", a: "DBAP p = 1 (default)", b: "DBAP p = 4",
+    apply: (ctx, v) => ctx.set("set_dbap_direction_exponent", v ? 4 : 1),
+  },
+  {
+    name: "panner: DBAP p = 4 vs SPCAP", a: "DBAP p = 4", b: "SPCAP",
+    apply: (ctx, v) => { ctx.set("set_dbap_direction_exponent", 4); ctx.set("set_panner", v ? 1 : 0); },
+  },
+  {
     name: "source spread", a: "point source", b: "spread 60%",
     apply: (ctx, v) => ctx.set("source_set_spread", ctx.srcHandle, v ? 0.6 : 0.0),
   },
@@ -93,6 +101,7 @@ export const abx = {
   baseline(ctx) {
     ctx.set("set_dual_band", false);
     ctx.set("set_panner", 0);
+    ctx.set("set_dbap_direction_exponent", 1);
     ctx.set("source_set_spread", ctx.srcHandle, 0.0);
     ctx.set("set_spread_mode", 0);
     ctx.set("set_decorrelation", false);

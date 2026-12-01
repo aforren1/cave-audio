@@ -408,6 +408,27 @@ direction-derived is suppressed while it is on and comes back the moment you go 
 Mono point sources only. It is script-only on purpose: a route is a run-time experimental condition,
 not scene configuration, so it is not serialized.
 
+### Onsets: the 5 ms envelope and verbatim playback
+
+Every play fades in over a fixed 5 ms raised cosine from its start sample. The shape is the same at
+any block size and wherever a `PlayAt` start falls in its block, so every onset is the same samples.
+`Emitter.OnsetRamp = false` turns it off for verbatim playback: the asset's samples exactly, from the
+start sample. Use that for a stimulus with its own designed onset or for a photodiode-and-mic sync
+probe. An asset that does not begin at zero clicks with it off, so leave it on for content. Only the
+onset changes. Stop, pause, seek and fades still ramp.
+
+`Play` pushes the play at once and the frame's commit comes later, so the first block uses the
+previously committed position. Pair verbatim playback with `Channel`, or `PlayAt` a few blocks ahead.
+Script-only, like `Channel`. It survives a `Play` and is replayed across a re-enable.
+
+`AmbisonicBed` takes the same envelope on every channel of its soundfield, and
+`AmbisonicBed.OnsetRamp` is its switch.
+
+The new onset never clicks, but a `Play` on a source that is still sounding cuts the old sound at
+the block boundary with no fade-out, and that does. To re-trigger cleanly, alternate between two
+emitters, or `Stop` and play once `onFinished` reports the stop. A stop and a play in the same audio
+block are just a play.
+
 ### Procedural audio - `PushEmitter`
 
 When the audio isn't a file but something you **generate** - a software synth, an engine model, a

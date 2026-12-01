@@ -152,8 +152,10 @@ exactly the column-major layout of `[nframes, channels]`.
 
 Out-parameters become extra outputs: `[dsp, host] = bwa_mex('get_clock', h)`. A `bool` plus
 out-struct call returns `[]` on false and a struct on true, rather than a separate `ok` flag, which
-is what the Python raw layer does with the same calls. So `e.health` is `[]` when the configuration
-cannot observe a dropout at all. That is not a clean bill of health.
+is what the Python raw layer does with the same calls. `get_health` is the exception: it always
+returns the struct, with the boolean as its `measured` field, because the static room EQ fields mean
+something either way. `e.health.measured` is false when the configuration cannot observe a dropout
+at all. That is not a clean bill of health.
 
 Strings are char rows. `[]` or `''` means NULL, which is how you ask for the engine's default.
 

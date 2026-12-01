@@ -27,7 +27,8 @@
  * selected panner's per-direction rE-localization error (its real solve, cached + throttled). V
  * switches the observer model — FIXED (a single audience sweet spot) or MOVING (the default: mean
  * coverage over a grid of listener positions across the working volume; see docs/spatialization.md).
- * X scores the layout for each panner (mean/worst rE error + the Frank-spread FOCUS metric); O runs
+ * X scores the layout for each panner (mean/worst rE error + the Frank-spread FOCUS metric, both from
+ * the energy each speaker delivers AT THE EAR, see ear_view); O runs
  * the auto-optimizer — a hill-climb over a multi-objective scalarization of the selected panner's
  * scores ("worst wt" blends mean vs worst-case, 1 = pure maximin; "focus wt" adds image spread),
  * subject to the constraints; runs live, O again to stop, then save. A named CONDITION bundles the
@@ -64,6 +65,10 @@
 #include "speaker_gizmo.h"   /* the "real speaker" glyph (cabinet + cone aimed at the listener) */
 #include "cJSON.h"
 #include "dsp/sos.h"             /* BWA_SOS_REF_MPS: the delay-alignment speed of sound, layout-carried */
+extern "C" {
+#include "spatial/dbap.h"        /* dbap_gains_dir: scoring DBAP at any p (bwa_panner_gains_batch keeps p = 1) */
+}
+#include "calib/valid_coh.h"     /* the coherent point model (header-only): --score proxy=coherent, the map's third metric */
 #include "constraints_view.h"   /* constraints.json load + box drawing, shared with the playground */
 #include "axes_hud.h"        /* screen-corner XYZ triad, shared with the playground */
 
@@ -429,13 +434,19 @@ static int save_plan_json(const char* path) {
     return ok;
 }
 
+/* where save_json time-aligns the arrivals: the declared listening point, else the floor origin, at
+ * ear height. NOT ref_point(), which is the centroid for an undeclared file. */
+static Vector3 align_point(void) {
+    return Vector3{ g_lp_set ? g_lp_x : 0.0f, obs_height, g_lp_set ? g_lp_z : 0.0f };
+}
+
 /* write the full schema; delay_ms is derived from positions (max-distance alignment) */
 static int save_json(const char* path) {
     FILE* f = fopen(path, "wb");
     if (!f) return 0;
     /* delay_ms time-aligns arrivals at the LISTENING POINT (ears at obs_height), not the floor
      * origin — since the +z-forward/floor-origin move, distance-to-origin would skew alignment. */
-    const Vector3 ear = { g_lp_set ? g_lp_x : 0.0f, obs_height, g_lp_set ? g_lp_z : 0.0f };
+    const Vector3 ear = align_point();
     float dmax = 0.0f;
     for (int i = 0; i < g_nspk; ++i) { float d = Vector3Distance(spk[i].pos, ear); if (d > dmax) dmax = d; }
     fprintf(f,
@@ -592,7 +603,7 @@ static int         pv_panner;                             /* 0=DBAP 1=SPCAP 2=VB
  * bwa_panner_gains_batch's focus/density arguments. Same sentinel on both, so 0 means the same
  * thing to the ear and to the number. */
 static float       pv_focus, pv_density, pv_focus_def;
-static const char* panner_names[] = { "DBAP (moving)", "SPCAP (fixed)", "VBAP (fixed)" };
+static const char* panner_names[] = { "DBAP", "SPCAP", "VBAP" };
 static float       pv_t;
 static Vector3     src_pos = { 1.5f, 0.0f, 0.0f };
 
@@ -603,6 +614,9 @@ static Vector3     src_pos = { 1.5f, 0.0f, 0.0f };
  * working-volume grid of listener positions (this installation's case — see docs/spatialization.md). */
 #define NCOV   380
 #define COV_R  3.0f
+static float score_src_r = COV_R;   /* the scored sources' distance from the sweet spot (--score src_r=).
+                                     * The default 3 m sits OUTSIDE a 2 m dome; a source INSIDE the array,
+                                     * far from every speaker, is where DBAP's direction term leaks most */
 static int         coverage_on, coverage_moving = 1;   /* default to the moving-observer worst case */
 static Vector3     cov_dir[NCOV];                      /* even (Fibonacci) source directions */
 static Vector3     cov_lis[27];                        /* [0]=origin (fixed); [0..26]=3x3x3 working-volume grid */
@@ -678,21 +692,36 @@ static void build_engine(const char* layout_path) {
 /* Perceptually-weighted localization error (deg) between intended dir `d` and the actual energy-vector
  * dir `e` (both unit). With `perceptual`, the tangential error is split into an azimuth (horizontal) +
  * elevation (vertical) component and elevation is scaled by elev_wt, so a vertical miss counts less than
- * a horizontal one. Near-vertical dirs fall back to the raw angle (azimuth undefined at the poles). */
+ * a horizontal one. Near-vertical dirs fall back to the raw angle (azimuth undefined at the poles).
+ *
+ * The weighting is a COMPONENT split in angle space: the elevation difference d_el, and the
+ * azimuth difference d_az as a horizontal arc h = d_az * sqrt(cos el_tgt * cos el_img), combined as
+ * sqrt(h^2 + (elev_wt d_el)^2) and capped at the great-circle error theta, so weighting can only
+ * discount a miss, never inflate it. The sqrt(cos cos) factor fades the azimuth of an image (or a
+ * target) near the zenith, where azimuth means little. What that buys, and what the earlier forms
+ * got wrong:
+ *   - a FRONT-BACK REVERSAL reads 180, and one tilted a few degrees up still reads ~175 (it is still
+ *     a reversal); a split of the geodesic's leaving direction scored that tilt as a vertical miss
+ *     (175 x elev_wt) and so hid real reversals;
+ *   - a pure vertical miss scales by elev_wt at any size (85 deg -> 25.5 at 0.3); weighting in
+ *     TANGENT space (tan err = elev_wt tan theta) lost the discount toward 90 deg;
+ *   - an image that went OVER THE TOP to land behind a horizon target counts mostly as elevation,
+ *     not as a reversal; asin of the tangential deviation scored even a plain reversal ~0.
+ * Near-vertical TARGETS fall back to the raw angle (their azimuth is ill-defined). */
 static float loc_err_deg(Vector3 d, Vector3 e) {
     float c = Vector3DotProduct(d, e); if (c > 1.f) c = 1.f; else if (c < -1.f) c = -1.f;
     float raw = acosf(c) * 57.2958f;
     if (!perceptual) return raw;
-    Vector3 azt = Vector3CrossProduct(d, Vector3{ 0, 1, 0 });     /* azimuth tangent (horizontal) */
-    float azl = Vector3Length(azt);
-    if (azl < 0.15f) return raw;                                  /* d ~ vertical: azimuth ill-defined */
-    azt = Vector3Scale(azt, 1.0f / azl);
-    Vector3 elt = Vector3CrossProduct(azt, d);                    /* elevation tangent (vertical), unit */
-    Vector3 perp = Vector3Subtract(e, Vector3Scale(d, c));        /* e's deviation from d, in the tangent plane */
-    float ae = Vector3DotProduct(perp, azt), ee = Vector3DotProduct(perp, elt);
-    float w = sqrtf(ae*ae + elev_wt*elev_wt*ee*ee);               /* weighted deviation = sin(weighted error) */
-    if (w > 1.f) w = 1.f;
-    return asinf(w) * 57.2958f;
+    const float dh = sqrtf(d.x*d.x + d.z*d.z);
+    if (dh < 0.15f) return raw;                                   /* d ~ vertical: azimuth ill-defined */
+    const float eh = sqrtf(e.x*e.x + e.z*e.z);
+    const float el_t = atan2f(d.y, dh), el_i = atan2f(e.y, eh);
+    float daz = atan2f(e.x, e.z) - atan2f(d.x, d.z);              /* azimuth about +y, wrapped to [-pi, pi] */
+    if (daz > PI) daz -= 2.0f * PI; else if (daz < -PI) daz += 2.0f * PI;
+    const float h   = daz * sqrtf(cosf(el_t) * cosf(el_i));       /* both cos >= 0: elevations are in [-pi/2, pi/2] */
+    const float del = elev_wt * (el_i - el_t);
+    const float w   = sqrtf(h*h + del*del) * 57.2958f;
+    return w < raw ? w : raw;
 }
 
 /* ---- panner-specific layout scoring (offline, via the engine's real solve) ---- */
@@ -731,35 +760,349 @@ static int   scored, score_stale, last_score_frame;   /* the per-panner scoreboa
  * A panner solves its gains for SOME listener position, and a listener then hears the result from
  * wherever they actually are. Those are the same point only for a tracked renderer. A fixed install
  * solves once, at the sweet spot, and every step the listener takes away from it is un-corrected.
- * Scoring such a layout AT the sweet spot — which is what this tool used to do for SPCAP and VBAP —
- * cannot see that degradation at all: it optimizes a single point and reports a number that is
- * structurally incapable of moving. bwa_validate measures the same contrast acoustically and finds
- * it large (SPCAP +10 deg, VBAP +5 deg at 0.7 m off-center), so it is not a rounding error.
+ * Scoring such a layout AT the sweet spot cannot see that degradation at all: it optimizes a single
+ * point and reports a number that is structurally incapable of moving. bwa_validate measures the
+ * same contrast acoustically and finds it large (SPCAP +10 deg, VBAP +5 deg at 0.7 m off-center),
+ * so it is not a rounding error.
  *
- *   tracked = 1  solve at the listener's own position (what DBAP does per block)
- *   tracked = 0  solve at the sweet spot, listen from elsewhere (what a fixed install does)
+ *   tracked = 1  solve at the listener's own position (what the ENGINE does for every panner:
+ *                rt.c's panner_gains_at hands the live listener to DBAP, SPCAP and VBAP alike)
+ *   tracked = 0  solve at the sweet spot, listen from elsewhere (an install with no tracker)
+ *
+ * Auto used to solve SPCAP and VBAP at the sweet spot, which graded a render the engine never
+ * produces. That is not a one-way handicap: for sources inside the array tracking helps every
+ * panner, but for sources beyond the speakers a fixed SPCAP solve scores BETTER than a tracked one
+ * (the near-wall listener's nearest speakers sit far apart in angle; see solve_eval).
  *
  * Sources therefore sit at FIXED WORLD positions off the sweet spot rather than following the
  * listener: only then is every listener position judged against the same physical sources, which is
  * what makes an off-center cell comparable to a centered one. At the sweet spot the two modes are the
  * same render, and the tests pin exactly that. */
-static int track_mode = 0;      /* 0 = auto (DBAP tracked, SPCAP/VBAP fixed), 1 = force tracked, 2 = force fixed */
+static int track_mode = 0;      /* 0 = auto (tracked, as the engine), 1 = force tracked, 2 = force fixed */
 /* The observer model is the other half of a per-install objective: this CAVE's listener roams
  * (score over the 27-point grid, the default), but a seated install listens from the sweet spot
  * only, and scoring it over the roam punishes off-center cells it will never occupy. Headless
  * `fixed` token; the GUI keeps the moving model (this installation's case). */
 static int score_fixed_obs = 0; /* 1 = evaluate at the sweet spot only (seated install) */
 static int panner_tracked(bwa_panner p) {
-    return (track_mode == 1) ? 1 : (track_mode == 2) ? 0 : (p == BWA_PAN_DBAP);
+    (void)p;                    /* every panner tracks in the engine; only a forced mode differs */
+    return track_mode != 2;
 }
 
-/* Default image-FOCUS weight per panner, from bwa_validate's proxy-vs-measurement correlation on
- * this array: against the acoustic measurement, rE DIRECTION error ranks DBAP cells well
- * (Spearman ~0.8) but VBAP cells barely at all (~0.2), where the Frank SPREAD is the strong
- * predictor (~0.77). So the axis worth optimizing is not the same for every panner, and a single
- * global default would be wrong for two of the three. Overridable — it is a starting point. */
+/* What each speaker delivers AT THE EAR, which is what the rE vector has to weigh.
+ *
+ * The bus gain g is not what you hear. Speaker k reaches a listener at Lp with amplitude
+ * g_k / dl_k: 1/r over dl, the distance from the speaker to Lp, floored at 5 cm. That is ABSOLUTE
+ * on purpose, and the file's gain_db is NOT applied. Calibration equalizes each box's SENSITIVITY
+ * (calib_solve_corr: level x distance, cut-only) and leaves 1/r in. So a measured gain_db is a
+ * sensitivity correction: after it every box plays alike, the ear hears g / dl, and multiplying
+ * the trim back in would count a fix as a level difference. A plan has no trims anyway. Until
+ * 2026-12-01 this weighed g * dref / dl (dref = speaker to the reference point), as if the trims
+ * equalized LEVEL there. No calibration writes that, and on an array whose speakers sit at unequal
+ * distances it overweighted the far ones (up to 4.8 dB on the default cube); on an equidistant
+ * dome the two forms give the same vector. The array sim's room (src/binaural/arraysim.c) uses
+ * this absolute form. valid_re_proxy (src/calib/valid.c) weighs g * gain_lin / dl, and that is not
+ * a contradiction: its simulator renders IDENTICAL boxes and applies the trim as a real level
+ * difference, where a rig's trim cancels a real sensitivity difference.
+ *
+ * Weighing g^2 alone scored the bus: a panner that leaks a little energy onto the speaker you stand
+ * next to looked fine, while that speaker sounds about 15 dB louder than one 3 m away (0.5 m against
+ * 3 m) and also arrives first. The level half is modeled here; the precedence half (that speaker's
+ * ~7 ms head start) is not, so these scores still flatter a leaky panner. Tracked align
+ * (bwa_set_tracked_align, off by default) would undo part of the level term within +/-6 dB; not
+ * modeled either.
+ *
+ * Every rE / Frank-spread number in the tool goes through ear_view + ear_re, so the scoreboard,
+ * the overlay, the badness map and the optimizer cost cannot drift apart. */
+struct EarView { Vector3 dir[NSPK]; float amp[NSPK]; };
+/* The engine's Layout.ref for these positions: listening_point_m when the file declares one (its y
+ * rides the ear-height slider), else the speaker CENTROID (layout.c layout_compute_ref). The trims
+ * are equalized there (bwa_calibrate warns when the mic is more than 5 cm off it), and it is where a
+ * listener with no pose stands, so it is also the fixed solve point. The tool does NOT put the
+ * centroid at ear height: an undeclared dome's centroid sits wherever its speakers average, which is
+ * why save/export suggest declaring the point. */
+static Vector3 ref_point(const Vector3* pos, int n) {
+    if (g_lp_set || n < 1) return Vector3{ g_lp_x, obs_height, g_lp_z };
+    Vector3 c = { 0, 0, 0 };
+    for (int s = 0; s < n; ++s) c = Vector3Add(c, pos[s]);
+    return Vector3Scale(c, 1.0f / (float)n);
+}
+static const Vector3* spk_pos_view(void) {     /* the edited positions as a plain array */
+    static Vector3 p[NSPK];
+    for (int s = 0; s < g_nspk; ++s) p[s] = spk[s].pos;
+    return p;
+}
+static void ear_view(const Vector3* pos, int n, Vector3 Lp, EarView* v) {
+    for (int s = 0; s < n; ++s) {
+        Vector3 d = Vector3Subtract(pos[s], Lp);
+        float dl = Vector3Length(d);
+        if (dl < 0.05f) dl = 0.05f;            /* standing inside a cabinet: cap the boost, keep it finite */
+        v->dir[s] = Vector3Scale(d, 1.0f / dl);
+        v->amp[s] = 1.0f / dl;                 /* no gain_db: a trim is a sensitivity fix (see above) */
+    }
+}
+/* the energy vector of one gain vector heard through `v`: unit direction + |rE| in [0,1]
+ * (1 = a single speaker carries it). Returns 0 when nothing reaches the ear. */
+static int ear_re(const float* g, const EarView* v, int n, Vector3* dir, float* mag) {
+    float rE[3] = { 0, 0, 0 }, esum = 0;
+    for (int s = 0; s < n; ++s) {
+        const float a = g[s] * v->amp[s];
+        const float w = a * a;
+        rE[0] += w * v->dir[s].x; rE[1] += w * v->dir[s].y; rE[2] += w * v->dir[s].z;
+        esum  += w;
+    }
+    const float rl = sqrtf(rE[0]*rE[0] + rE[1]*rE[1] + rE[2]*rE[2]);
+    if (rl < 1e-9f || esum < 1e-12f) return 0;
+    *dir = Vector3{ rE[0] / rl, rE[1] / rl, rE[2] / rl };
+    *mag = rl / esum > 1.0f ? 1.0f : rl / esum;
+    return 1;
+}
+
+/* Default image-FOCUS weight per panner. These are DEFAULTS WITH NO MEASUREMENT BEHIND THEM. They
+ * were set from a proxy-versus-measurement rank correlation on the default cube (bus-gain rE
+ * direction ranking DBAP cells, Frank spread ranking VBAP cells), and that reading did not survive
+ * a second layout: which gain-domain proxy ranks the measurement depends on the array and the
+ * listener position, not on the panner (docs/validation.md, "No gain-domain proxy ranks the
+ * measurement on every array"). The values stay because changing them would move every optimized
+ * layout for no better reason. Overridable: a starting point, nothing more. */
 static float panner_focus_default(bwa_panner p) {
     return (p == BWA_PAN_DBAP) ? 0.0f : (p == BWA_PAN_SPCAP) ? 0.5f : 1.0f;
+}
+
+/* ---- the COHERENT proxy (opt-in: --score proxy=coherent, the badness map's third metric) ----
+ *
+ * The same at-ear amplitudes as ear_view (g / dl, no gain_db, for the same reason), summed as
+ * PRESSURES with each speaker's arrival phase: dl / c plus a GEOMETRIC alignment delay that makes
+ * the arrivals equal at ref_point(), the engine's Layout.ref for these positions (the declared
+ * listening point, else the speaker centroid). That is what a calibration with the mic at the
+ * listening point writes for identical boxes. It is NOT always what save_json writes: save aligns
+ * at align_point(), the same place for a declared file and (0, ears, 0) for an undeclared one,
+ * whose centroid can sit elsewhere (cave_layout.json: y 1.5 against ears 1.4). Over the validation stimulus's 24
+ * tones, read as the active-intensity direction (calib/valid_coh.h; valid_coh_proxy in valid.c is
+ * the same kernel on a loaded Layout). In simulation it ranks bwa_validate's measured miss on every
+ * layout tried, where the energy vector does not. It models the ZM-1 INSTRUMENT (first order,
+ * 400-1200 Hz, one point, anechoic), not hearing, so it is not the default and the optimizer never
+ * uses it: optimizing an instrument model would tune the array to the mic. */
+static int score_proxy = 0;      /* 0 = energy vector at the ear (the default), 1 = coherent point model */
+static void coh_view_at(const Vector3* pos, int n, Vector3 Lp, ValidCohView* v) {
+    float  p3[NSPK * 3];
+    double dly[NSPK], freq[VALID_NTONES];
+    const Vector3 ear = ref_point(pos, n);         /* where the engine's trims are referenced */
+    float dmax = 0.0f;
+    for (int s = 0; s < n; ++s) { float d = Vector3Distance(pos[s], ear); if (d > dmax) dmax = d; }
+    for (int s = 0; s < n; ++s) {
+        p3[s*3] = pos[s].x; p3[s*3+1] = pos[s].y; p3[s*3+2] = pos[s].z;
+        /* the geometric max-distance alignment, on the engine's sample grid: the loader rounds
+         * delay_ms to whole samples at the device rate, and SR is the rate this tool opens */
+        dly[s] = floor((double)(dmax - Vector3Distance(pos[s], ear)) / (double)speed_of_sound * (double)SR + 0.5) / (double)SR;
+    }
+    for (int k = 0; k < VALID_NTONES; ++k) freq[k] = valid_tone_hz(k);
+    const float lp[3] = { Lp.x, Lp.y, Lp.z };
+    valid_coh_view(p3, dly, (uint32_t)n, lp, freq, VALID_NTONES, (double)speed_of_sound, v);
+}
+/* the coherent image direction of one gain vector; 0 when nothing reaches the listener */
+static int coh_dir(const ValidCohView* v, const float* g, Vector3* dir) {
+    double d[3];
+    if (!valid_coh_eval(v, g, d, NULL)) return 0;   /* the bus gains as they are: no gain_db */
+    *dir = Vector3{ (float)d[0], (float)d[1], (float)d[2] };
+    return 1;
+}
+
+/* ---- scoring-only panner variants (--score dbap_dir= / hybrid): model A/Bs, not engine renders ----
+ *
+ * dbap_dir is DBAP's direction exponent p: ((1 + cos)/2)^p toward the source's bearing from the
+ * listener (dbap_gains_dir). The engine's default is p = 1, the first-order cardioid, which gives a
+ * speaker 90 degrees off the bearing half the on-axis weight (a quarter of the power) and leaks
+ * onto speakers BEHIND a near-wall listener: the
+ * by-ear failure of 2026-11-30. p = 1 routes through the engine's own batch solve, so the default
+ * score is unchanged; any other p solves through the same dbap.c compiled into the tool.
+ *
+ * The HYBRID answers "SPCAP inside, DBAP beyond the speakers, in one session". Inside-ness is a
+ * property of the SOURCE alone, never of the listener, so a still source never changes panner as
+ * you walk: s = |src - R| / shell(u), where R is the layout's reference point (ref_point), u the
+ * direction from R to the source, and shell(u) the distance from R to the speakers' convex hull
+ * along u. s < 1 is inside the hull. Across s in [1 - band, 1 + band] the two panners' unit-power
+ * gain vectors crossfade (smoothstep, amplitude) and the blend is renormalized to unit power, so a
+ * source crossing the shell glides instead of jumping. */
+static float dbap_dir = 1.0f;                    /* DBAP direction exponent: the score's, and the preview's
+                                                  * through bwa_set_dbap_direction_exponent (1 = the default) */
+#define PAN_HYBRID ((bwa_panner)3)               /* score_panner's sentinel for the hybrid */
+static bwa_panner hyb_in = BWA_PAN_SPCAP;        /* the panner inside the hull (outside: DBAP at dbap_dir) */
+static float hyb_band = 0.15f;                   /* crossfade half-width, as a fraction of the shell distance */
+/* What score_panner leaves behind besides mean/worst, when score_extras is on (the --score CLI; the
+ * optimizer's hot loop skips it): the reversal count, cells whose WEIGHTED error exceeds 90 deg (the
+ * image on the wrong side of the head, far worse to the ear than its share of the mean says), the
+ * same count on the plain geodesic angle, and the NEAR-WALL subset, the by-ear failure case:
+ *   listener: the quarter of the roam positions closest to the speakers' hull (inside distance to the
+ *             nearest face; nearest speaker if the hull is degenerate), so it means "near the array"
+ *             on any layout rather than a fixed offset from center;
+ *   source:   within 60 deg of straight across, that is of the inward normal of that nearest face
+ *             (or of the direction away from that nearest speaker), seen from the listener.
+ * The rE error cannot see that case fail, because what fails it is PRECEDENCE: the near wall's
+ * speakers arrive first, and a lead within about 10 dB of the lag can still capture the image. So
+ * the subset also reports the at-ear energy from speakers BEHIND the listener relative to the source
+ * (more than 90 deg off its bearing) as a fraction of the total: a precedence-risk proxy, averaged
+ * LINEARLY over the subset and then put in dB, plus the worst cell. */
+static int   score_extras;
+static int   score_nrev, score_nrev_geo, score_cnt, score_nw_rev, score_nw_cnt;
+static float score_nw_mean, score_nw_worst, score_nw_rear_db, score_nw_rear_db_max;
+static char  score_nw_def[96];                   /* how the subset was found, for the printout */
+
+/* the engine's layout_default tuning (rolloff_r 0.5, inverse distance attenuation from 1 m, -40 dB
+ * floor), which is what bwa_panner_gains_batch solves with; logic/dbap_dir pins the match bit for bit */
+static void dbap_dir_batch(const float* pos, int n, const float lis[3], const float* srcs, int ns,
+                           float p, float* out) {
+    static Layout* L = NULL;                     /* never a stack local (layout.h) */
+    if (!L) L = (Layout*)calloc(1, sizeof *L);
+    if (!L) { memset(out, 0, sizeof(float) * (size_t)ns * (size_t)n); return; }
+    L->count = (uint32_t)n;
+    for (int s = 0; s < n; ++s) {
+        L->speakers[s].pos[0] = pos[s*3]; L->speakers[s].pos[1] = pos[s*3+1]; L->speakers[s].pos[2] = pos[s*3+2];
+        L->speakers[s].gain_lin = 1.0f;
+    }
+    L->rolloff_r = 0.5f; L->atten_ref_m = 1.0f; L->atten_rolloff = 1.0f; L->atten_min_lin = (float)pow(10.0, -2.0);
+    for (int j = 0; j < ns; ++j) dbap_gains_dir(&srcs[j*3], lis, L, 1.0f, p, &out[(size_t)j * n]);
+}
+
+/* The speakers' convex hull as outward half-spaces n.x <= d, built by brute force over speaker
+ * triples (O(n^4), <= 64 speakers) and CACHED on the positions, so a score pays for it once. A
+ * COPLANAR set (a horizontal ring) encloses no volume, so its hull is the PRISM over its polygon:
+ * side planes through each polygon edge with normals in that plane. Inside then means "within the
+ * ring" as seen from above, and a direction straight out of the plane never leaves it. ok = 0 only
+ * for a colinear set. */
+#define HULL_MAXF 512
+struct Hull { int nf, ok, flat; Vector3 n[HULL_MAXF]; float d[HULL_MAXF]; };
+static void hull_add(Hull* h, Vector3 n, float d) {
+    for (int f = 0; f < h->nf; ++f)                         /* coplanar triples repeat a face */
+        if (Vector3DotProduct(n, h->n[f]) > 0.99999f && fabsf(d - h->d[f]) < 1e-4f) return;
+    if (h->nf < HULL_MAXF) { h->n[h->nf] = n; h->d[h->nf] = d; ++h->nf; }
+}
+static const Hull* hull_of(const Vector3* pos, int n) {
+    static Hull h; static Vector3 last[NSPK]; static int lastn = -1;
+    if (n == lastn && memcmp(last, pos, sizeof(Vector3) * (size_t)n) == 0) return &h;
+    memcpy(last, pos, sizeof(Vector3) * (size_t)n); lastn = n;
+    h.nf = 0; h.ok = 0; h.flat = 0;
+    int have_plane = 0; Vector3 pn = { 0, 1, 0 };
+    for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) for (int k = j + 1; k < n; ++k) {
+        Vector3 nn = Vector3CrossProduct(Vector3Subtract(pos[j], pos[i]), Vector3Subtract(pos[k], pos[i]));
+        float nl = Vector3Length(nn);
+        if (nl < 1e-6f) continue;                           /* colinear */
+        nn = Vector3Scale(nn, 1.0f / nl);
+        if (!have_plane) { have_plane = 1; pn = nn; }
+        float d = Vector3DotProduct(nn, pos[i]);
+        int above = 0, below = 0;
+        for (int m = 0; m < n; ++m) {
+            float t = Vector3DotProduct(nn, pos[m]) - d;
+            if (t > 1e-4f) ++above; else if (t < -1e-4f) ++below;
+        }
+        if (above && below) continue;                       /* not a supporting plane */
+        if (!above && !below) continue;                     /* every speaker on it: no volume this way */
+        if (above) { nn = Vector3Negate(nn); d = -d; }      /* outward */
+        hull_add(&h, nn, d);
+    }
+    if (h.nf == 0 && have_plane) {                          /* coplanar: the prism over the polygon */
+        h.flat = 1;
+        for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) {
+            Vector3 m = Vector3CrossProduct(Vector3Subtract(pos[j], pos[i]), pn);
+            float ml = Vector3Length(m);
+            if (ml < 1e-6f) continue;
+            m = Vector3Scale(m, 1.0f / ml);
+            float d = Vector3DotProduct(m, pos[i]);
+            int above = 0, below = 0;
+            for (int q = 0; q < n; ++q) {
+                float t = Vector3DotProduct(m, pos[q]) - d;
+                if (t > 1e-4f) ++above; else if (t < -1e-4f) ++below;
+            }
+            if (above && below) continue;
+            if (above) { m = Vector3Negate(m); d = -d; }
+            hull_add(&h, m, d);
+        }
+    }
+    h.ok = h.nf >= 3;
+    return &h;
+}
+/* signed distance from P inward to the nearest face (negative = outside); *fn = that face's normal */
+static float hull_depth(const Hull* h, Vector3 P, Vector3* fn) {
+    float best = 1e30f;
+    for (int f = 0; f < h->nf; ++f) {
+        float t = h->d[f] - Vector3DotProduct(h->n[f], P);
+        if (t < best) { best = t; if (fn) *fn = h->n[f]; }
+    }
+    return best;
+}
+/* distance from R (inside) to the hull along unit u; 1e30 when u never leaves (a prism's axis) */
+static float hull_exit(const Hull* h, Vector3 R, Vector3 u) {
+    float best = 1e30f;
+    for (int f = 0; f < h->nf; ++f) {
+        float c = Vector3DotProduct(h->n[f], u);
+        if (c > 1e-6f) { float t = (h->d[f] - Vector3DotProduct(h->n[f], R)) / c; if (t < best) best = t; }
+    }
+    return best;
+}
+static void warn_once(int* flag, const char* msg) {
+    if (*flag) return;
+    *flag = 1; fprintf(stderr, "%s\n", msg);
+}
+
+/* The point the hybrid measures inside-ness from: the reference point when it is inside the hull,
+ * else the speakers' centroid (always inside a non-degenerate hull). Returns 0 when no hull exists,
+ * so the caller can say so instead of quietly scoring every source as outside. */
+static int hybrid_origin(const Hull* h, const Vector3* pos, int n, Vector3 ref, Vector3* R) {
+    static int warned_degen, warned_ref, warned_flat;
+    if (!h->ok) {
+        warn_once(&warned_degen, "score: hybrid: the speakers are colinear, so they bound no region; "
+                                 "every source counts as OUTSIDE (the DBAP side)");
+        return 0;
+    }
+    if (h->flat) warn_once(&warned_flat, "score: hybrid: the speakers are coplanar; inside = within their "
+                                         "polygon seen along its normal (the prism over the ring)");
+    if (hull_depth(h, ref, NULL) >= -1e-4f) { *R = ref; return 1; }
+    Vector3 c = { 0, 0, 0 };
+    for (int s = 0; s < n; ++s) c = Vector3Add(c, pos[s]);
+    *R = Vector3Scale(c, 1.0f / (float)n);
+    warn_once(&warned_ref, "score: hybrid: the reference point is outside the speakers' hull; "
+                           "measuring inside-ness from the speaker centroid instead");
+    return 1;
+}
+
+/* weight of the OUTSIDE panner for one source: 0 well inside the hull, 1 well beyond it */
+static float hybrid_out_weight(const Hull* h, Vector3 R, Vector3 src) {
+    Vector3 d = Vector3Subtract(src, R);
+    float dist = Vector3Length(d);
+    if (dist < 1e-6f) return 0.0f;
+    float shell = hull_exit(h, R, Vector3Scale(d, 1.0f / dist));
+    if (shell >= 1e29f) return 0.0f;                        /* never leaves: inside by definition */
+    float b = hyb_band > 1e-3f ? hyb_band : 1e-3f;
+    float x = (dist / shell - (1.0f - b)) / (2.0f * b);
+    x = x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
+    return x * x * (3.0f - 2.0f * x);
+}
+
+static void unit_power(float* g, int n) {
+    double e = 0; for (int s = 0; s < n; ++s) e += (double)g[s] * g[s];
+    float k = e > 1e-30 ? (float)(1.0 / sqrt(e)) : 0.0f;
+    for (int s = 0; s < n; ++s) g[s] *= k;
+}
+
+/* the score's gain solve: the engine's own batch for every stock panner, dbap_dir_batch for a
+ * sharpened DBAP, and the hybrid's blend (wout[] = hybrid_out_weight per source, precomputed) */
+static void score_gains(bwa_panner panner, const float* pos, int n, const float lis[3],
+                        const float* srcs, int ns, const float* wout, float* gains) {
+    if (panner == PAN_HYBRID) {
+        static float gin[NCOV * NSPK];
+        bwa_panner_gains_batch(hyb_in, pos, (uint32_t)n, lis, srcs, (uint32_t)ns, pv_focus, pv_density, gin);
+        if (dbap_dir == 1.0f) bwa_panner_gains_batch(BWA_PAN_DBAP, pos, (uint32_t)n, lis, srcs, (uint32_t)ns, 0, 0, gains);
+        else dbap_dir_batch(pos, n, lis, srcs, ns, dbap_dir, gains);
+        for (int j = 0; j < ns; ++j) {
+            float* go = &gains[(size_t)j * n]; float* gi = &gin[(size_t)j * n];
+            unit_power(go, n); unit_power(gi, n);
+            for (int s = 0; s < n; ++s) go[s] = (1.0f - wout[j]) * gi[s] + wout[j] * go[s];
+            unit_power(go, n);
+        }
+        return;
+    }
+    if (panner == BWA_PAN_DBAP && dbap_dir != 1.0f) { dbap_dir_batch(pos, n, lis, srcs, ns, dbap_dir, gains); return; }
+    bwa_panner_gains_batch(panner, pos, (uint32_t)n, lis, srcs, (uint32_t)ns, pv_focus, pv_density, gains);
 }
 
 /* mean + worst rE localization error (deg) over the shell, evaluated across the WHOLE listener grid
@@ -776,7 +1119,8 @@ static void score_panner(bwa_panner panner, int stride, int tracked,
     for (int i = 0; i < g_nspk; ++i) { pos[i*3] = spk[i].pos.x; pos[i*3+1] = spk[i].pos.y; pos[i*3+2] = spk[i].pos.z; }
     if (stride < 1) stride = 1;                     /* >1 subsamples the direction shell (coarse, for the optimizer) */
 
-    Vector3 S = { 0.0f, obs_height, 0.0f };         /* the sweet spot: where a fixed install solves */
+    const Vector3 S = ref_point(spk_pos_view(), g_nspk);  /* where a fixed install solves: the engine's ref */
+    const Vector3 C = { 0.0f, obs_height, 0.0f };   /* the listener grid's center: sources ring it */
     /* cov_dir is unit, so |y| = sin(elevation): the band keeps directions near the ear plane */
     float band_sin = (shell_band_deg > 0.0f) ? sinf(shell_band_deg * DEG2RAD) : 2.0f;
     float azi_rad  = shell_azi_deg * DEG2RAD;       /* wedge about +z (room forward); 0 = all azimuths */
@@ -784,40 +1128,105 @@ static void score_panner(bwa_panner panner, int stride, int tracked,
     for (int i = 0; i < NCOV; i += stride) {
         if (fabsf(cov_dir[i].y) > band_sin) continue;
         if (azi_rad > 0.0f && fabsf(atan2f(cov_dir[i].x, cov_dir[i].z)) > azi_rad) continue;
-        srcs[ns*3]   = S.x + COV_R * cov_dir[i].x;
-        srcs[ns*3+1] = S.y + COV_R * cov_dir[i].y;
-        srcs[ns*3+2] = S.z + COV_R * cov_dir[i].z;
+        srcs[ns*3]   = C.x + score_src_r * cov_dir[i].x;
+        srcs[ns*3+1] = C.y + score_src_r * cov_dir[i].y;
+        srcs[ns*3+2] = C.z + score_src_r * cov_dir[i].z;
         ++ns;
     }
-    double sumerr = 0, sumspread = 0; float worst = 0; int cnt = 0;
-    for (int l = 0; l < (score_fixed_obs ? 1 : 27); ++l) {     /* [0] is the sweet spot */
+    static float wout[NCOV];                        /* the hybrid's per-source outside weight */
+    const Hull* hull = (panner == PAN_HYBRID || score_extras) ? hull_of(spk_pos_view(), g_nspk) : NULL;
+    if (panner == PAN_HYBRID) {
+        Vector3 R;
+        const int have = hybrid_origin(hull, spk_pos_view(), g_nspk, S, &R);
+        for (int j = 0; j < ns; ++j)
+            wout[j] = have ? hybrid_out_weight(hull, R, Vector3{ srcs[j*3], srcs[j*3+1], srcs[j*3+2] }) : 1.0f;
+    }
+    const int nlis = score_fixed_obs ? 1 : 27;
+    /* the near-wall listeners: the quarter of the roam positions nearest the array, with the inward
+     * direction from that nearest wall (the source must sit within 60 deg of it) */
+    int nw_is[27] = { 0 }; Vector3 nw_in[27];
+    if (score_extras) {
+        /* rank by depth inside the hull, then by distance to the nearest speaker: a box array ties every
+         * listener 1 m off center at one depth, and the tie-break puts the corners (two walls, a
+         * speaker column close by) first rather than whichever wall the grid enumerates first */
+        float depth[27], nearest[27];
+        for (int l = 0; l < nlis; ++l) {
+            Vector3 Lp = cov_lis[l]; Lp.y += obs_height;
+            float best = 1e30f; Vector3 bp = Lp;
+            for (int s = 0; s < g_nspk; ++s) { float dd = Vector3Distance(spk[s].pos, Lp); if (dd < best) { best = dd; bp = spk[s].pos; } }
+            nearest[l] = best;
+            Vector3 fn = { 0, 0, 1 };
+            if (hull->ok) { depth[l] = hull_depth(hull, Lp, &fn); nw_in[l] = Vector3Negate(fn); }
+            else { depth[l] = best; nw_in[l] = Vector3Normalize(Vector3Subtract(Lp, bp)); }   /* degenerate */
+        }
+        auto closer = [&](int a, int b) {
+            if (fabsf(depth[a] - depth[b]) > 1e-3f) return depth[a] < depth[b];
+            return nearest[a] < nearest[b] - 1e-3f;
+        };
+        const int want = (nlis + 3) / 4;
+        int picked = 0, last = -1;
+        for (int k = 0; k < want; ++k) {                 /* the `want` nearest the array */
+            int bi = -1;
+            for (int l = 0; l < nlis; ++l) if (!nw_is[l] && (bi < 0 || closer(l, bi))) bi = l;
+            if (bi >= 0) { nw_is[bi] = 1; ++picked; last = bi; }
+        }
+        for (int l = 0; l < nlis && last >= 0; ++l)      /* ...plus any exact tie with the last, so */
+            if (!nw_is[l] && !closer(last, l)) { nw_is[l] = 1; ++picked; }   /* symmetry picks no favorite */
+        snprintf(score_nw_def, sizeof score_nw_def, "near-wall = %d of %d listeners nearest the %s, source within 60 deg of across",
+                 picked, nlis, hull->ok ? (hull->flat ? "ring's prism" : "hull") : "nearest speaker");
+    }
+    double sumerr = 0, sumspread = 0, sumnw = 0, sumrear = 0; float worst = 0, nwworst = 0, rearmax = 0.0f;
+    int cnt = 0, nrev = 0, nrevg = 0, nwcnt = 0, nwrev = 0;
+    static EarView ev_l;
+    static ValidCohView cv_l;                           /* about 26 KB; filled only under proxy=coherent */
+    for (int l = 0; l < nlis; ++l) {                    /* [0] is the sweet spot */
         Vector3 Lp = cov_lis[l]; Lp.y += obs_height;    /* the listener's EARS are at obs_height, not the floor */
         /* the SOLVE position; the listener stays Lp, and the two differ whenever tracked == 0 */
         float solvef[3] = { tracked ? Lp.x : S.x, tracked ? Lp.y : S.y, tracked ? Lp.z : S.z };
-        bwa_panner_gains_batch(panner, pos, (uint32_t)g_nspk, solvef, srcs, ns, pv_focus, pv_density, gains);
+        score_gains(panner, pos, g_nspk, solvef, srcs, ns, wout, gains);
+        ear_view(spk_pos_view(), g_nspk, Lp, &ev_l);
+        if (score_proxy) coh_view_at(spk_pos_view(), g_nspk, Lp, &cv_l);
         for (int j = 0; j < ns; ++j) {
-            float* g = &gains[j * g_nspk];
-            float rE[3] = { 0, 0, 0 }, esum = 0;
-            for (int s = 0; s < g_nspk; ++s) {      /* energy-weighted speaker-direction vector (rE) */
-                float w = g[s] * g[s];
-                Vector3 sd = Vector3Normalize(Vector3Subtract(spk[s].pos, Lp));
-                rE[0] += w * sd.x; rE[1] += w * sd.y; rE[2] += w * sd.z;
-                esum  += w;
-            }
-            float rl = sqrtf(rE[0]*rE[0] + rE[1]*rE[1] + rE[2]*rE[2]);
-            if (rl < 1e-9f || esum < 1e-12f) continue;
-            Vector3 ev = { rE[0]/rl, rE[1]/rl, rE[2]/rl };
             /* the direction the source ACTUALLY subtends from this listener — not the shell
              * direction, which is only the same thing at the sweet spot */
             Vector3 tgt = Vector3Normalize(Vector3Subtract(
                 Vector3{ srcs[j*3], srcs[j*3+1], srcs[j*3+2] }, Lp));
-            float err = loc_err_deg(tgt, ev);          /* perceptually weighted (azimuth >> elevation) */
-            float re_mag = rl / esum;                  /* |rE| in [0,1]: 1 = a single speaker carries it */
-            if (re_mag > 1.f) re_mag = 1.f;
+            Vector3 ev; float re_mag, err, geo;
+            if (!ear_re(&gains[j * g_nspk], &ev_l, g_nspk, &ev, &re_mag)) {
+                /* nothing reaches the ear (an all-zero solve): a silent source is the worst miss,
+                 * not a cell to skip, or a panner that drops sources would score better for it */
+                err = geo = 180.0f; re_mag = 0.0f;
+            } else if (score_proxy && !coh_dir(&cv_l, &gains[j * g_nspk], &ev)) {
+                /* proxy=coherent swaps the DIRECTION only. Energy arrives but the pressures cancel
+                 * to no direction: the worst miss too (compute_badness counts it the same way),
+                 * and the spread stays the energy vector's, so re_mag is kept */
+                err = geo = 180.0f;
+            } else {
+                err = loc_err_deg(tgt, ev);            /* perceptually weighted (azimuth >> elevation) */
+                float c = Vector3DotProduct(tgt, ev); c = c > 1.f ? 1.f : c < -1.f ? -1.f : c;
+                geo = acosf(c) * 57.2958f;
+            }
             sumspread += 186.4 * (1.0 - re_mag) + 10.7;   /* Frank 2013 perceived-spread model */
             sumerr += err; if (err > worst) worst = err; ++cnt;
+            if (err > 90.0f) ++nrev;
+            if (geo > 90.0f) ++nrevg;
+            if (score_extras && nw_is[l] && Vector3DotProduct(tgt, nw_in[l]) > 0.5f) {   /* within 60 deg of across */
+                sumnw += err; if (err > nwworst) nwworst = err; ++nwcnt; if (err > 90.0f) ++nwrev;
+                double eb = 0, et = 0;
+                for (int s = 0; s < g_nspk; ++s) {
+                    const double a = (double)gains[j * g_nspk + s] * ev_l.amp[s];
+                    et += a * a;
+                    if (Vector3DotProduct(ev_l.dir[s], tgt) < 0.0f) eb += a * a;
+                }
+                const float ratio = et > 0.0 ? (float)(eb / et) : 1.0f;   /* silence: pessimal */
+                sumrear += ratio; if (ratio > rearmax) rearmax = ratio;
+            }
         }
     }
+    score_nrev = nrev; score_nrev_geo = nrevg; score_cnt = cnt; score_nw_rev = nwrev; score_nw_cnt = nwcnt;
+    score_nw_mean = nwcnt ? (float)(sumnw / nwcnt) : 0.0f; score_nw_worst = nwworst;
+    score_nw_rear_db = (float)(10.0 * log10((nwcnt ? sumrear / nwcnt : 0.0) + 1e-12));
+    score_nw_rear_db_max = (float)(10.0 * log10((double)rearmax + 1e-12));
     /* an EMPTY evaluation (a band/azi shell so narrow the stride skips every direction, or a layout
      * with no energy anywhere) must read as PESSIMAL, not perfect — a 0 here would send the
      * optimizer hunting for shells it cannot see */
@@ -865,7 +1274,9 @@ static int bed_file_positions(const char* path, Vector3* out, int n) {
  * is no tracked variant. Content is plane waves at infinity: the target direction is the WORLD
  * direction from every listener, not a positioned source. A layout that scores well here is a good
  * quadrature of the sphere - a property the point-source panners cannot see (they want coverage/
- * triangulation; a bed wants uniformity). Shares the condition shell (band/azi) and observer model. */
+ * triangulation; a bed wants uniformity). Shares the condition shell (band/azi) and observer model.
+ * A bed reaches the ear through the same room as a point source, so its rE and rV weigh each
+ * speaker by its at-the-ear amplitude too (ear_view). */
 static void score_bed(int stride, float* mean_deg, float* worst_deg, float* spread_deg) {
     static float gains[NCOV * NSPK], gains_lf[NCOV * NSPK], dirs[NCOV * 3];
     float pos[NSPK * 3];
@@ -918,29 +1329,22 @@ static void score_bed(int stride, float* mean_deg, float* worst_deg, float* spre
     }
     double sumerr = 0, sumspread = 0; float worst = 0; int cnt = 0;
     double rv_sum = 0, ang_sum = 0; float rv_min = 1e9f, ang_worst = 0; int rv_cnt = 0;
+    static EarView view;
     for (int l = 0; l < (score_fixed_obs ? 1 : 27); ++l) {
         Vector3 Lp = cov_lis[l]; Lp.y += obs_height;
-        Vector3 sdir[NSPK];
-        for (int s = 0; s < g_nspk; ++s) sdir[s] = Vector3Normalize(Vector3Subtract(gpos[s], Lp));
+        ear_view(gpos, g_nspk, Lp, &view);
         for (int j = 0; j < nd; ++j) {
-            float* g = &gains[j * g_nspk];
             const float* gl = &glf[j * g_nspk];
-            float rE[3] = { 0, 0, 0 }, esum = 0, rV[3] = { 0, 0, 0 }, psum = 0;
+            Vector3 ev; float re_mag;
+            if (!ear_re(&gains[j * g_nspk], &view, g_nspk, &ev, &re_mag)) continue;
+            float rV[3] = { 0, 0, 0 }, psum = 0;
             for (int s = 0; s < g_nspk; ++s) {
-                float w2 = g[s] * g[s];
-                const Vector3 sd = sdir[s];
-                rE[0] += w2 * sd.x; rE[1] += w2 * sd.y; rE[2] += w2 * sd.z;
-                esum  += w2;
-                rV[0] += gl[s] * sd.x; rV[1] += gl[s] * sd.y; rV[2] += gl[s] * sd.z;   /* amplitude, signed */
-                psum  += gl[s];
+                const float a = gl[s] * view.amp[s];   /* amplitude at the ear, signed */
+                rV[0] += a * view.dir[s].x; rV[1] += a * view.dir[s].y; rV[2] += a * view.dir[s].z;
+                psum  += a;
             }
-            float rl = sqrtf(rE[0]*rE[0] + rE[1]*rE[1] + rE[2]*rE[2]);
-            if (rl < 1e-9f || esum < 1e-12f) continue;
-            Vector3 ev  = { rE[0]/rl, rE[1]/rl, rE[2]/rl };
             Vector3 tgt = { dirs[j*3], dirs[j*3+1], dirs[j*3+2] };   /* infinity: the same from everywhere */
             float err = loc_err_deg(tgt, ev);
-            float re_mag = rl / esum;
-            if (re_mag > 1.f) re_mag = 1.f;
             sumspread += 186.4 * (1.0 - re_mag) + 10.7;
             sumerr += err; if (err > worst) worst = err; ++cnt;
             if (fabsf(psum) > 1e-9f) {                  /* rV needs a pressure to normalize by */
@@ -979,40 +1383,38 @@ static void score_bed(int stride, float* mean_deg, float* worst_deg, float* spre
 }
 
 /* fill cov_err[] with the selected panner's per-direction rE error (deg), averaged over the observer
- * model score_panner uses (DBAP: the moving grid when coverage_moving; SPCAP/VBAP: the fixed center).
- * Same real solve as the X-score — this is its per-direction breakdown, for the overlay. */
+ * model (the moving grid when coverage_moving, else the center) and solved where score_panner
+ * solves it (panner_tracked). Same real solve and the same at-the-ear weighting as the X-score:
+ * this is its per-direction breakdown, for the overlay. */
+static int cov_err_tracked = -1;
 static void compute_cov_err(bwa_panner panner) {
     static float gains[NCOV * NSPK], srcs[NCOV * 3];
+    static EarView view;
     float pos[NSPK * 3];
     for (int i = 0; i < g_nspk; ++i) { pos[i*3]=spk[i].pos.x; pos[i*3+1]=spk[i].pos.y; pos[i*3+2]=spk[i].pos.z; }
-    int NL = (panner == BWA_PAN_DBAP && coverage_moving) ? 27 : 1;
+    const int NL = coverage_moving ? 27 : 1;
+    const int tracked = panner_tracked(panner);
+    const Vector3 S = ref_point(spk_pos_view(), g_nspk);   /* the fixed solve point, as score_panner */
     for (int i = 0; i < NCOV; ++i) cov_err[i] = 0.0f;
     for (int l = 0; l < NL; ++l) {
         Vector3 Lp = cov_lis[l]; Lp.y += obs_height;    /* ears at obs_height */
-        float lisf[3] = { Lp.x, Lp.y, Lp.z };
-        for (int i = 0; i < NCOV; ++i) {
+        float solvef[3] = { tracked ? Lp.x : S.x, tracked ? Lp.y : S.y, tracked ? Lp.z : S.z };
+        for (int i = 0; i < NCOV; ++i) {                 /* each direction FROM this listener */
             srcs[i*3]=Lp.x+COV_R*cov_dir[i].x; srcs[i*3+1]=Lp.y+COV_R*cov_dir[i].y; srcs[i*3+2]=Lp.z+COV_R*cov_dir[i].z;
         }
-        bwa_panner_gains_batch(panner, pos, (uint32_t)g_nspk, lisf, srcs, NCOV, pv_focus, pv_density, gains);
+        bwa_panner_gains_batch(panner, pos, (uint32_t)g_nspk, solvef, srcs, NCOV, pv_focus, pv_density, gains);
+        ear_view(spk_pos_view(), g_nspk, Lp, &view);
         for (int i = 0; i < NCOV; ++i) {
-            float* g = &gains[i * g_nspk];
-            float rE[3] = { 0, 0, 0 };
-            for (int s = 0; s < g_nspk; ++s) {
-                float w = g[s] * g[s];
-                Vector3 sd = Vector3Normalize(Vector3Subtract(spk[s].pos, Lp));
-                rE[0] += w*sd.x; rE[1] += w*sd.y; rE[2] += w*sd.z;
-            }
-            float rl = sqrtf(rE[0]*rE[0] + rE[1]*rE[1] + rE[2]*rE[2]);
+            Vector3 ev; float mag;
             float err = 90.0f;                           /* no energy vector -> count as fully wrong */
-            if (rl >= 1e-9f) {
-                Vector3 ev = { rE[0]/rl, rE[1]/rl, rE[2]/rl };
+            if (ear_re(&gains[i * g_nspk], &view, g_nspk, &ev, &mag))
                 err = loc_err_deg(cov_dir[i], ev);       /* perceptually weighted (azimuth >> elevation) */
-            }
             cov_err[i] += err;
         }
     }
     for (int i = 0; i < NCOV; ++i) cov_err[i] /= (float)NL;
     cov_err_valid = 1; cov_err_stale = 0; cov_err_panner = panner; cov_err_moving = coverage_moving; cov_err_frame = cov_frame;
+    cov_err_tracked = tracked;
 }
 
 /* ---- volumetric BADNESS MAP: where in the ROOM does this layout work? ----
@@ -1024,14 +1426,16 @@ static void compute_cov_err(bwa_panner panner) {
  * up, so the shape of the usable volume is the thing you see.
  *
  * It is worth toggling `tracked` while looking at it: a fixed solve draws a bright island around the
- * sweet spot decaying outward, a tracked one stays flat. That contrast is the whole DBAP-vs-SPCAP
- * argument in one picture, and no table makes it as obvious.
+ * sweet spot decaying outward, a tracked one stays flat. That contrast is the whole case for
+ * tracking in one picture, and no table makes it as obvious. Every panner tracks in the engine, so
+ * the fixed picture is what an install with no tracker would get.
  *
- * The metric follows the panner for the reason panner_focus_default explains — direction error is
- * what predicts the acoustic measurement for DBAP, spread is what predicts it for VBAP. Rendering
- * the wrong one would draw a confident, misleading map. The acoustic measurement itself (an FFT per
- * point, via bwa_validate) is far too slow to paint interactively; this is the cheap proxy it
- * vouched for. */
+ * The metric follows the panner by default (direction error for DBAP, spread for the other two).
+ * That default has no measurement behind it, like panner_focus_default: neither energy-vector
+ * metric ranks the acoustic measurement on every array (docs/validation.md). The third metric is
+ * the coherent point model, which does track the simulated ZM-1 and models that instrument, not a
+ * listener. The acoustic measurement itself (an FFT per point, via bwa_validate) is far too slow
+ * to paint interactively. */
 #define BAD_NX     9
 #define BAD_NY     5
 #define BAD_NZ     9
@@ -1040,22 +1444,26 @@ static void compute_cov_err(bwa_panner panner) {
 #define BAD_HALF   1.5f                    /* working volume half-extent in x/z (m) */
 #define BAD_VHALF  0.5f                    /* ...and in HEIGHT: seated to tall about the ear plane */
 static int     bad_on, bad_valid, bad_stale, bad_panner = -1, bad_tracked = -1;
-static int     bad_metric;                 /* 0 = rE direction error, 1 = Frank spread */
+static int     bad_metric;                 /* 0 = rE direction error, 1 = Frank spread, 2 = coherent direction error */
 static Vector3 bad_pos[NBAD];
 static float   bad_val[NBAD];
 static float   bad_lo, bad_hi, bad_mean;
 
 static void compute_badness(bwa_panner panner, int tracked) {
     static float gains[NCOV * NSPK], srcs[NCOV * 3];
+    static EarView view;
+    static ValidCohView cview;
+    const Vector3* P = spk_pos_view();
     float pos[NSPK * 3];
     for (int i = 0; i < g_nspk; ++i) { pos[i*3]=spk[i].pos.x; pos[i*3+1]=spk[i].pos.y; pos[i*3+2]=spk[i].pos.z; }
 
-    Vector3 S = { 0.0f, obs_height, 0.0f };
+    const Vector3 S = ref_point(P, g_nspk);           /* the fixed solve point, as score_panner */
+    const Vector3 C = { 0.0f, obs_height, 0.0f };     /* the sources ring the working volume's center */
     int ns = 0;
     for (int i = 0; i < NCOV; i += BAD_STRIDE) {
-        srcs[ns*3]   = S.x + COV_R * cov_dir[i].x;
-        srcs[ns*3+1] = S.y + COV_R * cov_dir[i].y;
-        srcs[ns*3+2] = S.z + COV_R * cov_dir[i].z;
+        srcs[ns*3]   = C.x + COV_R * cov_dir[i].x;
+        srcs[ns*3+1] = C.y + COV_R * cov_dir[i].y;
+        srcs[ns*3+2] = C.z + COV_R * cov_dir[i].z;
         ++ns;
     }
     int w = 0;
@@ -1072,26 +1480,21 @@ static void compute_badness(bwa_panner panner, int tracked) {
                 bad_pos[w] = Lp;
                 float solvef[3] = { tracked ? Lp.x : S.x, tracked ? Lp.y : S.y, tracked ? Lp.z : S.z };
                 bwa_panner_gains_batch(panner, pos, (uint32_t)g_nspk, solvef, srcs, ns, pv_focus, pv_density, gains);
+                ear_view(P, g_nspk, Lp, &view);
+                if (bad_metric == 2) coh_view_at(P, g_nspk, Lp, &cview);
                 double acc = 0.0; int cnt = 0;
                 for (int j = 0; j < ns; ++j) {
-                    float* g = &gains[j * g_nspk];
-                    float rE[3] = { 0, 0, 0 }, esum = 0;
-                    for (int s = 0; s < g_nspk; ++s) {
-                        float ww = g[s] * g[s];
-                        Vector3 sd = Vector3Normalize(Vector3Subtract(spk[s].pos, Lp));
-                        rE[0] += ww*sd.x; rE[1] += ww*sd.y; rE[2] += ww*sd.z;
-                        esum  += ww;
+                    Vector3 ev; float m;
+                    if (!ear_re(&gains[j * g_nspk], &view, g_nspk, &ev, &m)) continue;
+                    if (bad_metric == 2 && !coh_dir(&cview, &gains[j * g_nspk], &ev)) {
+                        acc += 180.0; ++cnt;         /* energy but no direction: the worst miss, as score_panner */
+                        continue;
                     }
-                    float rl = sqrtf(rE[0]*rE[0] + rE[1]*rE[1] + rE[2]*rE[2]);
-                    if (rl < 1e-9f || esum < 1e-12f) continue;
-                    if (bad_metric == 0) {
-                        Vector3 ev  = { rE[0]/rl, rE[1]/rl, rE[2]/rl };
+                    if (bad_metric != 1) {
                         Vector3 tgt = Vector3Normalize(Vector3Subtract(
                             Vector3{ srcs[j*3], srcs[j*3+1], srcs[j*3+2] }, Lp));
                         acc += loc_err_deg(tgt, ev);
                     } else {
-                        float m = rl / esum;
-                        if (m > 1.f) m = 1.f;
                         acc += 186.4 * (1.0 - m) + 10.7;
                     }
                     ++cnt;
@@ -1386,6 +1789,7 @@ static void enter_preview(void) {      /* rebuild so the preview pans through th
     if (e) {
         bwa_set_panner(e, (bwa_panner)pv_panner);   /* rebuilt engine defaults to DBAP */
         bwa_set_spcap_focus(e, pv_focus, pv_density);   /* ...and to the derived focus */
+        bwa_set_dbap_direction_exponent(e, dbap_dir);   /* ...and to p = 1 */
         bwa_source_set_gain(e, pv_src, SRC_GAIN);
         bwa_commit(e);
     }
@@ -1668,7 +2072,8 @@ static void draw_scene(const Camera3D& cam, float* cov_worst_out, float* cov_mea
     } else if (coverage_on && !preview && cov_metric == 1) {  /* shade by the selected panner's per-dir rE error */
         /* recompute a structural change (panner/observer/first-entry) immediately so the cubes and the
          * HUD label never disagree; throttle only the layout-edit churn (which fires every frame mid-optimize) */
-        int structural = (!cov_err_valid || cov_err_panner != pv_panner || cov_err_moving != coverage_moving);
+        int structural = (!cov_err_valid || cov_err_panner != pv_panner || cov_err_moving != coverage_moving
+                          || cov_err_tracked != panner_tracked((bwa_panner)pv_panner));
         if (structural || (cov_err_stale && cov_frame - cov_err_frame >= 6))
             compute_cov_err((bwa_panner)pv_panner);
         double macc = 0.0;
@@ -1693,7 +2098,7 @@ static void draw_scene(const Camera3D& cam, float* cov_worst_out, float* cov_mea
         float span = (bad_hi > bad_lo + 1e-3f) ? (bad_hi - bad_lo) : 1.0f;
         for (int i = 0; i < NBAD; ++i) {
             float v = bad_val[i];
-            Color c = (bad_metric == 0) ? err_heat(v) : spread_heat(v);
+            Color c = (bad_metric != 1) ? err_heat(v) : spread_heat(v);
             float t = (v - bad_lo) / span;           /* fade the good regions out, light the bad ones up */
             if (t < 0.f) t = 0.f; if (t > 1.f) t = 1.f;
             c.a = (unsigned char)(20.0f + 150.0f * t * t);
@@ -1817,10 +2222,10 @@ static void draw_hud(float cov_worst, float cov_mean) {
                                panner_names[pv_panner], obs, perceptual ? " az>el" : "", cov_worst, cov_mean);
     }
     if (bad_on && bad_valid && !preview)
-        ImGui::TextColored(imcol(bad_metric ? spread_heat(bad_mean) : err_heat(bad_mean)),
+        ImGui::TextColored(imcol(bad_metric == 1 ? spread_heat(bad_mean) : err_heat(bad_mean)),
                            "badness map [%s solve]  %s:  best %.0f / mean %.0f / worst %.0f deg  over %d room points",
                            bad_tracked ? "tracked" : "fixed",
-                           bad_metric ? "Frank spread" : "rE direction error",
+                           bad_metric == 1 ? "Frank spread" : bad_metric == 2 ? "coherent direction error" : "rE direction error",
                            bad_lo, bad_mean, bad_hi, NBAD);
     if (!preview && save_flash != 0.0f)
         ImGui::TextColored(save_flash > 0 ? ImVec4(0.51f, 0.96f, 0.59f, 1) : ImVec4(0.96f, 0.51f, 0.51f, 1),
@@ -1846,7 +2251,7 @@ static void draw_panel(void) {
         ImGui::Text("source (%.2f, %.2f, %.2f)", src_pos.x, src_pos.y, src_pos.z);
         CheckboxInt("auto-orbit [SPACE]", &pv_orbit);
         bwTip("hands-free sweep: the source orbits while moving near/far and high/low");
-        if (ImGui::Combo("panner", &pv_panner, "DBAP (moving)\0SPCAP (fixed)\0VBAP (fixed)\0") && e)
+        if (ImGui::Combo("panner", &pv_panner, "DBAP\0SPCAP\0VBAP\0") && e)
             bwa_set_panner(e, (bwa_panner)pv_panner);   /* live A/B (atomic, safe while running) */
         bwTip("A/B by ear while it plays - the switch is atomic (no glitch)");
         /* SPCAP's own knobs, in the same live-A/B group as the panner (B) and the observer model (V) */
@@ -1874,6 +2279,16 @@ static void draw_panel(void) {
         }
         bwTip("send 0 for both (the ABI's revert-to-default sentinel)");
         ImGui::TextDisabled("this layout derives focus %.1f", (double)pv_focus_def);
+        ImGui::EndDisabled();
+        /* DBAP's own knob, beside SPCAP's: the ear and the score read the same p */
+        ImGui::BeginDisabled(pv_panner != BWA_PAN_DBAP);
+        if (ImGui::SliderFloat("DBAP p", &dbap_dir, 1.0f, 8.0f, dbap_dir == 1.0f ? "1 (default)" : "%.1f")) {
+            if (e) bwa_set_dbap_direction_exponent(e, dbap_dir);
+            mark_score();
+        }
+        bwTip("DBAP's direction exponent: the weight toward the source's bearing is ((1 + cos)/2)^p. "
+              "1 is the default cardioid, which leaks onto the speakers behind you; 2 or 4 narrows "
+              "the lobe. Live, and the Score board follows it. A/B 4 against SPCAP by ear.");
         ImGui::EndDisabled();
         ImGui::TextDisabled("WASD/RF move the source");
         if (ImGui::Button("Back to edit [P]", ImVec2(-1, 0))) leave_preview();
@@ -1931,7 +2346,8 @@ static void draw_panel(void) {
     if (ImGui::DragFloat3("pos", &spk[sel].pos.x, 0.01f, 0, 0, "%.3f")) mark_edit();
     bwTip("room-space meters, right-handed, +y up, origin on the floor at the working-area center (Motive); drag, or ctrl-click to type");
     if (ImGui::SliderFloat("gain", &spk[sel].gain_db, -24.0f, 12.0f, "%+.1f dB")) mark_edit();
-    bwTip("per-speaker level trim (gain_db in the file)");
+    bwTip("per-speaker level trim (gain_db in the file). The scores do not read it: a measured trim "
+          "corrects a speaker's sensitivity, so the ear hears gain / distance");
     { bool pb = spk[sel].pin != 0;
       if (ImGui::Checkbox("pin to plane", &pb)) {
           spk[sel].pin = pb;
@@ -1975,14 +2391,15 @@ static void draw_panel(void) {
     bwTip("distance attenuation: floor - a source never drops below this");
 
     ImGui::SeparatorText("Analyze / optimize");      /* rE error of the target panner; O climbs it */
-    if (ImGui::Combo("panner", &pv_panner, "DBAP (moving)\0SPCAP (fixed)\0VBAP (fixed)\0")) {
-        /* the focus weight and the map metric are not panner-independent — see panner_focus_default */
+    if (ImGui::Combo("panner", &pv_panner, "DBAP\0SPCAP\0VBAP\0")) {
+        /* per-panner defaults for the focus weight and the map metric; see panner_focus_default for
+         * how much (how little) stands behind them */
         opt_focus_wt = panner_focus_default((bwa_panner)pv_panner);
         bad_metric   = (pv_panner == BWA_PAN_DBAP) ? 0 : 1;
         mark_score();
     }
-    bwTip("the panner Score / Optimize / the rE overlay evaluate ([B] cycles). DBAP tracks a "
-          "MOVING listener; SPCAP/VBAP assume the center sweet spot");
+    bwTip("the panner Score / Optimize / the rE overlay evaluate ([B] cycles). The engine solves "
+          "all three at the tracked listener; 'solve at' below can force a fixed solve for an A/B");
     /* SPCAP's tuning, on the SCORING side of the tool: the same two globals the preview panel dials
      * by ear, passed straight into bwa_panner_gains_batch. A layout graded at the derived focus says
      * nothing about how it behaves at the focus you actually ship, so the score follows the knob. */
@@ -2002,6 +2419,14 @@ static void draw_panel(void) {
             if (opt_running) opt_cost = opt_cost_of((bwa_panner)pv_panner);   /* the cached cost was on the old lobe */
         }
         ImGui::TextDisabled("this layout derives focus %.1f", (double)pv_focus_def);
+    } else if (pv_panner == BWA_PAN_DBAP) {
+        if (ImGui::SliderFloat("DBAP p", &dbap_dir, 1.0f, 8.0f, dbap_dir == 1.0f ? "1 (default)" : "%.1f")) {
+            if (e) bwa_set_dbap_direction_exponent(e, dbap_dir);   /* keep a live preview in step */
+            mark_score();
+            if (opt_running) opt_cost = opt_cost_of((bwa_panner)pv_panner);
+        }
+        bwTip("DBAP's direction exponent the Score / Optimize / overlay solve at (dbap_dir= on the "
+              "--score line). 1 is the engine default; dial it by ear in the preview");
     }
     { int ci = opt_condition_idx;
       if (ImGui::Combo("condition", &ci, "3d (full sphere)\0horizontal (plane band)\0visual (front wedge)\0"))
@@ -2122,22 +2547,24 @@ static void draw_panel(void) {
     CheckboxInt("moving [V]", &coverage_moving);
     bwTip("observer model: average over a grid of listener positions across the working volume "
           "(this installation's case) instead of the center sweet spot");
-    if (ImGui::Combo("solve at", &track_mode, "auto (per panner)\0tracked listener\0fixed sweet spot\0"))
+    if (ImGui::Combo("solve at", &track_mode, "auto (tracked, as the engine)\0tracked listener\0fixed sweet spot\0"))
         mark_score();
-    bwTip("where the panner SOLVES, as opposed to where you listen from. A fixed install solves once "
-          "at the sweet spot and never corrects for you walking away; a tracked one re-solves at your "
-          "position every block. Scoring only at the sweet spot cannot see that difference at all - "
-          "auto gives each panner its real behavior, and forcing a mode A/Bs the contrast");
+    bwTip("where the panner SOLVES, as opposed to where you listen from. The engine re-solves every "
+          "panner at your tracked position every block, so auto scores that. 'fixed sweet spot' solves "
+          "once at the center and never corrects for you walking away: an install with no tracker. "
+          "Scoring only at the sweet spot cannot see that difference at all");
 
     CheckboxInt("badness map [M]", &bad_on);
     bwTip("where in the ROOM does this layout work, rather than which directions work from the "
           "center: a grid of LISTENER positions through the working volume, each scored over a "
           "spread of directions. Good regions fade out, bad ones light up. Toggle 'solve at' while "
           "watching - a fixed solve draws an island around the sweet spot, a tracked one stays flat");
-    if (bad_on && ImGui::Combo("map metric", &bad_metric, "rE direction error\0Frank spread\0")) bad_stale = 1;
-    if (bad_on) bwTip("which proxy to paint. They are not interchangeable: against the acoustic "
-                      "measurement (bwa_validate) direction error ranks DBAP well and VBAP barely, "
-                      "where spread is the strong predictor - so this follows the panner by default");
+    if (bad_on && ImGui::Combo("map metric", &bad_metric, "rE direction error\0Frank spread\0coherent direction error\0")) bad_stale = 1;
+    if (bad_on) bwTip("which proxy to paint. The first two are energy-vector metrics; the default follows "
+                      "the panner (direction for DBAP, spread otherwise), a default with no measurement "
+                      "behind it. 'coherent' sums the speakers as pressures with their arrival phase: it "
+                      "tracks what bwa_validate measures with the ZM-1 (simulation), and it models that "
+                      "microphone, not a listener");
 
     CheckboxInt("shade rE error (vs gap) [G]", &cov_metric);
     bwTip("color by the selected panner's REAL solve (rE error) instead of the geometric "
@@ -2371,34 +2798,272 @@ static void register_tests(ImGuiTestEngine* te) {
         CON.bounds = sb; CON.nnogo = sn; CON.nobst = so; CON.loaded = sl;
     };
 
-    /* The solve/eval split is the whole point of scoring off-center at all: a fixed solve keeps the
-     * sweet spot's gains while the listener walks away, so over the grid it cannot beat a tracked
-     * one. If `tracked` were being ignored the two would come back bit-identical, which is exactly
-     * what this catches. */
+    /* The solve/eval split is the whole point of scoring off-center at all. If `tracked` were being
+     * ignored the two modes would come back bit-identical, which is the first thing this catches.
+     * Which mode WINS depends on where the sources are, so the test pins only what is true:
+     *  - sources INSIDE the array (src_r 1.5 here; also on dome_24 and cave_layout.json): tracking
+     *    helps every panner by degrees, because a source between you and the far wall has the
+     *    wrong bearing from the sweet spot the moment you step off it;
+     *  - sources BEYOND the speakers (the 3 m default): no claim. A fixed SPCAP solve then picks the
+     *    speakers nearest the source's POSITION, which a near-wall listener's tracked solve does not
+     *    (its lobe falls between near speakers far apart in angle), and on dome_24 it scores better
+     *    (4.4 against 8.4 deg mean). An old assertion here said a fixed solve can never beat a
+     *    tracked one; it held only on this seed. */
     t = IM_REGISTER_TEST(te, "logic", "solve_eval");
     t->TestFunc = [](ImGuiTestContext*) {
         seed_default(); layout_dirty = 1;
-        float mt = -1, wt = -1, mf = -1, wf = -1;
-        score_panner(BWA_PAN_SPCAP, 4, 1, &mt, &wt, NULL);       /* solved at each listener */
-        score_panner(BWA_PAN_SPCAP, 4, 0, &mf, &wf, NULL);       /* solved once at the sweet spot */
-        IM_CHECK_GT(mt, 0.0f);
-        IM_CHECK_GT(fabsf(mf - mt), 1e-4f);                      /* the mode actually changes the render */
-        IM_CHECK_GE(mf, mt - 0.5f);                              /* ...and leaving the sweet spot never helps */
-        /* track_mode overrides it for A/B; auto gives each panner its real behavior */
-        int save = track_mode;
-        track_mode = 0; IM_CHECK(panner_tracked(BWA_PAN_DBAP) && !panner_tracked(BWA_PAN_VBAP));
-        track_mode = 1; IM_CHECK(panner_tracked(BWA_PAN_VBAP));
-        track_mode = 2; IM_CHECK(!panner_tracked(BWA_PAN_DBAP));
-        track_mode = save;
+        const float keep_r = score_src_r;
+        score_src_r = 1.5f;                                      /* inside the seed's 2.4 m dome */
+        float mt[3], wt[3], mf[3], wf[3];
+        for (int p = 0; p < 3; ++p) {
+            score_panner((bwa_panner)p, 4, 1, &mt[p], &wt[p], NULL);   /* solved at each listener */
+            score_panner((bwa_panner)p, 4, 0, &mf[p], &wf[p], NULL);   /* solved once at the ref */
+        }
         /* the OBSERVER model is the other objective axis: a seated install evaluates only the
-         * sweet spot, where a fixed solve is at home — strictly easier than the roam's mean */
+         * listening point, where a fixed solve is at home: strictly easier than the roam's mean */
         score_fixed_obs = 1;
         float ms = -1, ws = -1;
         score_panner(BWA_PAN_SPCAP, 4, 0, &ms, &ws, NULL);
         score_fixed_obs = 0;
+        score_src_r = keep_r;                                    /* restore BEFORE any check returns */
+        for (int p = 0; p < 3; ++p) {
+            IM_CHECK_GT(mt[p], 0.0f);
+            IM_CHECK_GT(mf[p], mt[p] + 1.0f);                    /* inside the array, tracking helps */
+        }
         IM_CHECK_GT(ms, 0.0f);
-        IM_CHECK_LT(ms, mf - 1e-3f);                             /* sweet spot beats the roam mean */
-        IM_CHECK_LE(ws, wf + 1e-4f);                             /* and its worst can't exceed the roam's */
+        IM_CHECK_LT(ms, mf[BWA_PAN_SPCAP] - 1e-3f);              /* the seat beats the roam mean */
+        IM_CHECK_LE(ws, wf[BWA_PAN_SPCAP] + 1e-4f);              /* and its worst can't exceed the roam's */
+        /* auto is the engine: every panner solves at the live listener (rt.c panner_gains_at).
+         * Forcing fixed is the no-tracker A/B. */
+        int save = track_mode;
+        track_mode = 0; IM_CHECK(panner_tracked(BWA_PAN_DBAP) && panner_tracked(BWA_PAN_SPCAP)
+                                 && panner_tracked(BWA_PAN_VBAP));
+        track_mode = 1; IM_CHECK(panner_tracked(BWA_PAN_VBAP));
+        track_mode = 2; IM_CHECK(!panner_tracked(BWA_PAN_DBAP) && !panner_tracked(BWA_PAN_SPCAP));
+        track_mode = save;
+    };
+
+    /* The rE vector weighs what reaches the EAR (g / dl), not the bus gain. Two speakers
+     * 4 m apart with EQUAL gains: from the midpoint they cancel (no direction at all), and from
+     * 0.5 m beside one of them that one carries the image, because it is 7x closer than the other.
+     * Scoring g^2 alone would call the second case a perfect center too. The weight is ABSOLUTE
+     * (1/dl, not dref/dl: calibration leaves 1/r in), and gain_db does NOT enter it: a trim is a
+     * sensitivity correction, so a -20 dB trim on one of the pair must leave the view as it was. */
+    t = IM_REGISTER_TEST(te, "logic", "ear_weight");
+    t->TestFunc = [](ImGuiTestContext*) {
+        const int keepLp = g_lp_set; const float keepH = obs_height;
+        g_lp_set = 0; obs_height = 1.4f;                         /* reference point (0, 1.4, 0) */
+        const Vector3 P[2] = { { 2.0f, 1.4f, 0.0f }, { -2.0f, 1.4f, 0.0f } };
+        const float g[2] = { 1.0f, 1.0f };
+        static EarView v;
+        Vector3 ev; float mag = -1.0f;
+        ear_view(P, 2, Vector3{ 0.0f, 1.4f, 0.0f }, &v);
+        IM_CHECK_LT(fabsf(v.amp[0] - 0.5f), 1e-5f);              /* 2 m out: 1/r, absolute, no dref */
+        IM_CHECK(!ear_re(g, &v, 2, &ev, &mag));                  /* balanced pair: no direction */
+        ear_view(P, 2, Vector3{ -1.5f, 1.4f, 0.0f }, &v);        /* 0.5 m from speaker 1, 3.5 m from 0 */
+        IM_CHECK_LT(fabsf(v.amp[1] - 2.0f), 1e-4f);
+        IM_CHECK_LT(fabsf(v.amp[0] - 1.0f / 3.5f), 1e-5f);
+        IM_CHECK(ear_re(g, &v, 2, &ev, &mag));
+        IM_CHECK_LT(ev.x, -0.99f);                               /* the near speaker wins */
+        IM_CHECK_GT(mag, 0.95f);
+        /* the tool's own trims do not reach the view: -20 dB on speaker 1 changes nothing */
+        const float keepG = spk[1].gain_db;
+        spk[1].gain_db = -20.0f;
+        ear_view(P, 2, Vector3{ -1.5f, 1.4f, 0.0f }, &v);
+        IM_CHECK_LT(fabsf(v.amp[1] - 2.0f), 1e-4f);
+        ear_view(P, 2, Vector3{ 0.0f, 1.4f, 0.0f }, &v);
+        IM_CHECK(!ear_re(g, &v, 2, &ev, &mag));                  /* still balanced */
+        spk[1].gain_db = keepG;
+        g_lp_set = keepLp; obs_height = keepH;
+    };
+
+    /* The coherent proxy (opt-in). One driven speaker is a real source: the image is that speaker,
+     * whatever the phases. Two speakers in a 90 deg pair, 2 m and 3 m out with equal drive, arrive
+     * at 1/2 and 1/3: in phase (the tool's own alignment delays, heard AT the alignment point) the
+     * image is the amplitude-weighted direction, atan2(1/3, 1/2) = 33.7 deg round from
+     * the near one, where the energy vector says atan2(1/9, 1/4) = 24.0. Off the alignment point the
+     * arrivals fall out of phase and the image moves; that it moves is the phase term working. And
+     * the default score must not change when the proxy is off. */
+    t = IM_REGISTER_TEST(te, "logic", "coherent_proxy");
+    t->TestFunc = [](ImGuiTestContext*) {
+        const int keepLp = g_lp_set, keepProxy = score_proxy; const float keepH = obs_height, keepX = g_lp_x, keepZ = g_lp_z;
+        g_lp_set = 1; g_lp_x = g_lp_z = 0.0f; obs_height = 1.4f;        /* alignment point (0, 1.4, 0) */
+        const Vector3 P[2] = { { 2.0f, 1.4f, 0.0f }, { 0.0f, 1.4f, 3.0f } };
+        static ValidCohView cv;
+        static EarView v;
+        Vector3 d, e; float mag;
+        coh_view_at(P, 2, Vector3{ 0.0f, 1.4f, 0.0f }, &cv);
+        const float one[2] = { 1.0f, 0.0f };
+        IM_CHECK(coh_dir(&cv, one, &d));
+        IM_CHECK_GT(d.x, 0.9999f);                                      /* one speaker: itself */
+        const float both[2] = { 1.0f, 1.0f };
+        IM_CHECK(coh_dir(&cv, both, &d));
+        IM_CHECK_LT(fabsf(atan2f(d.z, d.x) * RAD2DEG - 33.69f), 0.3f);  /* aligned: amplitude weights
+                                                                         * (0.3: delays sit on the sample grid) */
+        ear_view(P, 2, Vector3{ 0.0f, 1.4f, 0.0f }, &v);
+        IM_CHECK(ear_re(both, &v, 2, &e, &mag));
+        IM_CHECK_LT(fabsf(atan2f(e.z, e.x) * RAD2DEG - 23.96f), 0.1f);  /* the energy vector: power weights */
+        const float zero[2] = { 0.0f, 0.0f };
+        IM_CHECK(!coh_dir(&cv, zero, &d));                     /* silence has no direction */
+        /* gain_db does not enter the coherent amplitudes either: -20 dB on speaker 1 of this pair
+         * would swing the image about 30 deg toward speaker 0 if it were multiplied in */
+        const float keepG0 = spk[0].gain_db, keepG1 = spk[1].gain_db;
+        Vector3 dt;
+        IM_CHECK(coh_dir(&cv, both, &d));
+        spk[1].gain_db = -20.0f;
+        coh_view_at(P, 2, Vector3{ 0.0f, 1.4f, 0.0f }, &cv);
+        IM_CHECK(coh_dir(&cv, both, &dt));
+        spk[0].gain_db = keepG0; spk[1].gain_db = keepG1;
+        IM_CHECK_GT(Vector3DotProduct(d, dt), 0.999999f);
+        coh_view_at(P, 2, Vector3{ 0.6f, 1.4f, -0.5f }, &cv);           /* off the alignment point */
+        IM_CHECK(coh_dir(&cv, both, &d));
+        ear_view(P, 2, Vector3{ 0.6f, 1.4f, -0.5f }, &v);
+        Vector3 rv = { 0, 0, 0 };                                       /* the in-phase (no phase term) answer here */
+        for (int s = 0; s < 2; ++s) rv = Vector3Add(rv, Vector3Scale(v.dir[s], v.amp[s]));
+        rv = Vector3Normalize(rv);
+        IM_CHECK_LT(Vector3DotProduct(rv, d), cosf(3.0f * DEG2RAD));    /* the path difference moved the image */
+        g_lp_set = keepLp; g_lp_x = keepX; g_lp_z = keepZ; obs_height = keepH;
+
+        seed_default(); layout_dirty = 1;
+        float m0, w0, s0, m1, w1, s1, m2, w2, s2;
+        score_proxy = 0; score_panner(BWA_PAN_DBAP, 4, 1, &m0, &w0, &s0);
+        score_proxy = 1; score_panner(BWA_PAN_DBAP, 4, 1, &m1, &w1, &s1);
+        score_proxy = 0; score_panner(BWA_PAN_DBAP, 4, 1, &m2, &w2, &s2);
+        score_proxy = keepProxy;
+        IM_CHECK(m1 == m1 && m1 > 0.0f && m1 < 90.0f);                  /* sane */
+        IM_CHECK_GT(fabsf(m1 - m0), 0.2f);                              /* a different metric, not a relabel */
+        IM_CHECK_EQ(s1, s0);                                            /* the spread stays the energy vector's */
+        IM_CHECK(m2 == m0 && w2 == w0);                                 /* and off means off */
+        /* trims on the whole array move neither score (seed_default leaves every gain_db at 0) */
+        float mt, wt, st, mc, wc, sc;
+        for (int s = 0; s < g_nspk; ++s) spk[s].gain_db = (s % 3) ? -9.0f : 0.0f;
+        score_proxy = 0; score_panner(BWA_PAN_DBAP, 4, 1, &mt, &wt, &st);
+        score_proxy = 1; score_panner(BWA_PAN_DBAP, 4, 1, &mc, &wc, &sc);
+        score_proxy = keepProxy;
+        for (int s = 0; s < g_nspk; ++s) spk[s].gain_db = 0.0f;
+        IM_CHECK(mt == m0 && wt == w0 && st == s0);
+        IM_CHECK(mc == m1 && wc == w1);
+        /* the delays align at the engine's reference point, not at save_json's: with no declared
+         * listening point that is the centroid. Three speakers at unequal heights put it off ear height,
+         * and from the centroid the arrivals must be in phase (the amplitude-weighted direction). */
+        g_lp_set = 0; obs_height = 1.4f;
+        const Vector3 Q[3] = { { 2.0f, 1.0f, 0.0f }, { 0.0f, 3.0f, 3.0f }, { -2.0f, 2.0f, 0.5f } };
+        const Vector3 cen = { 0.0f, 2.0f, 3.5f / 3.0f };
+        const float three[3] = { 1.0f, 1.0f, 1.0f };
+        coh_view_at(Q, 3, cen, &cv);
+        IM_CHECK(coh_dir(&cv, three, &d));
+        Vector3 want = { 0, 0, 0 };
+        for (int s = 0; s < 3; ++s) {
+            const Vector3 u = Vector3Subtract(Q[s], cen); const float dl = Vector3Length(u);
+            want = Vector3Add(want, Vector3Scale(u, 1.0f / (dl * dl)));   /* unit direction x 1/dl */
+        }
+        IM_CHECK_GT(Vector3DotProduct(Vector3Normalize(want), d), cosf(0.5f * DEG2RAD));
+        g_lp_set = keepLp; obs_height = keepH;
+    };
+
+    /* The perceptual error must not forgive a FRONT-BACK REVERSAL. An asin of the tangential
+     * deviation scored e = -d as ~0 deg (and 150 the same as 30), so the default score called the
+     * image on the wall behind you nearly perfect. A pure azimuth error reads its plain angle. */
+    t = IM_REGISTER_TEST(te, "logic", "loc_err");
+    t->TestFunc = [](ImGuiTestContext*) {
+        const int keepPer = perceptual;
+        perceptual = 1;
+        const Vector3 d = { 0.0f, 0.0f, 1.0f };
+        const float r30 = 30.0f * DEG2RAD, r150 = 150.0f * DEG2RAD;
+        const float rev = loc_err_deg(d, Vector3{ 0.0f, 0.0f, -1.0f });
+        const float a30 = loc_err_deg(d, Vector3{ sinf(r30), 0.0f, cosf(r30) });
+        const float a150 = loc_err_deg(d, Vector3{ sinf(r150), 0.0f, cosf(r150) });
+        /* a pure VERTICAL miss scales by elev_wt at any size: a tangent-space form read 73.8 here */
+        const float keepW = elev_wt; elev_wt = 0.3f;
+        const float r85 = 85.0f * DEG2RAD;
+        const float v85 = loc_err_deg(d, Vector3{ 0.0f, sinf(r85), cosf(r85) });
+        /* a reversal tilted 5 deg up is still a reversal; an image 89 deg up BEHIND a horizon
+         * target went over the top and is mostly an elevation miss */
+        const float r5 = 5.0f * DEG2RAD, r89 = 89.0f * DEG2RAD;
+        const float t5  = loc_err_deg(d, Vector3{ 0.0f, sinf(r5),  -cosf(r5) });
+        const float o89 = loc_err_deg(d, Vector3{ 0.0f, sinf(r89), -cosf(r89) });
+        elev_wt = keepW;
+        perceptual = keepPer;
+        IM_CHECK_GT(rev, 179.0f);                                /* a reversal is the worst miss */
+        IM_CHECK_LT(fabsf(a30 - 30.0f), 0.05f);                  /* azimuth: the plain angle */
+        IM_CHECK_LT(fabsf(a150 - 150.0f), 0.05f);                /* ...past 90 too, not folded to 30 */
+        IM_CHECK_LT(fabsf(v85 - 0.3f * 85.0f), 0.05f);           /* elevation: elev_wt times the angle */
+        IM_CHECK_GE(t5, 174.9f);                                 /* a tilted reversal is a reversal */
+        IM_CHECK_LT(o89, 60.0f);                                 /* over the top is not */
+    };
+
+    /* The same fact through the SCORE, so a metric that slips back to plain g^2 goes red, not just
+     * the helper. Two speakers at +-2 m on x, the listening point between them, and a FIXED DBAP
+     * solve there for sources straight ahead (+z): by symmetry the two gains are about equal. The
+     * listener stands 0.5 m from the -x speaker. At the ear that speaker is 7x closer, so it carries
+     * the image (|rE| near 1, a narrow Frank spread, and the image pulled toward -x, over 100 deg off
+     * a source that sits ahead and slightly right). On the bus the two cancel (|rE| near 0: a spread
+     * well over 100 deg, or no direction at all). */
+    t = IM_REGISTER_TEST(te, "logic", "ear_weight_score");
+    t->TestFunc = [](ImGuiTestContext*) {
+        const int keepN = g_nspk, keepLp = g_lp_set, keepFix = score_fixed_obs, keepT = track_mode,
+                  keepPer = perceptual;
+        const float keepH = obs_height, keepLx = g_lp_x, keepLz = g_lp_z, keepB = shell_band_deg,
+                    keepA = shell_azi_deg, keepR = score_src_r;
+        const Vector3 keepP0 = spk[0].pos, keepP1 = spk[1].pos, keepL0 = cov_lis[0];
+        g_nspk = 2; spk[0].pos = Vector3{ 2.0f, 1.4f, 0.0f }; spk[1].pos = Vector3{ -2.0f, 1.4f, 0.0f };
+        g_lp_set = 1; g_lp_x = g_lp_z = 0.0f; obs_height = 1.4f;   /* the reference: (0, 1.4, 0) */
+        score_fixed_obs = 1; cov_lis[0] = Vector3{ -1.5f, 0.0f, 0.0f };   /* the one listener */
+        track_mode = 2;                                          /* solve at the reference */
+        shell_band_deg = 10.0f; shell_azi_deg = 15.0f;           /* only sources near straight ahead */
+        score_src_r = 3.0f;
+        perceptual = 1;                                          /* the default error, past 90 deg too */
+        float m = -1, w = -1, sp = -1;
+        score_panner(BWA_PAN_DBAP, 1, panner_tracked(BWA_PAN_DBAP), &m, &w, &sp);
+        g_nspk = keepN; spk[0].pos = keepP0; spk[1].pos = keepP1; cov_lis[0] = keepL0;
+        g_lp_set = keepLp; g_lp_x = keepLx; g_lp_z = keepLz; obs_height = keepH;
+        score_fixed_obs = keepFix; track_mode = keepT; shell_band_deg = keepB; shell_azi_deg = keepA;
+        score_src_r = keepR; perceptual = keepPer;
+        IM_CHECK_LT(sp, 30.0f);                                  /* the near speaker carries it */
+        IM_CHECK_GT(m, 100.0f);                                  /* ...and drags the image to -x */
+        IM_CHECK_LT(m, 135.0f);
+    };
+
+    /* DBAP's direction exponent (--score dbap_dir=). Two facts, both load-bearing:
+     *  - p = 1 is the ENGINE: the tool's own dbap_gains_dir at p = 1 must equal
+     *    bwa_panner_gains_batch's DBAP bit for bit, or the default score would quietly stop grading
+     *    the render that ships (and the hand-set tuning in dbap_dir_batch would have drifted from
+     *    layout_default's);
+     *  - a larger p is what it is for: a listener 1 m off center toward +x, a source 3 m out across
+     *    the room at -x. The first-order cardioid leaks onto the speakers behind that listener (the
+     *    wall they stand next to, which at the ear is the loudest thing in the room); p = 4 must cut
+     *    that rear energy by more than half. */
+    t = IM_REGISTER_TEST(te, "logic", "dbap_dir");
+    t->TestFunc = [](ImGuiTestContext*) {
+        seed_default(); layout_dirty = 1;
+        float pos[NSPK * 3];
+        for (int i = 0; i < g_nspk; ++i) { pos[i*3] = spk[i].pos.x; pos[i*3+1] = spk[i].pos.y; pos[i*3+2] = spk[i].pos.z; }
+        enum { NS = 6 };
+        const float srcs[NS * 3] = { 3.0f, 1.4f, 0.0f,  -3.0f, 1.4f, 0.5f,  0.3f, 2.9f, -2.0f,
+                                     0.8f, 1.0f, 0.4f,  -1.5f, 0.2f, 2.5f,  2.0f, 1.4f, 2.0f };
+        const float lis[3][3] = { { 0.0f, 1.4f, 0.0f }, { 1.0f, 1.4f, 0.0f }, { -0.7f, 1.85f, 0.9f } };
+        static float ge[NS * NSPK], gt[NS * NSPK];
+        int same = 1;
+        for (int l = 0; l < 3; ++l) {
+            bwa_panner_gains_batch(BWA_PAN_DBAP, pos, (uint32_t)g_nspk, lis[l], srcs, NS, 0, 0, ge);
+            dbap_dir_batch(pos, g_nspk, lis[l], srcs, NS, 1.0f, gt);
+            same &= memcmp(ge, gt, sizeof(float) * (size_t)NS * (size_t)g_nspk) == 0;
+        }
+        IM_CHECK(same);                                          /* p = 1 is the engine's solve, exactly */
+
+        const float L1[3] = { 1.0f, 1.4f, 0.0f }, S1[3] = { -3.0f, 1.4f, 0.3f };
+        float rear[2] = { 0, 0 }, tot[2] = { 0, 0 };
+        const float ps[2] = { 1.0f, 4.0f };
+        for (int k = 0; k < 2; ++k) {
+            dbap_dir_batch(pos, g_nspk, L1, S1, 1, ps[k], gt);
+            for (int s = 0; s < g_nspk; ++s) {
+                const float e2 = gt[s] * gt[s];
+                tot[k] += e2;
+                if (pos[s*3] - L1[0] > 0.0f) rear[k] += e2;      /* speakers on the listener's own (+x) side */
+            }
+        }
+        IM_CHECK_GT(rear[0], 0.0f);                              /* the cardioid does leak here */
+        IM_CHECK_LT(rear[1] / tot[1], 0.5f * rear[0] / tot[0]);  /* and the sharper lobe cuts it */
     };
 
     /* The badness map's headline claim is visual: a FIXED solve draws an island around the sweet
@@ -2935,6 +3600,28 @@ static void register_tests(ImGuiTestEngine* te) {
         IM_CHECK(!preview);
     };
 
+    /* DBAP's exponent on the preview: armed only under DBAP, it moves the engine and the score
+     * together, and p = 1 sends the engine back to its default. */
+    t = IM_REGISTER_TEST(te, "viewer", "dbap_exponent");
+    t->TestFunc = [](ImGuiTestContext* ctx) {
+        ctx->SetRef("layout");
+        ctx->ItemClick("**/Preview - audition [P]");
+        IM_CHECK(preview);
+        int keep_pan = pv_panner;
+        pv_panner = BWA_PAN_DBAP;
+        if (e) bwa_set_panner(e, BWA_PAN_DBAP);
+        ctx->Yield(2);
+        ctx->ItemInputValue("**/DBAP p", 4.0f);
+        IM_CHECK_EQ(dbap_dir, 4.0f);
+        ctx->Yield(4);
+        ctx->ItemInputValue("**/DBAP p", 1.0f);
+        IM_CHECK_EQ(dbap_dir, 1.0f);
+        pv_panner = keep_pan;
+        if (e) bwa_set_panner(e, (bwa_panner)pv_panner);
+        ctx->ItemClick("**/Back to edit [P]");
+        IM_CHECK(!preview);
+    };
+
     /* the SCORING side of the same two globals: they ride bwa_panner_gains_batch's focus/density
      * arguments, so the board, the rE overlay and the optimizer cost must all MOVE with the knob —
      * and must not move for DBAP/VBAP, where the arguments are inert. Without this the tool could
@@ -3026,7 +3713,8 @@ int main(int argc, char** argv) {
      *                                listening_point_m there (x/z kept from the file, else 0)
      *   --score    [file] [condition]   print each panner's rE-localization error for the layout,
      *                                under a named condition if given (default: the full sphere),
-     *                                at an SPCAP tuning if given (focus=/density=; 0 = derived)
+     *                                at an SPCAP tuning if given (focus=/density=; 0 = derived),
+     *                                solved at the sweet spot under solve=fixed
      *   --optimize [file] [panner] [stages]   hill-climb the layout for one panner (dbap|spcap|vbap, default
      *                                dbap) under a comma-separated chain of named conditions (default "3d";
      *                                "horizontal,3d" seeds the 3D climb from the plane-optimal result),
@@ -3042,14 +3730,31 @@ int main(int argc, char** argv) {
                    "  --export   [file] [ears=<m>] [listen] write the layout headless; ears= sets the ear\n"
                    "             height, listen declares listening_point_m there\n"
                    "  --score    [file] [condition] [fixed|moving] [ears=<m>] [focus=<n>]\n"
-                   "             [density=<n>] [epad|allrad|layout] [maxre]\n"
+                   "             [density=<n>] [epad|allrad|layout] [maxre] [solve=fixed|tracked]\n"
+                   "             [src_r=<m>] [dbap_dir=<p>] [hybrid[=spcap|vbap]] [hyb_band=<f>]\n"
+                   "             [proxy=re|coherent]\n"
                    "             print each panner's rE-localization error, under a named condition\n"
                    "             if given (3d, horizontal, visual); 'fixed' scores the sweet spot only\n"
-                   "             (a seated install) instead of the moving-listener grid; ears=<m>\n"
+                   "             (a seated install) instead of the moving-listener grid; every panner\n"
+                   "             solves at the listener as in the engine, solve=fixed solves at the\n"
+                   "             sweet spot instead (an install with no tracker); src_r=<m> puts the\n"
+                   "             point sources that far from the sweet spot (default 3; less than\n"
+                   "             the array radius = sources inside the array); ears=<m>\n"
                    "             sets the listener ear height (the plane; default 1.4); focus=<n>\n"
                    "             and density=<n> score the SPCAP row at that tuning (0 = the value\n"
                    "             the geometry derives), so the knob can be swept offline; epad/layout/\n"
                    "             maxre grade the AMBI row with the decode the install ships\n"
+                   "             dbap_dir=<p> scores DBAP with its direction weight ((1+cos)/2)^p\n"
+                   "             (1 = the engine); hybrid adds a row with SPCAP (or VBAP)\n"
+                   "             for sources inside the speaker hull and DBAP beyond it, crossfaded\n"
+                   "             over +-hyb_band (default 0.15) of the hull distance; each row also\n"
+                   "             counts reversals (weighted error > 90 deg; geodesic count beside it)\n"
+                   "             and scores the near-wall cells (the quarter of listener positions\n"
+                   "             nearest the speakers' hull, source within 60 deg of straight across)\n"
+                   "             proxy=coherent scores each panner's direction on the coherent point\n"
+                   "             model (pressures summed with their arrival phase, 420-1150 Hz): what\n"
+                   "             the ZM-1 measures in bwa_validate, not hearing; the default is the\n"
+                   "             energy vector at the ear, and the optimizer always uses that\n"
                    "             (layout = the file's imported bed_decode), plus its rV and energy CV\n"
                    "  --optimize [file] [dbap|spcap|vbap] [stages] [fixed|moving] [ears=<m>] [radial]\n"
                    "             [guard=<panner>[:tol]] [anneal] [restarts=<n>] [leash=<m>] [bed=<wt>]\n"
@@ -3141,9 +3846,12 @@ int main(int argc, char** argv) {
     if (score_only) {                              /* headless: score the layout for each panner + exit,
                                                     * optionally under a named condition (argv[3]) */
         int ci = -1, ears_set = 0;
-        for (int a = 3; a < argc && a < 12; ++a) {
+        int hyb_on = 0;
+        for (int a = 3; a < argc && a < 16; ++a) {
             if      (!strcmp(argv[a], "fixed"))  score_fixed_obs = 1;   /* seated install: sweet spot only */
             else if (!strcmp(argv[a], "moving")) score_fixed_obs = 0;
+            else if (!strcmp(argv[a], "solve=fixed"))   track_mode = 2; /* the no-tracker A/B: solve at the sweet spot */
+            else if (!strcmp(argv[a], "solve=tracked")) track_mode = 1; /* the engine's own (the default) */
             else if (!strcmp(argv[a], "epad"))   bed_decoder = 1;       /* grade the decode the install ships */
             else if (!strcmp(argv[a], "allrad")) bed_decoder = 0;
             else if (!strcmp(argv[a], "layout")) bed_decoder = 2;       /* the file's imported bed_decode */
@@ -3164,6 +3872,31 @@ int main(int argc, char** argv) {
                 if (end == v || *end || !(pv_density >= 0.0f && pv_density <= 8.0f)) {
                     printf("score: density=%s is not a number in 0..8 (0 = the 2.0 default)\n", v); return 1; }
             }
+            else if (!strncmp(argv[a], "dbap_dir=", 9)) {
+                const char* v = argv[a] + 9;
+                char* end = NULL;
+                dbap_dir = strtof(v, &end);
+                if (end == v || *end || !(dbap_dir > 0.0f && dbap_dir <= 64.0f)) {
+                    printf("score: dbap_dir=%s is not an exponent in (0, 64] (1 = the engine's cardioid)\n", v); return 1; }
+            }
+            else if (!strcmp(argv[a], "hybrid") || !strcmp(argv[a], "hybrid=spcap")) { hyb_on = 1; hyb_in = BWA_PAN_SPCAP; }
+            else if (!strcmp(argv[a], "hybrid=vbap")) { hyb_on = 1; hyb_in = BWA_PAN_VBAP; }
+            else if (!strncmp(argv[a], "hyb_band=", 9)) {
+                const char* v = argv[a] + 9;
+                char* end = NULL;
+                hyb_band = strtof(v, &end);
+                if (end == v || *end || !(hyb_band >= 0.0f && hyb_band <= 0.5f)) {
+                    printf("score: hyb_band=%s is not a fraction in 0..0.5\n", v); return 1; }
+            }
+            else if (!strcmp(argv[a], "proxy=coherent")) score_proxy = 1;   /* the ZM-1 point model: direction only */
+            else if (!strcmp(argv[a], "proxy=re"))       score_proxy = 0;   /* the energy vector at the ear (the default) */
+            else if (!strncmp(argv[a], "src_r=", 6)) {
+                const char* v = argv[a] + 6;
+                char* end = NULL;
+                score_src_r = strtof(v, &end);
+                if (end == v || *end || !(score_src_r >= 0.25f && score_src_r <= 50.0f)) {
+                    printf("score: src_r=%s is not a distance in 0.25..50 m\n", v); return 1; }
+            }
             else if (!strncmp(argv[a], "ears=", 5)) {
                 obs_height = (float)atof(argv[a] + 5);                  /* the plane / scoring / alignment height */
                 if (!(obs_height > 0.0f && obs_height <= 3.0f)) { printf("score: ears=%s out of range (0..3 m)\n", argv[a] + 5); return 1; }
@@ -3174,16 +3907,20 @@ int main(int argc, char** argv) {
                 if (ci < 0) {
                     printf("score: unknown condition '%s' (have:", argv[a]);
                     for (int i = 0; i < NCONDITIONS; ++i) printf(" %s", opt_conditions[i].name);
-                    printf(" fixed moving ears=<m> focus=<n> density=<n> epad allrad layout maxre)\n");
+                    printf(" fixed moving solve=fixed solve=tracked src_r=<m> ears=<m> focus=<n> density=<n> dbap_dir=<p>"
+                           " hybrid[=spcap|vbap] hyb_band=<f> proxy=re|coherent epad allrad layout maxre)\n");
                     return 1;
                 }
             }
         }
         printf("layout: %s (%s)", g_path, loaded ? "loaded" : "default grid");
         if (score_fixed_obs) printf("   observer: fixed (sweet spot only)");
-        if (ears_set)        printf("   ears %.2f m", obs_height);
+        if (track_mode == 2) printf("   solve: fixed sweet spot (no tracker)");
+        if (score_src_r != COV_R) printf("   sources %.2f m out", (double)score_src_r);
+        if (ears_set)      printf("   ears %.2f m", obs_height);
         if (pv_focus   > 0)  printf("   SPCAP focus %.2f", (double)pv_focus);
         if (pv_density > 0)  printf("   SPCAP density %.2f", (double)pv_density);
+        if (score_proxy)     printf("   proxy: coherent point model (the ZM-1 instrument, not hearing)");
         if (ci >= 0) {
             const OptCondition* c = &opt_conditions[ci];
             printf("   condition '%s' (", c->name);
@@ -3192,12 +3929,23 @@ int main(int argc, char** argv) {
             printf(", elev wt %.2f)", c->elev_wt);
         }
         printf("\n");
-        for (int p = 0; p < 3; ++p) {
-            if (ci >= 0) apply_condition(ci, (bwa_panner)p);   /* per panner: the focus default differs */
-            float m, w, sp; score_panner((bwa_panner)p, 1, panner_tracked((bwa_panner)p), &m, &w, &sp);
-            printf("  %-14s rE-localize error:  mean %4.1f deg   worst %4.1f deg   focus (Frank spread) %4.1f deg\n",
-                   panner_names[p], m, w, sp);
+        score_extras = 1;
+        for (int p = 0; p < (hyb_on ? 4 : 3); ++p) {
+            const bwa_panner pp = (p == 3) ? PAN_HYBRID : (bwa_panner)p;
+            if (ci >= 0) apply_condition(ci, p == 3 ? hyb_in : pp);   /* per panner: the focus default differs */
+            float m, w, sp; score_panner(pp, 1, panner_tracked(pp), &m, &w, &sp);
+            char lbl[32];
+            if (p == 3) snprintf(lbl, sizeof lbl, "HYB %s/DBAP", panner_names[hyb_in]);
+            else if (p == 0 && dbap_dir != 1.0f) snprintf(lbl, sizeof lbl, "DBAP p=%g", (double)dbap_dir);
+            else snprintf(lbl, sizeof lbl, "%s", panner_names[p]);
+            printf("  %-14s %s  mean %4.1f deg   worst %5.1f deg   focus (Frank spread) %4.1f deg"
+                   "   rev %d/%d (geodesic %d)   near-wall mean %5.1f worst %5.1f rev %d/%d rear %5.1f/%5.1f dB\n",
+                   lbl, score_proxy ? "coherent-dir error:" : "rE-localize error:", m, w, sp, score_nrev, score_cnt, score_nrev_geo, score_nw_mean, score_nw_worst, score_nw_rev,
+                   score_nw_cnt, score_nw_rear_db, score_nw_rear_db_max);
         }
+        printf("  (%s; rear = at-ear energy from behind the listener, mean / worst cell)\n", score_nw_def);
+        if (hyb_on) printf("  (HYB: %s inside the speaker hull, DBAP%s beyond it, crossfade +-%.0f%% of the shell distance)\n",
+                           panner_names[hyb_in], dbap_dir != 1.0f ? " at dbap_dir" : "", 100.0 * hyb_band);
         { float bm, bw, bs; score_bed(1, &bm, &bw, &bs);       /* what bed content gets from this array */
           char lbl[24]; snprintf(lbl, sizeof lbl, "AMBI (%s)", bed_dec_name());
           if (bed_decoder == 2 && !g_bedx.ok)

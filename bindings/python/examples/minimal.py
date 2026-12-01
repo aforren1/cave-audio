@@ -90,7 +90,7 @@ def run(sink, seconds=LAP_SECONDS, device=None, verbose=True):
         dsp = e.dsp_time_frames - dsp0
         if verbose:
             h = e.health
-            if h is None:
+            if not h.measured:
                 print("dropout counters: NOT measurable on this sink")
             else:
                 print("xruns {0} in {1} blocks, peak load {2:.2f}".format(

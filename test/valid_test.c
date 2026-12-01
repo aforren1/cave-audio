@@ -18,12 +18,20 @@
  * relationships; the comparison itself is printed for a human to read.
  */
 #include "calib/valid.h"
+#include "calib/valid_coh.h"
+#include "spatial/dbap.h"
+#include "spatial/spcap.h"
+#include "spatial/vbap.h"
 #include "bw_audio.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 static int fails = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL: %s\n", msg); ++fails; } } while (0)
@@ -622,6 +630,362 @@ static void test_engine_knobs(double FS, double C) {
  * Every number is read as an EXCESS over one speaker driven alone. An absolute comb depth also
  * contains the stimulus's line structure, the analysis, and (on hardware) the room, and only the
  * excess is attributable to panning. */
+/* The rE proxy weighs each speaker at its level AT THE MIC (g * gain_lin / dl, what the simulator
+ * renders), not at its bus gain. What separates the two is a listener next to a wall speaker: 0.3 m
+ * from it against 1.5 m or more from the rest, so its share of the bus is a fraction of its share
+ * at the ear. The source sits 60 deg round from that wall (DBAP solved at the sweet spot), where
+ * the two weightings disagree by about 26 deg; straight across the room the cardioid gives the near
+ * speaker almost nothing and the two agree, so that case could not tell them apart. The proxy must
+ * land on the ear-weighted angle, and that angle must sit well away from the bus-weighted one. */
+static double re_err_by_hand(const Layout* L, const float* g, const float mic[3], const float src[3],
+                             int at_ear) {
+    double rE[3] = { 0, 0, 0 };
+    for (uint32_t i = 0; i < L->count; ++i) {
+        const float* sp = L->speakers[i].pos;
+        double dx = sp[0] - mic[0], dy = sp[1] - mic[1], dz = sp[2] - mic[2];
+        double dl = sqrt(dx*dx + dy*dy + dz*dz);
+        if (dl < 0.05) dl = 0.05;
+        double a = at_ear ? g[i] * L->speakers[i].gain_lin / dl : g[i];
+        rE[0] += a*a * dx/dl; rE[1] += a*a * dy/dl; rE[2] += a*a * dz/dl;
+    }
+    double tx = src[0] - mic[0], ty = src[1] - mic[1], tz = src[2] - mic[2];
+    double c = (rE[0]*tx + rE[1]*ty + rE[2]*tz)
+             / (sqrt(rE[0]*rE[0] + rE[1]*rE[1] + rE[2]*rE[2]) * sqrt(tx*tx + ty*ty + tz*tz));
+    if (c > 1.0) c = 1.0; else if (c < -1.0) c = -1.0;
+    return acos(c) * 180.0 / M_PI;
+}
+
+static void test_re_proxy_at_ear(const Layout* L) {
+    printf("[rE proxy     ] weighs speakers at the mic, not on the bus\n");
+    const float mic[3] = { L->ref[0] + 1.2f, L->ref[1], L->ref[2] };   /* 0.3 m from the +x wall speaker */
+    const float src[3] = { L->ref[0] + 1.5f, L->ref[1], L->ref[2] + 2.598f };  /* 3 m out, 60 deg off +x */
+    float g[BWA_CHANNELS] = { 0 };
+    dbap_gains(src, L->ref, L, 1.0f, g);           /* what valid_gains runs for DBAP */
+    const double ear = re_err_by_hand(L, g, mic, src, 1), bus = re_err_by_hand(L, g, mic, src, 0);
+    float re = -1.f, sp = -1.f;
+    CHECK(valid_re_proxy(L, BWA_PAN_DBAP, L->ref, mic, src, 0.f, 0.f, &re, &sp), "proxy runs off-center");
+    printf("[rE proxy     ]   near-wall mic: proxy %.2f  at-ear %.2f  bus %.2f deg\n",
+           re, ear, bus);
+    CHECK(fabs(re - ear) < 0.01, "the rE proxy is the at-the-ear energy vector");
+    CHECK(fabs(ear - bus) > 8.0, "the near speaker's level at the ear moves the image (else the case cannot tell)");
+}
+
+/* The coherent proxy is the pressure sum at the mic center, and the PHASE is the whole of it: with
+ * every arrival in phase it is the velocity vector (amplitude weights), with the phases spread over
+ * the band it tends to the energy vector. Two speakers 90 deg apart, 2 m and 3 m out, arriving at
+ * amplitudes 1 and 0.5, have a closed form for either case:
+ *     I = a1^2 n1 + a2^2 n2 + a1 a2 C (n1 + n2),   C = the mean of cos(w_k dtau) over the tones
+ * so the image sits atan2(a2^2 + a1 a2 C, a1^2 + a1 a2 C) round from speaker 1: 26.6 deg in phase
+ * (C = 1), about 14 deg with the 1 m path difference. The kernel must land on the closed form, the
+ * two cases must sit far apart (else the case cannot tell), and an alignment DELAY that cancels the
+ * path difference must bring the in-phase answer back. Drop the phase term in valid_coh_view and
+ * the closed-form check goes red (confirmed by breaking it, 2026-12-01). */
+static double coh_pair_deg(const float* pos, const double* dly, const float* amp, const double* freq, int nt,
+                           double c) {
+    static ValidCohView v;
+    const float mic[3] = { 0.f, 0.f, 0.f };
+    double d[3] = { 0, 0, 0 };
+    valid_coh_view(pos, dly, 2u, mic, freq, nt, c, &v);
+    if (!valid_coh_eval(&v, amp, d, NULL)) return -1.0;
+    return atan2(d[2], d[0]) * 180.0 / M_PI;       /* speaker 1 is on +x, speaker 2 on +z */
+}
+/* Both proxies on a layout that HAS trims and delays. Everything above runs on layout_default
+ * (gain_lin 1, delay_samples 0), where dropping the trim from either proxy, dropping the delay from
+ * the coherent one, or slipping its samples-to-seconds unit all change nothing (a review did all
+ * four and the suite stayed green). Here the trims span 12 dB and the delays 0 to 3 ms, each proxy
+ * is pinned against a sum written out by hand from the layout's own fields, and every by-hand
+ * variant with one term left out must sit degrees away, else the case could not tell. Each break
+ * was made on purpose in valid.c and confirmed red (2026-12-01). */
+static double hand_re_deg(const Layout* L, const float* g, const float mic[3], const float src[3], int trim) {
+    double rE[3] = { 0, 0, 0 };
+    for (uint32_t i = 0; i < L->count; ++i) {
+        const float* sp = L->speakers[i].pos;
+        double dx = sp[0] - mic[0], dy = sp[1] - mic[1], dz = sp[2] - mic[2];
+        double dl = sqrt(dx*dx + dy*dy + dz*dz);
+        double a = (double)g[i] * (trim ? (double)L->speakers[i].gain_lin : 1.0) / dl;
+        rE[0] += a*a * dx/dl; rE[1] += a*a * dy/dl; rE[2] += a*a * dz/dl;
+    }
+    double tx = src[0] - mic[0], ty = src[1] - mic[1], tz = src[2] - mic[2];
+    double cs = (rE[0]*tx + rE[1]*ty + rE[2]*tz)
+              / (sqrt(rE[0]*rE[0] + rE[1]*rE[1] + rE[2]*rE[2]) * sqrt(tx*tx + ty*ty + tz*tz));
+    if (cs > 1.0) cs = 1.0; else if (cs < -1.0) cs = -1.0;
+    return acos(cs) * 180.0 / M_PI;
+}
+/* the pressure sum, tone by tone, with nothing shared with valid_coh.h. trim / dly switch a term off;
+ * fs_used is the rate the delay is converted with. */
+static double hand_coh_deg(const Layout* L, const float* g, const float mic[3], const float src[3],
+                           double fs_used, double c, int trim, int dly) {
+    double I[3] = { 0, 0, 0 };
+    for (int k = 0; k < VALID_NTONES; ++k) {
+        const double w = 2.0 * M_PI * valid_tone_hz(k);
+        double pr = 0, pi = 0, ur[3] = { 0, 0, 0 }, ui[3] = { 0, 0, 0 };
+        for (uint32_t i = 0; i < L->count; ++i) {
+            const float* sp = L->speakers[i].pos;
+            double n[3] = { sp[0] - mic[0], sp[1] - mic[1], sp[2] - mic[2] };
+            double dl = sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+            double a = (double)g[i] * (trim ? (double)L->speakers[i].gain_lin : 1.0) / dl;
+            double tau = dl / c + (dly ? (double)L->speakers[i].delay_samples / fs_used : 0.0);
+            double re = a * cos(w * tau), im = -a * sin(w * tau);
+            pr += re; pi += im;
+            for (int d = 0; d < 3; ++d) { ur[d] += re * n[d] / dl; ui[d] += im * n[d] / dl; }
+        }
+        for (int d = 0; d < 3; ++d) I[d] += pr * ur[d] + pi * ui[d];
+    }
+    double tx = src[0] - mic[0], ty = src[1] - mic[1], tz = src[2] - mic[2];
+    double cs = (I[0]*tx + I[1]*ty + I[2]*tz)
+              / (sqrt(I[0]*I[0] + I[1]*I[1] + I[2]*I[2]) * sqrt(tx*tx + ty*ty + tz*tz));
+    if (cs > 1.0) cs = 1.0; else if (cs < -1.0) cs = -1.0;
+    return acos(cs) * 180.0 / M_PI;
+}
+static void test_proxy_trims(const Layout* L0, double fs, double c) {
+    printf("[proxy trims  ] both proxies read the layout's gain_lin, and the coherent one its delays\n");
+    static Layout LT;
+    LT = *L0;
+    uint32_t md = 0;
+    for (uint32_t i = 0; i < LT.count; ++i) {
+        LT.speakers[i].gain_lin = (i % 3 == 0) ? 1.0f : (i % 3 == 1) ? 0.5f : 0.25f;   /* 0, -6, -12 dB */
+        LT.speakers[i].delay_samples = (i * 37u) % 145u;                                /* 0 to 3 ms at 48 kHz */
+        if (LT.speakers[i].delay_samples > md) md = LT.speakers[i].delay_samples;
+    }
+    LT.max_delay_samples = md;
+    const float mic[3] = { LT.ref[0] + 0.5f, LT.ref[1] - 0.2f, LT.ref[2] + 0.3f };
+    double max_re = 0, max_co = 0, sep_re = 0, sep_tr = 0, sep_dl = 0, sep_fs = 0;
+    int n = 0;
+    for (int az = 0; az < 12; ++az) {
+        const double th = 2.0 * M_PI * az / 12.0;
+        const float src[3] = { LT.ref[0] + 1.4f * (float)sin(th), LT.ref[1] + 0.3f, LT.ref[2] + 1.4f * (float)cos(th) };
+        float g[BWA_CHANNELS] = { 0 }, re = 0.f, sp = 0.f, ce = 0.f;
+        dbap_gains(src, mic, &LT, 1.0f, g);            /* what valid_gains runs for DBAP */
+        if (!valid_re_proxy(&LT, BWA_PAN_DBAP, mic, mic, src, 0.f, 0.f, &re, &sp) ||
+            !valid_coh_proxy(&LT, BWA_PAN_DBAP, mic, mic, src, 0.f, 0.f, fs, c, &ce, NULL)) continue;
+        const double hre = hand_re_deg(&LT, g, mic, src, 1), hco = hand_coh_deg(&LT, g, mic, src, fs, c, 1, 1);
+        double d;
+        d = fabs(re - hre); if (d > max_re) max_re = d;
+        d = fabs(ce - hco); if (d > max_co) max_co = d;
+        sep_re += fabs(hre - hand_re_deg(&LT, g, mic, src, 0));
+        sep_tr += fabs(hco - hand_coh_deg(&LT, g, mic, src, fs, c, 0, 1));
+        sep_dl += fabs(hco - hand_coh_deg(&LT, g, mic, src, fs, c, 1, 0));
+        sep_fs += fabs(hco - hand_coh_deg(&LT, g, mic, src, fs * 0.5, c, 1, 1));
+        ++n;
+    }
+    CHECK(n == 12, "both proxies run on the trimmed, delayed layout");
+    if (!n) return;
+    sep_re /= n; sep_tr /= n; sep_dl /= n; sep_fs /= n;
+    printf("[proxy trims  ]   worst |proxy - by hand|: rE %.4f, coherent %.4f deg; mean shift with a term left out: "
+           "rE trim %.1f, coherent trim %.1f, delay %.1f, delay at half the rate %.1f deg\n",
+           max_re, max_co, sep_re, sep_tr, sep_dl, sep_fs);
+    CHECK(sep_re > 3.0 && sep_tr > 3.0 && sep_dl > 3.0 && sep_fs > 3.0,
+          "each term moves the answer by degrees (else the case cannot tell)");
+    CHECK(max_re < 0.02, "valid_re_proxy weighs g * gain_lin / dl on a trimmed layout");
+    CHECK(max_co < 0.02, "valid_coh_proxy carries the trim and the alignment delay, in seconds");
+}
+
+static void test_coh_proxy(const Layout* L, double fs, double c) {
+    printf("[coherent     ] the pressure-sum proxy carries the arrival phase\n");
+    const float pos[6] = { 2.f, 0.f, 0.f,   0.f, 0.f, 3.f };
+    const float amp[2] = { 2.f, 1.5f };            /* over 2 m and 3 m: 1 and 0.5 at the mic */
+    double freq[VALID_NTONES];
+    for (int k = 0; k < VALID_NTONES; ++k) freq[k] = valid_tone_hz(k);
+    const double a1 = 1.0, a2 = 0.5, dtau = (3.0 - 2.0) / c;
+    double C = 0.0;
+    for (int k = 0; k < VALID_NTONES; ++k) C += cos(2.0 * M_PI * freq[k] * dtau);
+    C /= VALID_NTONES;
+    const double want    = atan2(a2*a2 + a1*a2*C, a1*a1 + a1*a2*C) * 180.0 / M_PI;
+    const double inphase = atan2(a2*a2 + a1*a2,   a1*a1 + a1*a2)   * 180.0 / M_PI;
+    const double got = coh_pair_deg(pos, NULL, amp, freq, VALID_NTONES, c);
+    const double dly[2] = { dtau, 0.0 };           /* hold the near speaker back by the path difference */
+    const double got_al = coh_pair_deg(pos, dly, amp, freq, VALID_NTONES, c);
+    printf("[coherent     ]   pair: kernel %.3f  closed form %.3f  in phase %.3f  delay-aligned %.3f deg\n",
+           got, want, inphase, got_al);
+    CHECK(fabs(inphase - want) > 8.0, "the path difference moves the image (else the case cannot tell)");
+    CHECK(fabs(got - want) < 0.01, "the coherent kernel is the closed-form pressure sum, phase included");
+    CHECK(fabs(got_al - inphase) < 0.01, "an alignment delay enters the phase: aligned arrivals add in phase");
+
+    /* through the layout: the proxy's direction is the simulated measurement's, to a few degrees,
+     * where the energy vector is not. A listener 0.7 m off center, DBAP, every target of one ring. */
+    const float mic[3] = { L->ref[0] + 0.7f, L->ref[1], L->ref[2] };
+    double worst = 0.0, sum_c = 0.0, sum_e = 0.0; int n = 0;
+    for (int az = 0; az < 12; ++az) {
+        const double th = 2.0 * M_PI * az / 12.0;
+        const float src[3] = { L->ref[0] + 1.4f * (float)sin(th), L->ref[1], L->ref[2] + 1.4f * (float)cos(th) };
+        ValidCell cell;
+        float ce = 0.f, re = 0.f, sp = 0.f, d[3] = { 0, 0, 0 };
+        if (!valid_cell(L, BWA_PAN_DBAP, NULL, 1, mic, src, fs, c, NCAP, &cell) || !cell.ok) continue;
+        CHECK(valid_coh_proxy(L, BWA_PAN_DBAP, mic, mic, src, 0.f, 0.f, fs, c, &ce, d), "the coherent proxy runs");
+        CHECK(valid_re_proxy(L, BWA_PAN_DBAP, mic, mic, src, 0.f, 0.f, &re, &sp), "the rE proxy runs beside it");
+        double dot = d[0]*cell.measured[0] + d[1]*cell.measured[1] + d[2]*cell.measured[2];
+        if (dot > 1.0) dot = 1.0; else if (dot < -1.0) dot = -1.0;
+        const double off = acos(dot) * 180.0 / M_PI;
+        if (off > worst) worst = off;
+        sum_c += fabs((double)ce - cell.miss_deg); sum_e += fabs((double)re - cell.miss_deg); ++n;
+    }
+    CHECK(n >= 10, "the ring resolves");
+    if (n) {
+        printf("[coherent     ]   DBAP 0.7 m off center, %d targets: coherent direction within %.1f deg of the "
+               "measured one; mean |proxy - miss| coherent %.1f, rE %.1f deg\n", n, worst, sum_c / n, sum_e / n);
+        CHECK(worst < 6.0, "the coherent proxy points where the simulated ZM-1 measured (9.9 deg with the phase dropped)");
+    }
+    test_proxy_trims(L, fs, c);
+    float e = 0.f;
+    CHECK(!valid_coh_proxy(L, BWA_PAN_DBAP, mic, mic, mic, 0.f, 0.f, fs, c, &e, NULL), "a source at the mic is refused");
+    CHECK(!valid_coh_proxy(L, BWA_PAN_DBAP, mic, mic, L->ref, 0.f, 0.f, 0.0, c, &e, NULL), "a zero sample rate is refused");
+}
+
+/* ---- IS THE OPTIMIZER CLIMBING THE RIGHT HILL? ----
+ *
+ * layout_tool optimizes speaker positions against the energy-vector direction error and the Frank
+ * spread. Those are GAIN-domain proxies: a weighted sum of speaker directions, blind to what the
+ * speakers' outputs do to each other at a point. The harness sums real acoustic pressure at 19
+ * capsules. Correlating the two says whether the cheap thing the optimizer maximizes actually
+ * tracks the expensive thing a measurement will report.
+ *
+ * Three direction proxies, on the same cells: the energy vector of the BUS gains, the energy vector
+ * AT THE MIC (valid_re_proxy: g * gain_lin / dl; the layout tool scores g / dl, the same number
+ * wherever gain_lin is 1), and the COHERENT
+ * point model (valid_coh_proxy: the same amplitudes with their arrival phase). And more than one
+ * LAYOUT, because the first two turned out to rank the measurement on one array and not on the
+ * next: a per-panner reading of the default cube alone was the mistake this block now guards.
+ *
+ * Reported POOLED and WITHIN-POSITION, because that distinction is where the published analysis
+ * of this exact question found its answer: a healthy-looking aggregate correlation turned out to
+ * be carried entirely by differences BETWEEN elevation bands, with no skill at ranking directions
+ * within one. A pooled number alone would have hidden that. Reported, never asserted: this is a
+ * property of the array under test, not a contract. */
+#define PX_NLIS 7
+static void proxy_gains(const Layout* L, int panner, const float src[3], const float lis[3], float* out) {
+    memset(out, 0, sizeof(float) * BWA_CHANNELS);
+    if (panner == BWA_PAN_SPCAP) {
+        SpcapState sp; spcap_reset(&sp);
+        spcap_gains(&sp, src, lis, L, 1u, L->spcap_focus, L->spcap_density, 1.0f, out);
+    } else if (panner == BWA_PAN_VBAP) {
+        VbapState vb; vbap_reset(&vb);
+        vbap_gains(&vb, src, lis, L, 1u, 1.0f, out);
+    } else {
+        dbap_gains(src, lis, L, 1.0f, out);
+    }
+}
+/* the bus-gain energy vector seen from `mic`: direction error (deg) and Frank spread (deg) */
+static void bus_re(const Layout* L, const float* g, const float mic[3], const float src[3],
+                   double* err, double* spread) {
+    double rE[3] = { 0, 0, 0 }, es = 0.0;
+    for (uint32_t i = 0; i < L->count; ++i) {
+        const float* sp = L->speakers[i].pos;
+        double dx = sp[0] - mic[0], dy = sp[1] - mic[1], dz = sp[2] - mic[2];
+        double dl = sqrt(dx*dx + dy*dy + dz*dz);
+        if (dl < 0.05) dl = 0.05;
+        double w = (double)g[i] * g[i];
+        rE[0] += w * dx/dl; rE[1] += w * dy/dl; rE[2] += w * dz/dl; es += w;
+    }
+    double rl = sqrt(rE[0]*rE[0] + rE[1]*rE[1] + rE[2]*rE[2]);
+    double tx = src[0] - mic[0], ty = src[1] - mic[1], tz = src[2] - mic[2];
+    double c = (rl > 1e-12) ? (rE[0]*tx + rE[1]*ty + rE[2]*tz) / (rl * sqrt(tx*tx + ty*ty + tz*tz)) : 0.0;
+    if (c > 1.0) c = 1.0; else if (c < -1.0) c = -1.0;
+    double mag = es > 0.0 ? rl / es : 0.0;
+    if (mag > 1.0) mag = 1.0;
+    *err = acos(c) * 180.0 / M_PI;
+    *spread = 186.4 * (1.0 - mag) + 10.7;
+}
+/* `cells` = a finished tracked valid_run over this layout's listeners (NULL: run it here). `off` =
+ * the listener offsets from the layout's reference point. */
+static void proxy_block(const Layout* L, const char* name, const ValidCell* cells, const float (*off)[3],
+                        const float (*tg)[3], float radius, double fs, double c) {
+    enum { NQ = 5 };                                 /* bus dir, at-mic dir, coherent dir, bus spread, at-mic spread */
+    static double mm[PX_NLIS*NTGT], px[NQ][PX_NLIS*NTGT];
+    static float lis[PX_NLIS][3];
+    const int panners[NPAN] = { BWA_PAN_DBAP, BWA_PAN_SPCAP, BWA_PAN_VBAP };
+    for (int i = 0; i < PX_NLIS; ++i)
+        for (int d = 0; d < 3; ++d) lis[i][d] = L->ref[d] + off[i][d];
+    ValidCell* own = NULL;
+    if (!cells) {
+        own = (ValidCell*)malloc(sizeof(ValidCell) * NPAN * PX_NLIS * NTGT);
+        if (!own) { printf("FAIL: out of memory\n"); ++fails; return; }
+        if (valid_run(L, panners, NPAN, NULL, 1, lis, PX_NLIS, tg, NTGT, radius, fs, c, NCAP, own)
+            != NPAN * PX_NLIS * NTGT) { printf("FAIL: proxy sweep on %s\n", name); ++fails; free(own); return; }
+        cells = own;
+    }
+    printf("  proxy vs acoustic measurement, %s (%u speakers; Spearman rho, tracked solve)\n", name, L->count);
+    printf("  %-6s %-10s %8s %8s %8s   %8s %8s   %s\n", "panner", "scope", "bus dir", "mic dir", "coherent",
+           "bus sprd", "mic sprd", "n");
+    for (int p = 0; p < NPAN; ++p) {
+        int all = 0;
+        double wsum[NQ] = { 0 }, wn = 0.0;
+        for (int li = 0; li < PX_NLIS; ++li) {
+            int n = 0;
+            for (int t = 0; t < NTGT; ++t) {
+                const ValidCell* cc = &cells[((size_t)p * PX_NLIS + li) * NTGT + t];
+                if (!cc->ok) continue;
+                float src[3] = { L->ref[0] + radius*tg[t][0], L->ref[1] + radius*tg[t][1], L->ref[2] + radius*tg[t][2] };
+                float re = 0.0f, sp = 0.0f, ce = 0.0f, g[BWA_CHANNELS];
+                if (!valid_re_proxy(L, panners[p], lis[li], lis[li], src, 0.f, 0.f, &re, &sp)) continue;
+                if (!valid_coh_proxy(L, panners[p], lis[li], lis[li], src, 0.f, 0.f, fs, c, &ce, NULL)) continue;
+                proxy_gains(L, panners[p], src, lis[li], g);
+                bus_re(L, g, lis[li], src, &px[0][all + n], &px[3][all + n]);
+                mm[all + n] = cc->miss_deg; px[1][all + n] = re; px[2][all + n] = ce; px[4][all + n] = sp;
+                ++n;
+            }
+            if (n >= 8) {                           /* within-position: no between-position structure */
+                for (int q = 0; q < NQ; ++q) wsum[q] += spearman(mm + all, px[q] + all, n) * n;
+                wn += n;
+            }
+            all += n;
+        }
+        if (all >= 8) {
+            printf("  %-6s %-10s %8.2f %8.2f %8.2f   %8.2f %8.2f   %d\n", pan_name(panners[p]), "pooled",
+                   spearman(mm, px[0], all), spearman(mm, px[1], all), spearman(mm, px[2], all),
+                   spearman(mm, px[3], all), spearman(mm, px[4], all), all);
+            if (wn > 0)
+                printf("  %-6s %-10s %8.2f %8.2f %8.2f   %8.2f %8.2f   %d\n", "", "within-pos",
+                       wsum[0] / wn, wsum[1] / wn, wsum[2] / wn, wsum[3] / wn, wsum[4] / wn, (int)wn);
+        }
+    }
+    printf("\n");
+    free(own);
+}
+
+/* The phantom arm caches one core across cells, and a static room_eq bypass is HELD 0.5 s and then
+ * glides, so without the snap a cell inherits the state the last one left. A long cell 0.8 m off the
+ * seat flips the cuts out; a seat cell straight after it must still render with them in, exactly as
+ * it does on a fresh core. The cuts sit inside the broadband stimulus (700 Hz), so a wrong state is
+ * several dB, not a rounding error. And a far cell renders bypassed outright, the same as the layout
+ * with no cuts at all, because a cell is a listener settled at its position. */
+static double feeds_l2(const float* f, size_t n) {
+    double a = 0; for (size_t i = 0; i < n; ++i) a += (double)f[i] * f[i]; return sqrt(a);
+}
+static void test_engine_room_eq_order(double FS) {
+    static Layout LR, LP; layout_default(&LR); layout_default(&LP);
+    for (uint32_t k = 0; k < LR.count; ++k) {
+        LR.speakers[k].room_eq_count = 1;
+        LR.speakers[k].room_eq[0].fc = 700.f; LR.speakers[k].room_eq[0].gain_db = -12.f; LR.speakers[k].room_eq[0].q = 0.7f;
+    }
+    enum { NS = 8192, NL = 36000 };                    /* NL > the 0.5 s hold: the far cell flips */
+    const size_t nf = (size_t)LR.count * NS;
+    static float far_long[BWA_CHANNELS * NL], seat_after[BWA_CHANNELS * NS], seat_fresh[BWA_CHANNELS * NS];
+    static float far_rq[BWA_CHANNELS * NS], far_plain[BWA_CHANNELS * NS], seat_plain[BWA_CHANNELS * NS];
+    const float seat[3] = { LR.ref[0], LR.ref[1], LR.ref[2] }, far[3] = { LR.ref[0], LR.ref[1], LR.ref[2] + 0.8f };
+    const float src[3]  = { LR.ref[0] + 1.0f, LR.ref[1] + 0.2f, LR.ref[2] - 1.1f };
+    ValidRender r; valid_render_init(&r);
+    int ok = 1;
+    valid_engine_release();
+    ok &= valid_speaker_feeds(&LR, BWA_PAN_DBAP, &r, far,  src, FS, far_long,   NL);
+    ok &= valid_speaker_feeds(&LR, BWA_PAN_DBAP, &r, seat, src, FS, seat_after, NS);
+    valid_engine_release();
+    ok &= valid_speaker_feeds(&LR, BWA_PAN_DBAP, &r, seat, src, FS, seat_fresh, NS);
+    valid_engine_release();
+    ok &= valid_speaker_feeds(&LR, BWA_PAN_DBAP, &r, far,  src, FS, far_rq,     NS);
+    ok &= valid_speaker_feeds(&LP, BWA_PAN_DBAP, &r, far,  src, FS, far_plain,  NS);
+    ok &= valid_speaker_feeds(&LP, BWA_PAN_DBAP, &r, seat, src, FS, seat_plain, NS);
+    valid_engine_release();
+    CHECK(ok, "room_eq order cells render");
+    if (!ok) return;
+    const double la = feeds_l2(seat_after, nf), lf = feeds_l2(seat_fresh, nf);
+    const double lr = feeds_l2(far_rq, nf), lp = feeds_l2(far_plain, nf), ls = feeds_l2(seat_plain, nf);
+    printf("[room_eq order] seat after a far cell %.6f, fresh %.6f; far %.6f vs no cuts %.6f; seat cut %.2f dB\n",
+           la, lf, lr, lp, 20.0 * log10(lf / ls));
+    CHECK(fabs(la / lf - 1.0) < 1e-4, "a seat cell renders the same after a long far cell as on a fresh core");
+    CHECK(fabs(lr / lp - 1.0) < 1e-4, "a far cell renders bypassed outright, like the layout with no cuts");
+    CHECK(20.0 * log10(lf / ls) < -3.0, "...and the seat cell has the cuts in (else the checks are empty)");
+}
+
 static void test_comb_sweep(const Layout* L, double FS, double C) {
     const uint32_t NC = 8192u;                    /* zylia_comb_depth's frame; NCAP is too short */
     enum { NF = 5, NSPK = BWA_CHANNELS, NDIR = 12 };
@@ -794,7 +1158,10 @@ int main(void) {
     test_engine_vs_direct(&L, FS);
     test_engine_determinism(&L, FS, C);
     test_engine_knobs(FS, C);
+    test_engine_room_eq_order(FS);
     test_comb_sweep(&L, FS, C);
+    test_re_proxy_at_ear(&L);
+    test_coh_proxy(&L, FS, C);
 
     float elev[NEL] = { -25.0f, 0.0f, 25.0f };
     static float tg[NTGT][3];
@@ -873,51 +1240,61 @@ int main(void) {
     }
     printf("  (* = interval excludes zero)\n\n");
 
-    /* ---- IS THE OPTIMIZER CLIMBING THE RIGHT HILL? ----
-     *
-     * layout_tool optimizes speaker positions against the energy-vector direction error and the Frank
-     * spread. Those are GAIN-domain proxies: a weighted sum of speaker directions, blind to what the
-     * speakers' outputs do to each other at a point. The harness sums real acoustic pressure at 19
-     * capsules. Correlating the two says whether the cheap thing the optimizer maximizes actually
-     * tracks the expensive thing a measurement will report.
-     *
-     * Reported POOLED and WITHIN-POSITION, because that distinction is where the published analysis
-     * of this exact question found its answer: a healthy-looking aggregate correlation turned out to
-     * be carried entirely by differences BETWEEN elevation bands, with no skill at ranking directions
-     * within one. A pooled number alone would have hidden that. Reported, never asserted — this is a
-     * property of the array under test, not a contract. */
+    /* ---- IS THE OPTIMIZER CLIMBING THE RIGHT HILL? (proxy_block has the argument) ----
+     * Four arrays: the default cube as it comes (no trims, no delays), the cube with the delays a
+     * calibration writes (identical boxes: gain_lin stays 1, arrivals aligned at ref), the cube with
+     * level equalized at ref as well (what a g * dref / dl weighting assumes), and the playgrounds'
+     * dome. */
     {
-        static double mm[16*NTGT], pe[16*NTGT], ps[16*NTGT];
-        printf("  optimizer proxy vs acoustic measurement (Spearman rho, tracked solve)\n");
-        printf("  %-6s %-10s %8s %8s   %s\n", "panner", "scope", "rE dir", "spread", "n");
-        for (int p = 0; p < NPAN; ++p) {
-            int all = 0;
-            double wsum = 0.0, wn = 0.0;
-            for (int li = 0; li < NLIS; ++li) {
-                int n = 0;
-                for (int t = 0; t < NTGT; ++t) {
-                    const ValidCell* c = &tracked[((size_t)p * NLIS + li) * NTGT + t];
-                    if (!c->ok) continue;
-                    float src[3] = { L.ref[0] + RADIUS*tg[t][0],
-                                     L.ref[1] + RADIUS*tg[t][1],
-                                     L.ref[2] + RADIUS*tg[t][2] };
-                    float re = 0.0f, sp = 0.0f;
-                    if (!valid_re_proxy(&L, panners[p], lispos[li], lispos[li], src, 0.f, 0.f, &re, &sp)) continue;
-                    mm[all + n] = c->miss_deg; pe[all + n] = re; ps[all + n] = sp; ++n;
-                }
-                if (n >= 8) {                       /* within-position: no between-position structure */
-                    wsum += spearman(mm + all, pe + all, n) * n; wn += n;
-                }
-                all += n;
+        static float off[PX_NLIS][3];
+        CHECK(NLIS == PX_NLIS, "the proxy block covers the shootout's listener set");
+        for (int i = 0; i < PX_NLIS && i < NLIS; ++i)
+            for (int d = 0; d < 3; ++d) off[i][d] = lispos[i][d] - L.ref[d];
+        proxy_block(&L, "default grid, as built", tracked, off, tg, RADIUS, FS, C);
+
+        static Layout LA;
+        for (int mode = 0; mode < 2; ++mode) {
+            LA = L;
+            double dmax = 0.0, dref[BWA_CHANNELS];
+            for (uint32_t i = 0; i < LA.count; ++i) {
+                const float* q = LA.speakers[i].pos;
+                dref[i] = sqrt(pow(q[0]-LA.ref[0], 2) + pow(q[1]-LA.ref[1], 2) + pow(q[2]-LA.ref[2], 2));
+                if (dref[i] > dmax) dmax = dref[i];
             }
-            if (all >= 8) {
-                printf("  %-6s %-10s %8.2f %8.2f   %d\n", pan_name(panners[p]), "pooled",
-                       spearman(mm, pe, all), spearman(mm, ps, all), all);
-                if (wn > 0)
-                    printf("  %-6s %-10s %8.2f %8s   %d\n", "", "within-pos", wsum / wn, "-", (int)wn);
+            uint32_t md = 0;
+            for (uint32_t i = 0; i < LA.count; ++i) {
+                if (mode == 1) LA.speakers[i].gain_lin = (float)(dref[i] / dmax);
+                LA.speakers[i].delay_samples = (uint32_t)((dmax - dref[i]) / C * FS + 0.5);
+                if (LA.speakers[i].delay_samples > md) md = LA.speakers[i].delay_samples;
             }
+            LA.max_delay_samples = md;
+            proxy_block(&LA, mode ? "default grid, delays + level equalized at ref" : "default grid, delays aligned",
+                        NULL, off, tg, RADIUS, FS, C);
         }
-        printf("\n");
+
+        /* the configured source path first (ctest's CWD is not a contract), then the CWD guesses
+         * for a binary run by hand or on a device */
+        const char* cands[] = {
+#ifdef BWA_TEST_DOME_JSON
+                                BWA_TEST_DOME_JSON,
+#endif
+                                "examples/dome_24.json", "../examples/dome_24.json",
+                                "../../examples/dome_24.json", "../../../examples/dome_24.json" };
+        int found = 0;
+        for (int i = 0; i < (int)(sizeof cands / sizeof cands[0]) && !found; ++i) {
+            FILE* f = fopen(cands[i], "rb");
+            if (!f) continue;
+            fclose(f);
+            char err[256] = { 0 };
+            found = 1;
+            if (layout_load(cands[i], 48000u, &LA, err, sizeof err))
+                proxy_block(&LA, "examples/dome_24.json", NULL, off, tg, RADIUS, FS, C);
+            else CHECK(0, err[0] ? err : "load examples/dome_24.json");
+        }
+#ifdef BWA_TEST_DOME_JSON
+        CHECK(found, "examples/dome_24.json is at the configured source path");
+#endif
+        if (!found) printf("  note: examples/dome_24.json not found from CWD; its proxy block is skipped\n\n");
     }
 
     /* ---- the physical reference arm ----

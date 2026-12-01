@@ -89,7 +89,7 @@ classdef Const
         TEST_SINE  = 1
         TEST_NOISE = 2
 
-        % Point-source panner (bwa_panner). DBAP is the moving-observer default.
+        % Point-source panner (bwa_panner). DBAP is the default; all three track the listener.
         PAN_DBAP  = 0
         PAN_SPCAP = 1
         PAN_VBAP  = 2
