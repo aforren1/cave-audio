@@ -4,6 +4,8 @@ All notable changes to `com.brainworks.bw_audio`.
 
 ## [Unreleased]
 
+## [0.25.0]
+
 ### Changed: every play fades in over a fixed 5 ms raised cosine
 
 - A play's onset used to be a linear gain ramp from the start sample to the end of its first
