@@ -69,6 +69,7 @@ namespace BwAudio
         Vector2 _extent;
         float _attRef, _attRolloff, _attMin;   // SetAttenuationOverride mirror (standing state, like _extent)
         int _channel = Bwa.CHANNEL_AUTO;       // direct output-channel route (standing state; see Channel)
+        bool _onsetRamp = true;                // the 5 ms onset envelope (standing state; see OnsetRamp)
         bool _attSet;
         Engine _owner;                         // the Engine this source was created under
 
@@ -207,6 +208,7 @@ namespace BwAudio
             // Standing script-set state that is not a desc field, replayed like Extent so a re-enable
             // does not silently put a reference source back on the panner mid-experiment.
             if (_channel != Bwa.CHANNEL_AUTO) Bwa.bwa_source_set_channel(engine.Handle, _src, _channel);
+            if (!_onsetRamp) Bwa.bwa_source_set_onset_ramp(engine.Handle, _src, false);
             ApplyExtraSettings();
             SyncTransform();
             // A Paused set before the voice existed is kept, not reset (OnDisable resets it).
@@ -438,6 +440,29 @@ namespace BwAudio
             }
         }
 
+        /// <summary>The ONSET ENVELOPE (default true): every play fades in over a fixed 5 ms raised cosine
+        /// from its start sample, the same samples at any block size and wherever a PlayAt start falls in
+        /// its block. Set false for VERBATIM playback: the asset's samples exactly, from the start sample,
+        /// for a stimulus with its own designed onset or an audio/visual sync probe.
+        /// <para>Onset only: Stop, Paused, seeks and fades still ramp. With it off an asset that does not
+        /// begin at zero clicks, so leave it on for content.</para>
+        /// <para>Verbatim is exact only if the gain targets are right in the first block.
+        /// <c>Emitter.Play</c> pushes the play at once and the frame's commit comes later, so the first
+        /// block uses the previously committed position. Pair it with <see cref="Channel"/> (a dry route
+        /// that ignores position), or use <c>PlayAt</c> a few blocks ahead.</para>
+        /// <para>Script-only, like Channel: an experimental condition, not authored configuration. It
+        /// survives a Play and is replayed across a re-enable.</para>
+        /// </summary>
+        public bool OnsetRamp
+        {
+            get => _onsetRamp;
+            set
+            {
+                _onsetRamp = value;
+                if (Live) Bwa.bwa_source_set_onset_ramp(Eng, _src, value);
+            }
+        }
+
         /// <summary>Drive occlusion from GAME LOGIC instead of the ray-traced sim — a door the gameplay
         /// knows about, underwater, muffled-by-menu. Works WITHOUT the Steam Audio build. `level` is
         /// broadband transmittance (1 = clear .. 0 = blocked); `bands` is an optional low/mid/high tilt in
@@ -509,7 +534,7 @@ namespace BwAudio
         /// inspector fields, and push the lot in one call. This is also the source RESET the API had no
         /// way to express before — <c>ApplyPreset(BwaSourceKind.Default)</c>.
         /// <para>Nothing in the preset table is measured. A kind differs from Default only where a doc
-        /// already argues the case (https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md, "What each preset rests on"), so treat it as a starting
+        /// already argues the case (https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md, "What each preset rests on"), so treat it as a starting
         /// point and edit what you disagree with.</para></summary>
         public void ApplyPreset(BwaSourceKind kind)
         {

@@ -3,7 +3,7 @@
 // Pure marshalling layer, no Unity dependency (so it compiles + can be unit-tested standalone; the
 // MonoBehaviour wrappers live in Engine.cs / Emitter.cs). Drop bw_audio.dll in
 // Assets/Plugins/. THREADING: every call must come from ONE thread (Unity's main thread); the
-// per-frame calls are non-blocking. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md + https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/concurrency.md.
+// per-frame calls are non-blocking. See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md + https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/concurrency.md.
 //
 // Marshalling rules that matter here:
 //   * C `bool` is 1 byte  -> [MarshalAs(UnmanagedType.I1)].
@@ -40,7 +40,7 @@ namespace BwAudio
 
     /// <summary>Mirrors bwa_source_kind: what a source IS, which is what bwa_source_preset fills a
     /// complete BwaSourceDesc for. Nothing in the preset table is measured — a kind differs from
-    /// Default only where a doc already argues the case. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md, "What each preset rests on".</summary>
+    /// Default only where a doc already argues the case. See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md, "What each preset rests on".</summary>
     public enum BwaSourceKind : int { Default = 0, Prop = 1, Voice = 2, Ambience = 3, Ui = 4 }
 
     /// <summary>Mirrors bwa_material_type: the engine's built-in acoustic materials, in ABI order
@@ -86,7 +86,7 @@ namespace BwAudio
     /// open sets the device's rate or fails), and its buffer already is the engine block.
     /// DeepBuffer asks for a deeper output buffer. Only the browser sink uses it, so it is a no-op
     /// on every backend Unity reaches; it is here so the enum mirrors the ABI.
-    /// https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md's "Latency classes" maps PsychPortAudio's 0..4 onto these.</summary>
+    /// https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md's "Latency classes" maps PsychPortAudio's 0..4 onto these.</summary>
     [System.Flags]
     public enum BwaSinkFlags : uint { None = 0, Exclusive = 0x1, ExactRate = 0x2, TightBuffer = 0x4, DeepBuffer = 0x8 }
 
@@ -169,6 +169,13 @@ namespace BwAudio
         // engine keeps rendering from the host clock, so clocks and playheads stay live, and the
         // audio is SILENT. Nothing reopens on its own — Stop() then Start(), or leave it.
         public uint deviceLost;
+        // The rest describe the RENDER and are filled under any sink. Static room_eq (bwa_calibrate
+        // --room-eq) is room correction at ONE point: the engine bypasses it while the listener is
+        // more than 0.25 m off that point or an extra listener is set, and re-engages it under
+        // 0.15 m, each after 0.5 s, gliding both ways.
+        public ulong roomEqBypasses;  // times the static room_eq cuts went to bypass since start
+        public uint  roomEqBypassed;  // nonzero: the static room_eq cuts are bypassed now (or gliding out)
+        public uint  eqRoomMeasured;  // nonzero: the layout's eq filters are room-measured (--room-eq) and never bypassed
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -380,6 +387,11 @@ namespace BwAudio
         /// <summary>BWA_CHANNEL_AUTO: the value <see cref="bwa_source_set_channel"/> takes to put a source
         /// back on the panner.</summary>
         public const int CHANNEL_AUTO = -1;
+        // The 5 ms ONSET ENVELOPE (default on): every play fades in over a fixed raised cosine from its
+        // start sample, the same at any block size or start offset. Off = verbatim playback, the asset's
+        // samples exactly from the start sample (an asset not starting at zero clicks). Onset only: stop,
+        // pause, seek and fades still ramp. Sticky across plays.
+        [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_source_set_onset_ramp(IntPtr e, uint s, [MarshalAs(UnmanagedType.I1)] bool on);
         [DllImport(DLL, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool bwa_source_is_playing(IntPtr e, uint s);
         // Content playhead in engine-rate frames (latest-wins readback, ~one block of lag): freezes under
         // pause, lands where seek lands, follows pitch at the actual rate; streamed sounds report frames
@@ -423,6 +435,8 @@ namespace BwAudio
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_bed_destroy(IntPtr e, uint b);
         // same voice machinery as the bwa_source_* calls of the same name, bed-named (a bed IS a voice)
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_bed_stop_at(IntPtr e, uint b, ulong stopSample);
+        // the 5 ms onset envelope's opt-out, bed-typed (bwa_source_set_onset_ramp's rules; sticky)
+        [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_bed_set_onset_ramp(IntPtr e, uint b, [MarshalAs(UnmanagedType.I1)] bool on);
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_bed_fade_to(IntPtr e, uint b, float gain, float seconds);
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_bed_fade_out(IntPtr e, uint b, float seconds);
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_bed_set_paused(IntPtr e, uint b, [MarshalAs(UnmanagedType.I1)] bool paused);
@@ -550,7 +564,7 @@ namespace BwAudio
         // values and struct layouts only WITHIN a major.minor, so a DLL with a different major.minor may
         // marshal every struct in this file wrong — silent corruption, not a crash. tools/release.ps1
         // rewrites this line with the header's defines, and CI fails a push where the two disagree.
-        public const uint BoundVersion = (0u << 16) | (24u << 8) | 0u;   // 0.24.0
+        public const uint BoundVersion = (0u << 16) | (25u << 8) | 0u;   // 0.25.0
 
         /// <summary>A packed BWA_VERSION as "major.minor.patch", for logs.</summary>
         public static string VersionString(uint v) => (v >> 16) + "." + ((v >> 8) & 0xFF) + "." + (v & 0xFF);
@@ -566,14 +580,19 @@ namespace BwAudio
         [DllImport(DLL, CallingConvention = CC)] public static extern uint bwa_get_bus_levels(IntPtr e, [Out] float[] peaks, uint cap);
         // Last block's ACTIVE voice count (a voice-pool gauge for a HUD next to the meters); 0 until audio runs.
         [DllImport(DLL, CallingConvention = CC)] public static extern uint bwa_get_active_voices(IntPtr e);
-        // Panner selection (load-time, or live — the switch is atomic): DBAP (moving observer, default),
-        // SPCAP or VBAP (both fixed-observer sweet-spot panners).
+        // Panner selection (load-time, or live — the switch is atomic): DBAP (default), SPCAP
+        // (recommended) or VBAP. All three re-solve at the tracked listener every block.
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_set_panner(IntPtr e, BwaPanner panner);
         // SPCAP's two tuning exponents (inert under DBAP/VBAP; live). focus = lobe sharpness: higher
         // concentrates a source on fewer speakers, lower spreads it. density = the placement-correction
         // kernel exponent (2 is the default and rarely worth moving). Pass <= 0 for either to revert THAT
         // one to its default — focus falls back to a value derived from the array geometry.
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_set_spcap_focus(IntPtr e, float focus, float density);
+        // DBAP's direction exponent p (inert under SPCAP/VBAP; live): the speaker weight toward the source's
+        // bearing is ((1 + cos)/2)^p. 1 is the default cardioid; larger narrows the lobe and takes energy off
+        // the speakers behind the listener (4 is the candidate under trial). <= 0 reverts to 1; clamped to
+        // 64; NaN/Inf ignored. Not a BwaTuning field.
+        [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_set_dbap_direction_exponent(IntPtr e, float p);
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_set_dual_band(IntPtr e, [MarshalAs(UnmanagedType.I1)] bool on);
         // Compensated amplitude panning on that low band. REQUIRES dual band (the low band is the only
         // thing it touches). Constrains the interaural component of the summed field to a real source's,
