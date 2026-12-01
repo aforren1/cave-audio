@@ -128,6 +128,16 @@ public:
 	void SetChannel(int32 InChannel);
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
 	int32 GetChannel() const { return Channel; }
+	/** The 5 ms onset envelope (default on): every play fades in over a fixed raised cosine from
+	 *  its start sample, the same at any block size or start offset. Off = verbatim playback, the
+	 *  asset's samples exactly from the start sample; an asset that does not begin at zero clicks.
+	 *  Onset only; stop, pause, seek and fades still ramp. The first block uses the position
+	 *  committed before the play: pair verbatim playback with SetChannel, or PlayAt a few blocks
+	 *  ahead. Survives a play; kept when there is no voice yet. */
+	UFUNCTION(BlueprintCallable, Category = "BwAudio")
+	void SetOnsetRamp(bool bOn);
+	UFUNCTION(BlueprintPure, Category = "BwAudio")
+	bool GetOnsetRamp() const { return bOnsetRamp; }
 	/** Drive occlusion from game logic: Level 1 = clear .. 0 = blocked, with a low/mid/high tilt.
 	 *  Do not also tick Occlusion: the sim would overwrite it. */
 	UFUNCTION(BlueprintCallable, Category = "BwAudio")
@@ -202,6 +212,7 @@ private:
 	float AttRef = 0.f, AttRolloff = 0.f, AttMin = 0.f;
 	bool bAttSet = false;
 	int32 Channel = -1;
+	bool bOnsetRamp = true;
 };
 
 /** A positional sound source that plays a file. */

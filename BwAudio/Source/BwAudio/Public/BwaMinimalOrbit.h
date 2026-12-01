@@ -1,5 +1,5 @@
 // BwaMinimalOrbit.h - the minimal example, the same demo every binding of this engine ships
-// (https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/integration.md, "The minimal example"; examples/minimal.c is the reference copy). A click
+// (https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/integration.md, "The minimal example"; examples/minimal.c is the reference copy). A click
 // orbits the listener's head at ear height, 2 m out, one lap in 6 s, in the binaural profile.
 // With headphones on it travels: in front, past the LEFT ear, behind, past the right ear.
 //

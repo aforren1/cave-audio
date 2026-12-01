@@ -107,7 +107,7 @@ The build fails early, with a message that names these paths, when a file is mis
 >   application to third parties.
 > - **To ship**, the application needs an engine that is not under GPLv3: a build with the ASIO
 >   SDK under Steinberg's proprietary license, and `bw_audio` and these plugins under other terms
->   from their copyright holder. See [`docs/build.md`](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/build.md).
+>   from their copyright holder. See [`docs/build.md`](https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/build.md).
 >
 > This is a summary and not legal advice. Read the current
 > [Unreal Engine EULA](https://www.unrealengine.com/eula/unreal) before you distribute anything.
@@ -197,7 +197,7 @@ audio with one of the two ways above.
 Hear it first: place a **BwAudio Minimal Orbit** actor in an empty level and press Play. A click
 orbits your head for six seconds, in the binaural profile, on the default output device, whatever
 the project's machine settings are. It is the
-same demo every binding of this engine ships (see [docs/integration.md](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/integration.md),
+same demo every binding of this engine ships (see [docs/integration.md](https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/integration.md),
 "The minimal example"), so the bindings can be compared by ear. It needs no audio file.
 
 Then set up a level: **Tools > BwAudio > Create CAVE Rig**. It creates:
@@ -514,7 +514,7 @@ The command line is the other way to get sound at a desk, for one launch and wit
 `-BwaProfile=Binaural -BwaSink=Auto -BwaDevice=default`. It does not turn the tracker off. In a
 level with **Feed Listener** off, the engine then tries to connect to Motive.
 
-[docs/integration.md](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/integration.md#test-a-rig-scene-at-your-desk) lists what the
+[docs/integration.md](https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/integration.md#test-a-rig-scene-at-your-desk) lists what the
 device check can and cannot see.
 
 ### A cluster rehearsal at a desk

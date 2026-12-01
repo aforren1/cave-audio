@@ -79,6 +79,13 @@ public:
 	void SetPaused(bool bInPaused);
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
 	bool IsPaused() const { return bPaused; }
+	/** The 5 ms onset envelope (default on), the source component's rules: every play fades the whole
+	 *  field in over a fixed raised cosine. Off = verbatim playback of the bed's channels from the
+	 *  start sample. Survives a play; kept when there is no voice yet. */
+	UFUNCTION(BlueprintCallable, Category = "BwAudio")
+	void SetOnsetRamp(bool bOn);
+	UFUNCTION(BlueprintPure, Category = "BwAudio")
+	bool GetOnsetRamp() const { return bOnsetRamp; }
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
 	bool IsPlaying() const;
 	UFUNCTION(BlueprintPure, Category = "BwAudio")
@@ -122,6 +129,7 @@ private:
 	uint32 Bed = 0;
 	bool bCreated = false;
 	bool bPaused = false;
+	bool bOnsetRamp = true;
 	bool bAutoPlayDone = false;
 	uint32 Pending = 0;
 	int32 RoomRevision = -1;

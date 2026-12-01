@@ -65,7 +65,7 @@ ENUM_CLASS_FLAGS(EBwaSinkFlags);
 UENUM(BlueprintType)
 enum class EBwaPanner : uint8
 {
-	/** Listener-relative, for a moving observer: the CAVE case. */
+	/** The default. All three panners re-solve at the tracked listener every block. */
 	Dbap = 0 UMETA(DisplayName = "DBAP"),
 	Spcap = 1 UMETA(DisplayName = "SPCAP"),
 	Vbap = 2 UMETA(DisplayName = "VBAP"),
@@ -292,6 +292,13 @@ struct FBwaHealth
 	UPROPERTY(BlueprintReadOnly, Category = "BwAudio") int64 StreamStarves = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "BwAudio") float PeakLoad = 0.f;
 	UPROPERTY(BlueprintReadOnly, Category = "BwAudio") bool bDeviceLost = false;
+	/** The static room_eq cuts are bypassed now: the listener is off their one measurement point, or
+	 *  an extra listener is set. Filled whatever bValid says. */
+	UPROPERTY(BlueprintReadOnly, Category = "BwAudio") bool bRoomEqBypassed = false;
+	/** Times the static room_eq cuts went to bypass since start. */
+	UPROPERTY(BlueprintReadOnly, Category = "BwAudio") int64 RoomEqBypasses = 0;
+	/** The layout's eq filters are room-measured (--room-eq): room correction at one point, never bypassed. */
+	UPROPERTY(BlueprintReadOnly, Category = "BwAudio") bool bEqRoomMeasured = false;
 };
 
 /** bwa_clock_model: how fast the device clock runs against the host clock. */

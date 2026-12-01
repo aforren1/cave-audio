@@ -9,7 +9,7 @@
  * audio buffers cross this boundary, only control (sound triggers, source
  * positions, the listener pose).
  *
- * Usage docs: https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md - quickstart, profiles, the threading contract,
+ * Usage docs: https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md - quickstart, profiles, the threading contract,
  * coordinates, error handling, environment variables, and the per-call
  * reference. examples/minimal.c runs the whole client lifecycle; examples/ambisonic.c
  * walks the bed API (AmbiX/FuMa, rotation, renderer/max-rE A/Bs); examples/streaming.c
@@ -21,7 +21,7 @@
  * beside this one), types are lowercase snake_case, config structs are `_desc`,
  * constants are `BWA_`. Internal (non-exported) code shares the same prefix.
  *
- * THREADING CONTRACT (see https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/concurrency.md - this is load-bearing):
+ * THREADING CONTRACT (see https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/concurrency.md - this is load-bearing):
  *   - All bwa_* calls must come from ONE control thread (the engine main thread).
  *   - Every per-frame call is non-blocking: it encodes a command onto an SPSC
  *     ring that the audio thread drains. It does NOT touch DSP state.
@@ -34,8 +34,8 @@
  * geometry, and position arrays are copied at call time). Returned pointers are
  * engine-owned. Each call's comment states their lifetime.
  *
- * LICENSING NOTE: links the Steinberg ASIO SDK (GPLv3 option, see https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/build.md)
- * and Steam Audio. Distribution implications are copyleft - read https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/build.md.
+ * LICENSING NOTE: links the Steinberg ASIO SDK (GPLv3 option, see https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/build.md)
+ * and Steam Audio. Distribution implications are copyleft - read https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/build.md.
  */
 #ifndef BW_AUDIO_H
 #define BW_AUDIO_H
@@ -55,7 +55,7 @@ extern "C" {
  * CMake package and bwa_get_version() all answer the same number a GitHub release carries. Do not
  * edit them by hand; a release moves them, and a patch release moves them too. */
 #define BWA_VERSION_MAJOR 0
-#define BWA_VERSION_MINOR 24
+#define BWA_VERSION_MINOR 25
 #define BWA_VERSION_PATCH 0
 #define BWA_VERSION ((BWA_VERSION_MAJOR << 16) | (BWA_VERSION_MINOR << 8) | BWA_VERSION_PATCH)
 
@@ -121,7 +121,7 @@ typedef enum {
  * (the designer already chose the per-order gains). Selecting LAYOUT with a layout that has no
  * `bed_decode` leaves bwa_create usable (reason in bwa_last_error) and makes bwa_start refuse
  * with BWA_ERR_LAYOUT. Affects the ambisonic + reflection BEDS only (and the FDN tail), not the
- * point-source panner. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/spatialization.md. */
+ * point-source panner. See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/spatialization.md. */
 /* Diffuse-bed SH->speaker decoder. Value 0 is RESERVED for default-init (the sokol convention): a
  * zero-filled bwa_desc means "whatever the engine currently defaults to", not a named algorithm, so
  * the default can move without an ABI break and without silently re-pointing callers who did pick
@@ -143,7 +143,7 @@ typedef enum { BWA_DECODE_DEFAULT = 0,   /* reserved: the engine's current defau
  * the offline sink (CI, profiling, tracking-only tools). MANUAL creates no device and no thread.
  * bwa_get_audio_backend reports what actually opened. The headphone profiles also name the decode
  * in use, "(steam HRTF ...)" or "(simple-pan ...)". The HRTF decode falls back to the simple pan
- * silently, and a by-ear report needs to know which ran. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/backends.md. */
+ * silently, and a by-ear report needs to know which ran. See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/backends.md. */
 typedef enum { BWA_SINK_AUTO = 0, BWA_SINK_ASIO = 1, BWA_SINK_NULL = 2,
                BWA_SINK_MANUAL = 3, /* no device/thread - pump blocks yourself with bwa_render_block */
                BWA_SINK_WASAPI = 4, /* Windows shared-mode (or exclusive, see BWA_SINK_FLAG_EXCLUSIVE) */
@@ -169,7 +169,7 @@ typedef enum { BWA_SINK_AUTO = 0, BWA_SINK_ASIO = 1, BWA_SINK_NULL = 2,
  * resampling, comfortably-buffered device gives you for free. None of them reaches the CAVE_BOTH
  * monitor: like `device`, they describe the PRIMARY device only (the monitor opens the platform
  * default shared, with no flags, which is the whole reason cave_both can hold an ASIO array and a
- * WASAPI headphone endpoint at once). https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md's "Latency classes" maps these onto
+ * WASAPI headphone endpoint at once). https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md's "Latency classes" maps these onto
  * PsychPortAudio's 0..4 if you are porting a psychophysics rig.
  *
  * EXCLUSIVE takes the endpoint away from EVERY OTHER APPLICATION on the machine - a VR runtime,
@@ -184,7 +184,7 @@ typedef enum { BWA_SINK_AUTO = 0, BWA_SINK_ASIO = 1, BWA_SINK_NULL = 2,
  * EXACT_RATE refuses a device that cannot run at bwa_desc.sample_rate: the open FAILS naming both
  * rates instead of accepting the OS's resampler. The ARRAY sinks already behave this way; this
  * flag extends the same strictness to the headphone sinks, where the default is to accept a
- * resampled rate and report the degradation through bwa_last_error (https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/backends.md rule 6).
+ * resampled rate and report the degradation through bwa_last_error (https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/backends.md rule 6).
  * Use it when a measured rate is part of the experiment, not a preference.
  *   WASAPI: shared mode drops AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM and demands that
  *           IsFormatSupported take the rate as-is; exclusive mode already demanded it.
@@ -239,7 +239,7 @@ typedef struct {
      * It names the PRIMARY device only. Under CAVE_BOTH that is the array; the monitor opens the
      * platform default on its own, because a name that belongs to the array's driver would be
      * skipped by every backend the monitor could use and leave it silent. Pinning the monitor's
-     * endpoint wants a field of its own and does not have one yet (https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/backend-development.md).
+     * endpoint wants a field of its own and does not have one yet (https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/backend-development.md).
      * `asio_driver` is the legacy spelling of the same field and still compiles. */
     union {
         const char* device;
@@ -492,7 +492,7 @@ BWA_API void     bwa_source_destroy(bwa_engine* e, bwa_source s);
 BWA_API void     bwa_source_set_priority(bwa_engine* e, bwa_source s, int priority);
 /* ROOM space, right-handed, meters. Each axis must be finite and within +/-1e6 m; outside that the
  * call is a silent no-op and the previous position stands (the same bound guards every position the
- * ABI takes - https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md, "Coordinates have a range, not just a finiteness rule").
+ * ABI takes - https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md, "Coordinates have a range, not just a finiteness rule").
  * Commit-gated: takes effect at the next bwa_commit. */
 BWA_API void     bwa_source_set_pos(bwa_engine* e, bwa_source s, float x, float y, float z);
 BWA_API void     bwa_source_set_gain(bwa_engine* e, bwa_source s, float linear);
@@ -535,9 +535,25 @@ BWA_API void     bwa_stop_all        (bwa_engine* e);
  * it (the stream ring is sequential); beds are unaffected. Per-frame-safe. */
 BWA_API void     bwa_source_set_pitch(bwa_engine* e, bwa_source s, float rate);
 /* Play `snd` on this source (looping or one-shot). Play on an already-playing source RESTARTS it
- * (new sound, un-paused, from frame 0). The start is click-free: the per-channel gains ramp up from
- * silence over the first block (~5 ms), so re-triggering a source whose asset doesn't begin near
- * zero never pops. It is the same one-block ramp bwa_source_stop uses to fade out. */
+ * (new sound, un-paused, from frame 0). The start is click-free: every play fades in over a FIXED
+ * 5 ms raised cosine, 0.5 - 0.5 cos(pi k / L) for output frame k after the start sample, with
+ * L = round(0.005 x sample rate) (240 at 48 kHz). The start sample itself is exactly 0 and the play
+ * is at full gain from frame L on. The shape does not depend on the block size or on where a
+ * scheduled start falls in its block, so every onset is the same samples. The voice's other gains
+ * (panning, occlusion, directivity, the sends) start at their current targets instead of ramping
+ * from 0, so the envelope is the only onset shaping, and the NEW onset never pops even when the
+ * asset does not begin near zero. The OLD content does: a play on a source that is still sounding
+ * cuts what it was playing at the block boundary with no fade-out, and that step clicks (a full-scale
+ * one for a sustained full-scale sound). To re-trigger cleanly, alternate between two sources, or
+ * stop (or fade out) and play only once the fade has landed: bwa_poll_ended reports it, and a stop
+ * and a play that reach the engine in the same block are just a play. (Under the Steam sim a
+ * source's FIRST play has no occlusion result yet: it starts clear and ramps once the sim publishes. Early reflections keep their own ramp, since the
+ * previous play's reflections may still be ringing.) Counted in output frames, so
+ * bwa_source_set_pitch does not stretch it; a stream's envelope starts at its first delivered
+ * sample, not during an underrun before it.
+ * bwa_source_set_onset_ramp turns it off per source for verbatim playback. Stop, pause, seek and
+ * fades keep their one-block ramps. Beds (bwa_bed_play) take the same envelope on every SH channel
+ * before the decode, so the whole field fades in together; bwa_bed_set_onset_ramp is their opt-out. */
 BWA_API void     bwa_source_play(bwa_engine* e, bwa_source s, bwa_sound snd, bool loop);
 /* Sample-accurate scheduled play: begin output exactly when the engine's dsp clock reaches
  * `start_sample` (the voice is silent until then, then starts at the precise in-block sample).
@@ -663,7 +679,7 @@ BWA_API uint32_t bwa_poll_looped(bwa_engine* e, bwa_source* out, uint32_t cap, u
  * slips it, like the audible clock). A finished non-loop voice keeps its final value; an idle
  * voice, a play_at still held silent, or a stale handle reads 0. Block-granular latest-wins
  * readback like is_playing - for tighter-than-a-block timing use bwa_get_dsp_time_frames arithmetic.
- * The full contract: https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md, "The playhead is a poll too". */
+ * The full contract: https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md, "The playhead is a poll too". */
 BWA_API uint64_t bwa_source_get_playhead_frames(bwa_engine* e, bwa_source s);
 /* Fire-and-forget: an internal transient voice at (x,y,z), recycled when the sound ends - no
  * handle to manage. Default priority, and it never STEALS: with the voice pool (or the command
@@ -688,7 +704,7 @@ BWA_API uint64_t bwa_get_dsp_time_frames(bwa_engine* e);
  * your own monotonic clock and refresh the offset per frame (clocks drift ~ppm). Returns false
  * (outputs untouched) until a host-stamped block renders; the manual sink stamps a nominal,
  * wall-free time (exact for arithmetic, not real wall time). Lock-free.
- * Full recipe (epochs, graphics-side events, Unity helpers): https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md,
+ * Full recipe (epochs, graphics-side events, Unity helpers): https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md,
  * "Land a sound on a visual event". */
 BWA_API bool     bwa_get_clock(bwa_engine* e, uint64_t* dsp_sample, uint64_t* host_time_ns);
 /* A direct read of the clock bwa_get_clock's host_time_ns is stamped with: nanoseconds, the same
@@ -705,7 +721,7 @@ BWA_API bool     bwa_get_clock(bwa_engine* e, uint64_t* dsp_sample, uint64_t* ho
  * one sandwich is enough, and you can repeat it whenever you want a tighter bound or a fresh
  * anchor. The alternative, a decaying max over the per-block bwa_get_clock stamps, stays valid and
  * is the fallback for a caller who cannot reach this call (an older DLL, or a host whose clock is
- * only readable from another process). See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md, "Land a sound on a visual event".
+ * only readable from another process). See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md, "Land a sound on a visual event".
  *
  * Whether your own clock IS this clock: on Windows and macOS most "high-resolution" clocks are,
  * because there is only one such counter (Python time.perf_counter is QPC on Windows and mach on
@@ -759,13 +775,13 @@ BWA_API bool     bwa_get_clock_model(bwa_engine* e, bwa_clock_model* out);
  * (ASIOGetLatencies - the Digiface includes its Dante buffering; on CoreAudio the device latency,
  * its safety offset, the stream latency and the IO buffer): audio scheduled for dsp time T
  * is HEARD at T + latency. The audio half of AV alignment (the video half - display delay - you
- * measure once; https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md). 0 = unknown or no physical output (null sink, or before
+ * measure once; https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md). 0 = unknown or no physical output (null sink, or before
  * bwa_start). Constant while the device is open, with one exception: on CoreAudio it follows the
  * device's IO buffer, which belongs to the whole process, so a second engine or a host engine
  * that resizes that buffer moves this number to match. */
 BWA_API uint32_t bwa_get_output_latency_frames(bwa_engine* e);
 
-/* ---- procedural (push) sources: engine-generated audio, no file (full story: https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md,
+/* ---- procedural (push) sources: engine-generated audio, no file (full story: https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md,
  *      "Procedural (push) sources") ----
  * bwa_source_create_push returns a source whose voice plays mono float PCM you PUSH at the engine
  * rate through a per-source ring (65536 frames, ~1.37 s at 48 kHz). A normal source otherwise:
@@ -836,6 +852,10 @@ BWA_API void  bwa_bed_destroy(bwa_engine* e, bwa_bed b);
  * bwa_source_desc tier (preset / create_desc / apply / get_desc) - that struct is a point-source
  * configuration. Pitch is a no-op on beds (see bwa_source_set_pitch). */
 BWA_API void  bwa_bed_stop_at(bwa_engine* e, bwa_bed b, uint64_t stop_sample);
+/* The onset envelope's opt-out, bed-typed: bwa_source_set_onset_ramp's semantics (sticky, applies
+ * at the play's first block, a gate-moving first block keeps the envelope). Off plays the bed's SH
+ * channels verbatim from the start sample. */
+BWA_API void  bwa_bed_set_onset_ramp(bwa_engine* e, bwa_bed b, bool on);
 BWA_API void  bwa_bed_fade_to (bwa_engine* e, bwa_bed b, float gain, float seconds);
 BWA_API void  bwa_bed_fade_out(bwa_engine* e, bwa_bed b, float seconds);
 BWA_API void  bwa_bed_set_paused(bwa_engine* e, bwa_bed b, bool paused);
@@ -897,7 +917,7 @@ BWA_API void     bwa_scene_set_mesh_mat(bwa_engine* e, const float* verts, int n
  * re-solves its images next block (gains ramp, delays glide - a room change bends, not clicks).
  * With the SDK a live call also pays the walls' own (12-triangle) BVH rebuild.
  * One room at a time: this replaces any box or ground set before it, walls included. To remove it,
- * bwa_scene_clear_room. Why it is built this way: https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md, "Materials and scene geometry". */
+ * bwa_scene_clear_room. Why it is built this way: https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md, "Materials and scene geometry". */
 BWA_API void     bwa_scene_set_box(bwa_engine* e, float w, float h, float d, const bwa_material faces[6]);
 /* The image-source shoebox ONLY: same arguments as bwa_scene_set_box, but it puts no walls in the
  * ray-traced scene. Use it when you put the box's walls into your own bwa_scene_set_mesh_mat
@@ -956,7 +976,7 @@ BWA_API void     bwa_scene_set_pressure_release(bwa_engine* e, uint32_t face_mas
  * transform. The engine commits the static mesh above once (BVH built once). A dynamic mesh is a
  * rigid INSTANCE of its own sub-scene, so moving it is a cheap top-level BVH refit, not a rebuild.
  * Occlusion and REAL-TIME reflections/pathing pick up the motion on their next sim tick (~10-30 Hz);
- * BAKED reflections/pathing do NOT (the bake froze the geometry - see https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/materials.md).
+ * BAKED reflections/pathing do NOT (the bake froze the geometry - see https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/materials.md).
  *
  * add: geometry is in the mover's LOCAL space (meters, CCW), placed by set_dynamic_transform; one
  * `material` token covers every triangle. Returns a handle >= 0, or -1 (no SDK / bad geometry / the
@@ -990,7 +1010,7 @@ BWA_API void     bwa_source_set_occlusion_manual(bwa_engine* e, bwa_source s, fl
  * bwa_set_reverb_gain the single live wet level. Image-source EARLY reflections
  * (bwa_source_set_early_reflections) are a SEPARATE per-source system: pair them with the FDN,
  * never with the Steam bed (double early reflections; the engine warns once).
- * The decision guide: https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/materials.md, "Choosing an acoustics path". */
+ * The decision guide: https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/materials.md, "Choosing an acoustics path". */
 
 /* ---- reflection bed (materials; needs the Steam Audio build) ----
  * A single shared listener-centric reverb bed (Steam Audio hybrid reverb), decoded straight to the
@@ -1020,7 +1040,7 @@ BWA_API void     bwa_set_reverb_gain(bwa_engine* e, float linear);
  * network whose lines are rendered as plane waves through the layout's SH->speaker bed decode, fed by
  * the SAME mono aux send (bwa_source_set_reverb + the per-source send levels apply unchanged).
  * The decay is a DESIGN parameter: set what the content wants. Don't copy the room's measured RT60 -
- * the real room adds its own decay on top (https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/calibration.md). Decay can be ANISOTROPIC: scale the decay time toward a
+ * the real room adds its own decay on top (https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/calibration.md). Decay can be ANISOTROPIC: scale the decay time toward a
  * direction (factor < 1 = the field dies faster that way - an open or treated side), the diagonal
  * special case of the Directional FDN (Alary/Politis/Schlecht, JAES 2019). Enabling it takes the
  * reverb tap INSTEAD of the Steam bed (one reverb bed at a time). It works in no-SDK builds: the
@@ -1235,7 +1255,7 @@ typedef struct {
  * deterministic. Sets struct_size. Does nothing if `out` is NULL.
  * HOW SETTLED ARE THE VALUES? Less than bwa_tuning's, and honestly so: NOTHING here is measured.
  * The kinds differ only where a doc already argues the case, and every other field sits at the
- * engine default rather than a guess. https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md has the field-by-field table. */
+ * engine default rather than a guess. https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md has the field-by-field table. */
 BWA_API void       bwa_source_preset(bwa_source_kind kind, bwa_source_desc* out);
 /* bwa_source_create followed by bwa_source_apply, with the desc checked BEFORE the source is
  * allocated (a rejected desc must not leak a voice). 0 = failure, reason in bwa_last_error. */
@@ -1306,6 +1326,48 @@ BWA_API void     bwa_set_test_signal(bwa_engine* e, uint32_t channel, bwa_test_k
 #define BWA_CHANNEL_AUTO (-1)
 BWA_API void     bwa_source_set_channel(bwa_engine* e, bwa_source s, int32_t channel);
 
+/* The ONSET ENVELOPE, per source. On (the default) every play fades in over the fixed 5 ms raised
+ * cosine bwa_source_play describes. Off is VERBATIM playback, the Psychtoolbox model: each play
+ * outputs the asset's samples exactly, from the start sample, at full gain, so a stimulus with its
+ * own designed onset (a click, a tone burst with its own ramp, a sync probe) comes out sample for
+ * sample. The cost is the one you expect: an asset that does not begin at 0 CLICKS. That is the one
+ * deliberate exception to "gains ramp, never jump", and it covers the onset only. Stop, pause, seek,
+ * fades, position changes and loop wraps keep their ramps either way.
+ *
+ * The onset is verbatim only if the gain TARGETS are right in the play's first block. A position
+ * committed AFTER the play gives that block the previous committed position, and the next block
+ * ramps to the new one. Unity's Emitter.Play pushes the play at once and the frame's bwa_commit
+ * comes later, so this bites there. Pair verbatim playback with bwa_source_set_channel (the dry
+ * single-speaker route: position is ignored, and air absorption, occlusion and Doppler are
+ * suppressed), or schedule the start a few blocks ahead with bwa_source_play_at so the commit lands
+ * first. Doppler, if on and not routed, still delays the onset by distance / speed of sound.
+ *
+ * A play CANCELLED before it sounds (stopped, faded out or stolen before its first block; a
+ * bwa_source_stop_at at or before its start sample; paused in the same frame; made while the engine
+ * or its group is paused) produces nothing until the gate opens. A bwa_source_stop_at strictly
+ * AFTER the start sample is a short play, not a cancel: it sounds as the envelope times the stop's
+ * one-block fade. Whenever a play's first block moves the gate (that stop, the un-pause of a
+ * cancelled play, a seek issued with the play) the envelope applies even when it is off, so the
+ * opt-out never turns a gate transition into a full-level step.
+ *
+ * "Before its first block" is a race for an immediate play. A play, a stop and a pause each reach
+ * the audio thread as you call them, not at bwa_commit, so the engine can render one block of the
+ * play before the stop or pause arrives. With the envelope that block is click-free; with the
+ * opt-out it is a verbatim onset and then the stop's ramp-out. To make a cancel certain, schedule
+ * the play a few blocks ahead with bwa_source_play_at, or pause the source before you play it.
+ *
+ * Sticky: it survives bwa_source_play like the channel route does. It applies at the play's first
+ * rendered block, so a set after the play but before that block still applies to that play. A push
+ * source plays from its create, and its envelope starts at the first sample you push, but the
+ * opt-out is decided at the first block rendered after the create, not at the first push: set it
+ * right after bwa_source_create_push, and if a block renders between the two calls that source
+ * keeps the envelope.
+ * Beds follow every rule above through bwa_bed_set_onset_ramp (the bed-typed alias; a bed has no
+ * channel route, so verbatim needs only the play's first block to have its gain right). Per-frame-
+ * safe, no bwa_commit needed, and a stale handle is the usual silent no-op. Not a bwa_source_desc
+ * field: like the channel route it is an experimental condition, not configuration. */
+BWA_API void     bwa_source_set_onset_ramp(bwa_engine* e, bwa_source s, bool on);
+
 /* Read back the effective speaker layout (the default grid, or the file from bwa_desc.layout_path):
  * fills `xyz` with up to `cap` speakers' positions (3 floats each: x,y,z room space, in channel/index
  * order) and returns the count FILLED - min(cap, count), the same convention as bwa_get_bus_levels.
@@ -1360,6 +1422,21 @@ typedef struct bwa_health {
                                * host clock, so clocks and playheads stay live and the audio is
                                * SILENT. Nothing reopens on its own - bwa_stop then bwa_start, or
                                * leave it. Always 0 on a backend that cannot detect one           */
+    /* The rest describe the RENDER, not the device, and are filled under any sink. Static room_eq
+     * (bwa_calibrate --room-eq) is room correction at ONE point, so the engine bypasses it while the
+     * rendered listener is more than 0.25 m from that point or any extra listener is set, and
+     * re-engages it under 0.15 m with none; each condition must hold for 0.5 s, and both directions
+     * glide. Appended after 0.24.0: the struct grew from 56 to 72 bytes, so rebuild against this
+     * header.                                                                                       */
+    uint64_t room_eq_bypasses; /* times the static room_eq cuts went to bypass since bwa_start      */
+    uint32_t room_eq_bypassed; /* nonzero: the static room_eq cuts are bypassed now (or gliding out).
+                                * Always 0 for a layout without static room_eq, and in BINAURAL,
+                                * which never applies it                                          */
+    uint32_t eq_room_measured; /* nonzero: the layout says its per-speaker `eq` filters came from a
+                                * room-windowed measurement (--room-eq). That is room correction at
+                                * the measurement point above 200 Hz, and it is NOT bypassed with
+                                * the room_eq cuts. 0 for a speaker-only filter (--eq), a file that
+                                * does not say, no filter, or BINAURAL                           */
 } bwa_health;
 /* Fills `out` and returns whether the numbers MEAN anything. False = this configuration cannot
  * observe a dropout at all: no engine, not started, the manual sink (no clock, no deadline - an
@@ -1387,7 +1464,7 @@ BWA_API uint64_t bwa_get_xruns(bwa_engine* e);
  * Run the engine on the offline null sink (bwa_desc.sink = BWA_SINK_NULL) for a hardware-free,
  * deterministically-paced render - the basis for golden-audio tests. Note: the async sim layers
  * (Steam occlusion/reflection/pathing) are wall-clock-timed and NOT bit-reproducible, so golden
- * comparisons want the synchronous DSP (or the manual occlusion path) - see https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md. */
+ * comparisons want the synchronous DSP (or the manual occlusion path) - see https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md. */
 typedef void (*bwa_output_fn)(void* user, const float* planar, uint32_t channels, uint32_t nframes);
 BWA_API void bwa_set_output_capture(bwa_engine* e, bwa_output_fn cb, void* user);
 
@@ -1404,14 +1481,15 @@ BWA_API void bwa_set_output_capture(bwa_engine* e, bwa_output_fn cb, void* user)
 BWA_API const float* bwa_render_block(bwa_engine* e, uint32_t* channels, uint32_t* nframes);
 
 /* ---- panner selection & layout query (load-time, or live: the switch is atomic) ----
- * The per-source panner that writes the speaker bus. DBAP (default) is listener-relative, recomputed
- * per frame from the tracked position - for a MOVING observer roaming the array. SPCAP is a smooth,
- * all-speaker, placement-correcting sweet-spot panner for a FIXED observer (a static listener: don't
- * track, set the sweet spot once). It conserves loudspeaker power across an uneven array. VBAP is the
- * sharpest (the 2-3 nearest speakers of the containing triangle carry a source), also fixed-observer,
- * best when the array triangulates cleanly. It falls back to DBAP for a non-triangulable array. SPCAP
- * and VBAP assume a fixed listener (with internal tracking their cache rebuilds every block - use DBAP
- * for a moving observer). Does not affect the diffuse bed / ambisonic paths. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/spatialization.md. */
+ * The per-source panner that writes the speaker bus. All three are listener-relative and re-solve
+ * per block from the tracked position (with no tracker, set the listener once). DBAP (default)
+ * weighs speakers by distance to the source and a cardioid toward its bearing. SPCAP is a smooth,
+ * all-speaker, placement-correcting panner with a narrow lobe toward the bearing; it conserves
+ * loudspeaker power across an uneven array and is the recommended panner, seated or roaming. VBAP is
+ * the sharpest (the 2-3 nearest speakers of the containing triangle carry a source), best when the
+ * array triangulates cleanly. It falls back to DBAP for a non-triangulable array. SPCAP's and VBAP's
+ * caches rebuild when the listener moves. Does not affect the diffuse bed / ambisonic paths. See
+ * https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/spatialization.md ("Which panner to pick"). */
 typedef enum { BWA_PAN_DBAP = 0, BWA_PAN_SPCAP = 1, BWA_PAN_VBAP = 2, BWA_PAN_FORCE_U32 = 0x7FFFFFFF } bwa_panner;
 BWA_API void     bwa_set_panner(bwa_engine* e, bwa_panner panner);
 /* SPCAP's two tuning knobs (dimensionless exponents; inert under DBAP/VBAP). `focus` is the lobe
@@ -1426,6 +1504,18 @@ BWA_API void     bwa_set_panner(bwa_engine* e, bwa_panner panner);
  * included, and the gains ramp. A runtime knob like the other live A/B toggles, so it lives nowhere
  * on disk - persisting a dialed value is your application's business, not the layout file's. */
 BWA_API void     bwa_set_spcap_focus(bwa_engine* e, float focus, float density);
+/* DBAP's direction exponent p (dimensionless; inert under SPCAP and VBAP, VBAP's own DBAP fallback
+ * included). DBAP weights each speaker by ((1 + cos)/2)^p, cos being the angle between the source's
+ * bearing and the speaker's, both seen from the listener. p = 1 is the default first-order cardioid:
+ * a speaker 90 degrees off gets half the on-axis weight (a quarter of the power), and speakers
+ * behind you get some, which can pull a near-wall source onto the wall behind. A larger p narrows the lobe; 4 is the candidate under trial
+ * (https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/spatialization.md, "A sharper DBAP"). Pass <= 0 to revert to 1. Clamped to 64; NaN and Inf
+ * are ignored. At 1 the render is bit-identical to an engine that never set it. Live and
+ * per-frame-safe: every DBAP source re-solves on the next block, static ones included, and the gains
+ * ramp. Every DBAP solve takes it: point sources, extra listeners, spread, image-source reflections
+ * and the parametric bed renderer. Not a bwa_tuning field and not scored by
+ * bwa_panner_gains_batch, which keeps p = 1: it is an A/B knob, not shipped tuning. */
+BWA_API void     bwa_set_dbap_direction_exponent(bwa_engine* e, float p);
 /* The focus value bwa_set_spcap_focus reverts to, for an array given as `n` speaker positions
  * (3 floats each, the bwa_panner_gains_batch convention), measured from their centroid: it matches
  * the engine's value when the layout declares no listening_point_m. Pure, not engine state: a tool can show
@@ -1469,7 +1559,7 @@ BWA_API void     bwa_set_dual_band(bwa_engine* e, bool on);
  * Composes with any panner and with the multi-listener compromise (primary head). Spread fades it
  * out under LOBE and MDAP, but BWA_SPREAD_SPECTRAL bypasses it entirely: that mode replaces the
  * single-path output stage, so a spread source there gets plain dual-band on its low bands and no
- * ITD correction at all. Known exclusion. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/spatialization.md. */
+ * ITD correction at all. Known exclusion. See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/spatialization.md. */
 BWA_API void     bwa_set_dual_band_cap(bwa_engine* e, bool on);
 /* max-rE weighting for the SH->speaker BED decode (ON by default since the offline bake-off; live
  * A/B, crossfaded): tapers the
@@ -1493,7 +1583,7 @@ BWA_API void     bwa_set_max_re_split(bwa_engine* e, bool on);
  * panner and sum - panner-true extent (VBAP sparse, SPCAP placement-corrected), ~13x solve cost.
  * SPECTRAL (Zotter/Frank): split into 6 bands, pan each to its own direction in the cone (LF stays
  * put) - width with no decorrelation noise, nothing to comb as the listener walks. All constant-
- * power. Full story: https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md, "Source spread / size" (design: https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/spatialization.md). */
+ * power. Full story: https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md, "Source spread / size" (design: https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/spatialization.md). */
 typedef enum { BWA_SPREAD_LOBE = 0, BWA_SPREAD_MDAP = 1, BWA_SPREAD_SPECTRAL = 2, BWA_SPREAD_FORCE_U32 = 0x7FFFFFFF } bwa_spread_mode;
 BWA_API void     bwa_set_spread_mode(bwa_engine* e, bwa_spread_mode mode);
 /* Decorrelate the WIDE part of spread sources (off by default; live A/B). Amplitude panning feeds
@@ -1530,7 +1620,7 @@ BWA_API void     bwa_set_near_spread(bwa_engine* e, float radius_m);
  * enabled) decorrelates, exactly like bwa_source_set_spread, and it composes with the other spread
  * floors as a max - the widest claim wins. Engine-wide policy; live-safe, and every source re-solves
  * on the next block, static ones included. No effect in BWA_PROFILE_BINAURAL (no speakers, no
- * holes). Full story: https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/spatialization.md, "Array holes". */
+ * holes). Full story: https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/spatialization.md, "Array holes". */
 BWA_API void     bwa_set_hole_spread(bwa_engine* e, float strength);
 
 /* ---- output protection limiter (ON by default at -1 dBFS) ----
@@ -1567,16 +1657,17 @@ BWA_API void       bwa_set_headphone_eq(bwa_engine* e, bool on);
  * soundfield becomes WALKABLE (off-center listeners get correct directions + parallax, which no
  * matrix decode can give). The diffuse stream decodes through the matrix into per-speaker
  * decorrelators (incoherent envelopment). Loudness-matched to the matrix decode. Beds with < 4
- * channels stay on the matrix. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/spatialization.md. */
+ * channels stay on the matrix. See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/spatialization.md. */
 typedef enum { BWA_BED_MATRIX = 0, BWA_BED_PARAMETRIC = 1, BWA_BED_FORCE_U32 = 0x7FFFFFFF } bwa_bed_renderer;
 BWA_API void     bwa_set_bed_renderer(bwa_engine* e, bwa_bed_renderer renderer);
 
 /* Tracked room EQ (layouts carrying a room_eq_grid, written by bwa_calibrate --room-eq-grid): the
  * engine re-interpolates the LF modal cuts at the LIVE listener position each block, and the per-speaker
  * biquads glide toward them. That is room correction that survives a moving/tracked listener, unlike
- * the static per-speaker room_eq (which bwa_start rejects for moving sessions). ON by default when a grid is
+ * the static per-speaker room_eq, which the engine bypasses whenever the listener is off its one
+ * measurement point (see bwa_health.room_eq_bypassed). ON by default when a grid is
  * present; this is the live kill switch (off glides every cut to flat - a click-free A/B). A no-op
- * for layouts without a grid. Control thread, per-frame-safe. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/calibration.md. */
+ * for layouts without a grid. Control thread, per-frame-safe. See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/calibration.md. */
 BWA_API void     bwa_set_tracked_room_eq(bwa_engine* e, bool on);
 
 /* Tracked directivity compensation (layouts carrying a `directivity` model, written by
@@ -1590,7 +1681,7 @@ BWA_API void     bwa_set_tracked_room_eq(bwa_engine* e, bool on);
  * and boosting it only raises the room). Identity at the listening point, so a calibrated layout is
  * unchanged there. Pure gain, no resampling, which is why it defaults ON where tracked alignment does
  * not. This is the live kill switch (off glides to identity, a click-free A/B). A no-op for layouts
- * without a model. Control thread, per-frame-safe. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/spatialization.md. */
+ * without a model. Control thread, per-frame-safe. See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/spatialization.md. */
 BWA_API void     bwa_set_tracked_directivity(bwa_engine* e, bool on);
 
 /* Tracked listener alignment (OFF by default). The layout's per-speaker delay and gain trims align
@@ -1625,7 +1716,7 @@ BWA_API void     bwa_set_tracked_directivity(bwa_engine* e, bool on);
  * bwa_set_limiter_ceiling: the enable is what you A/B, and toggling it must not silently reset a
  * dialed guard. Order does not matter, and the guards may be changed while it is running (the
  * renderer re-reads them every block).
- * See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/spatialization.md, "Re-aligning to the tracked listener". */
+ * See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/spatialization.md, "Re-aligning to the tracked listener". */
 BWA_API void     bwa_set_tracked_align(bwa_engine* e, bool on);
 BWA_API void     bwa_set_tracked_align_guards(bwa_engine* e, float dead_zone_m,
                                               float slew_frames_per_s);
@@ -1649,9 +1740,9 @@ BWA_API void     bwa_set_tracked_align_guards(bwa_engine* e, float dead_zone_m,
  * caller's to choose.
  *
  * HOW SETTLED ARE THE VALUES? Unevenly, and the header says so per field below. Several are measured
- * (https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/validation.md), several are documented design intent with no hardware behind them yet, and
+ * (https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/validation.md), several are documented design intent with no hardware behind them yet, and
  * the ones still marked for rig day are left at the engine default rather than guessed. Read the
- * evidence table in https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md before treating a preset as a recommendation. */
+ * evidence table in https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md before treating a preset as a recommendation. */
 typedef enum { BWA_SETUP_DEFAULT = 0,   /* reserved for default-init; currently resolves to ROAMING */
                BWA_SETUP_SEATED  = 1,   /* one listener at a fixed spot; sweet-spot renders are fair game */
                BWA_SETUP_ROAMING = 2,   /* tracked listener crossing the array; the CAVE's own case */
@@ -1708,8 +1799,8 @@ BWA_API bool     bwa_get_tuning(bwa_engine* e, bwa_tuning* out);
 /* ---- offline panner evaluation (no engine handle; for layout scoring/optimization in tools) ----
  * The per-speaker gains the given `panner` produces for `nsrc` source positions heard from one
  * listener `lis`, over a layout of `n` speaker positions (`positions` = n*3 floats, room space). Writes
- * out[i*n + s] (nsrc*n floats); returns nsrc. Default DBAP/distance tuning. Shares the SPCAP/VBAP
- * per-listener cache across the batch (efficient over a grid). Pure AND reentrant - the cache is
+ * out[i*n + s] (nsrc*n floats); returns nsrc. Default DBAP/distance tuning, DBAP's direction
+ * exponent at 1. Shares the SPCAP/VBAP per-listener cache across the batch (efficient over a grid). Pure AND reentrant - the cache is
  * per-call state, no globals, so any thread may call it, concurrently with a running engine. It
  * ALLOCATES (one heap scratch layout per call, freed before it returns; returns 0 if that fails), so
  * never call it from an audio callback.
@@ -1816,7 +1907,7 @@ static const float BWA_ROOM_AHEAD[3] BWA__UNUSED = {  0.0f, 0.0f, 1.0f };
 static const float BWA_ROOM_UP[3]    BWA__UNUSED = {  0.0f, 1.0f, 0.0f };
 static const float BWA_ROOM_RIGHT[3] BWA__UNUSED = { -1.0f, 0.0f, 0.0f };
 /* Position in ROOM space, meters: each axis must be finite and within +/-1e6 m, or the call is a
- * silent no-op and the previous pose stands (bwa_source_set_pos's bound; https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md, "Coordinates
+ * silent no-op and the previous pose stands (bwa_source_set_pos's bound; https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md, "Coordinates
  * have a range"). The quaternion is normalized for you; a degenerate one becomes identity.
  * Commit-gated: takes effect at the next bwa_commit. */
 BWA_API void bwa_set_listener_pose(bwa_engine* e, float px, float py, float pz,
@@ -1891,6 +1982,8 @@ BWA_API void bwa_set_pose_prediction(bwa_engine* e, float lead_s);
  * (each extra gets its own SPCAP/VBAP cache). Spread/Doppler/air and the headphone renders stay
  * primary-relative. BWA_PROFILE_BINAURAL ignores extras entirely (headphones: one head, one
  * decode). Per-frame-safe, commit-gated like the pose. Count 0 restores single-listener panning.
+ * While any extra is set, a layout's static room_eq cuts are bypassed (they fit one seat); they
+ * re-engage after the extras are cleared and the primary is back on the seat (bwa_health).
  * Every axis takes bwa_source_set_pos's bound (finite, within +/-1e6 m); one bad position makes the
  * whole call a silent no-op, so the previous set stands. */
 #define BWA_EXTRA_LIS 3

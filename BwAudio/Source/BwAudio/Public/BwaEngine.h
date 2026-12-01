@@ -1,7 +1,7 @@
 // BwaEngine.h - the manager. ONE ABwaEngine per world. It owns the native engine handle, loads
 // assets, and runs the CENTRALIZED per-frame push: every source, then the listener, then one
 // bwa_commit, so every block the audio thread sees is internally consistent. Components never
-// push or commit by themselves. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/integration.md, "Unreal".
+// push or commit by themselves. See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/integration.md, "Unreal".
 //
 // The shape, and why:
 //
@@ -236,6 +236,11 @@ public:
 	/** SPCAP only. 0 or less = the 2.0 default. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning")
 	float SpcapDensity = 0.f;
+	/** DBAP only: the exponent on DBAP's weight toward the source's bearing, ((1 + cos)/2)^p. 1 is the
+	 *  default cardioid; higher takes energy off the speakers behind the listener (4 is the value
+	 *  under trial against SPCAP). 0 or less = 1. Not part of a setup preset. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning", meta = (ClampMin = "0", ClampMax = "64"))
+	float DbapDirectionExponent = 1.f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning")
 	EBwaSpreadMode SpreadMode = EBwaSpreadMode::Lobe;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning")
