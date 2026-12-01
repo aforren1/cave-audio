@@ -104,14 +104,14 @@ The package has a headless PlayMode suite in `test~/`, wired into ctest as `unit
 the real components against the real DLL on the offline sink. Point CMake at an editor to register
 it (`-DBWA_UNITY_EXE="C:/.../Editor/Unity.exe"`); without that the test is not registered, because
 Unity is not a build dependency. See
-[docs/integration.md → Tests](https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/integration.md#tests) for what it covers and why it needs
+[docs/integration.md → Tests](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/integration.md#tests) for what it covers and why it needs
 PlayMode. `test~/` never ships: the pack script stages `Runtime`, `Editor` and `Samples~` only, and
 Unity itself ignores any folder whose name ends in `~`.
 
 > **License:** the engine is **GPLv3** (`bw_audio.dll` links the ASIO SDK under its GPLv3 option).
 > Internal use never triggers copyleft: it is a *distribution* condition. But shipping a Unity app
 > containing this DLL to third parties would place that app under GPLv3. See
-> [`docs/build.md`](https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/build.md) for the proprietary-ASIO alternative.
+> [`docs/build.md`](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/build.md) for the proprietary-ASIO alternative.
 
 ## Assets under StreamingAssets
 
@@ -210,7 +210,7 @@ Hear it working first: **Package Manager -> BwAudio -> Samples -> Minimal orbit 
 sample is one MonoBehaviour that orbits a click around the listener's head for six seconds, on an
 `Engine` plus a `PushEmitter`, and it synthesizes its own stimulus so it needs no audio asset.
 Every other binding of this engine ships the same demo, which makes them comparable by ear (see
-`https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/integration.md`, "The minimal example").
+`https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/integration.md`, "The minimal example").
 
 Then set up your scene in one step: **GameObject > BwAudio > CAVE Rig**, then move **Room Origin**
 to the CAVE floor center. The same item is in the Hierarchy's right-click menu. It creates:
@@ -254,7 +254,7 @@ The manual steps, which are what the item does:
 
 Components added from a script can be configured in the same frame: `AddComponent<Emitter>()`,
 then set `clip` and the rest, and the first play happens at `Start` with those values. See
-"Creating things at run time" in [docs/integration.md](https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/integration.md#creating-things-at-run-time).
+"Creating things at run time" in [docs/integration.md](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/integration.md#creating-things-at-run-time).
 
 ### On a cluster
 
@@ -262,7 +262,7 @@ A cluster runs the same scene on several render nodes. Keep the rig on every nod
 `Engine.OwnsAudioPredicate` so that exactly one node opens the device. The `Engine` asks it in
 `Start`, after every `Awake` in the scene, so your cluster toolkit's own `Awake` has run by then.
 The binding names no toolkit: the lines that ask yours live in your project.
-[docs/integration.md: Clusters](https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/integration.md#clusters) has the detail for each point
+[docs/integration.md: Clusters](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/integration.md#clusters) has the detail for each point
 below.
 
 - **The owner is the node with the audio interface.** That is not always the cluster server. Ask
@@ -287,7 +287,7 @@ below.
   children of (in MiddleVR, the system center node). A wrong one rotates or offsets every source
   and nothing reports it. The `Engine` logs `registration: ...` at start on every node with the
   origin's pose, and on the owner the listener's room position. Check that position against the layout while you stand on a
-  known spot. [Match the tracking origin](https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/integration.md#match-the-tracking-origin) has
+  known spot. [Match the tracking origin](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/integration.md#match-the-tracking-origin) has
   the full check.
 - **The head is usually created at run time.** Use Listener Name or `Engine.ListenerProvider`
   (step 1 above). Only the owner looks for it. A `/` in the name is a hierarchy path
@@ -373,7 +373,10 @@ Where the fallback may run:
 
 `onFinished` and `onLoop` come from the engine's own event rings, not from watching a playing flag.
 Watching the flag cannot work: `IsPlaying` is a per-block readback, so a clip shorter than a frame
-may never once read as playing, and a looping voice never ends at all. `Engine` drains
+may never once read as playing, and a looping voice never ends on its own. `onFinished` fires
+once per play: when a clip runs out, and when an explicit stop lands (`Stop`, `StopAt`,
+`FadeOut`, `Engine.StopGroup`, `Engine.StopAll`), and when a full voice pool steals the voice.
+`Engine` drains
 `bwa_poll_ended` and `bwa_poll_looped` once per `LateUpdate`, right after the commit that fills
 them, and routes each handle to the component that owns it. `AmbisonicBed` has both events too,
 and the same `IsPlaying` read as an `Emitter`: true from a play until the soundfield ends or is
@@ -454,9 +457,9 @@ Occlusion and reflections need the room's geometry. Three ways to author it:
 
 - **Simple box** - tick `Enable Room Box` on `Engine`, set the size (meters) and a material preset.
 - **Per-object meshes** - add **`AcousticGeometry`** to any object with a mesh (or set a low-poly
-  `Mesh Override`) and assign a **material**. `Engine` bakes every enabled one (plus the box, if on)
-  into the engine's scene at startup, and again in the frame after any of them is enabled or
-  disabled: spawned, toggled, or its scene loaded or unloaded. It transforms each mesh from Unity
+  `Mesh Override`) and assign a **material**. `Engine` bakes every enabled one into the engine's
+  scene at startup, and again in the frame after any of them is enabled or disabled: spawned,
+  toggled, or its scene loaded or unloaded. The box's walls stay in the scene beside them. It transforms each mesh from Unity
   world into room space. The scene view draws selected or `alwaysDrawGizmo` geometry as a cyan
   wireframe.
 - **Moving meshes** - add **`DynamicAcousticGeometry`** instead, for a door, a lift, or a panel.
@@ -487,7 +490,7 @@ center, turn its forward (blue arrow) along the layout's +z, and assign it. `Eng
 layout was measured in the tracker's frame, so match that frame: if the layout's +z is the back
 wall, rotate the origin 180 degrees about Y. With no origin assigned, `Room.UnityToRoom` stays
 identity unless your code writes it. **Getting this wrong silently swaps front/back or left/right.**
-See [docs/integration.md → Register the room](https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/integration.md#register-the-room).
+See [docs/integration.md → Register the room](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/integration.md#register-the-room).
 
 ## Threading and lifecycle notes
 
@@ -495,8 +498,8 @@ See [docs/integration.md → Register the room](https://github.com/aforren1/cave
   SPSC ring). `bwa_create`/`bwa_start`/`bwa_load_*` allocate/do I/O - they run once at startup.
 - **The reflection config and the FDN config are load-time** - `Engine` sets them between
   `bwa_create` and `bwa_start`. The engine rejects them after start (`bwa_last_error`). `Engine`
-  bakes the room box and static geometry at start and when an `AcousticGeometry` is enabled or
-  disabled, not when you edit one.
+  sets the room box once at start, and bakes static geometry at start and when an
+  `AcousticGeometry` is enabled or disabled, not when you edit one.
   It mints each material asset once and reuses it across scene loads, because the engine's
   material table holds 64 entries.
 - **Native plugins persist across Editor play sessions.** `Engine` guards its singleton and tears the
@@ -554,7 +557,7 @@ zero count proves nothing.
 ### Releasing (maintainers)
 
 The canonical whole-repo release process (version model, steps, dev versions) lives in
-[docs/build.md → Releasing](https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/build.md#releasing). This is the Unity-package view of it.
+[docs/build.md → Releasing](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/build.md#releasing). This is the Unity-package view of it.
 
 **The GitHub Release is the distribution** - there's no registry, no token, and nothing to keep in sync.
 
@@ -575,7 +578,7 @@ release. On a tag it also creates the Release with the stamped version.
 
 **Two release assets matter here**: this package (`com.brainworks.bw_audio-<ver>.tgz`) and the
 Windows engine on its own (`bw_audio-win64-<tag>.zip` - dll/lib/header/tools, for C/C++ consumers
-and the CAVE machine). See [docs/build.md](https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/build.md#continuous-integration) for the
+and the CAVE machine). See [docs/build.md](https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/build.md#continuous-integration) for the
 rest.
 
 Locally:

@@ -3,7 +3,7 @@
 // Pure marshalling layer, no Unity dependency (so it compiles + can be unit-tested standalone; the
 // MonoBehaviour wrappers live in Engine.cs / Emitter.cs). Drop bw_audio.dll in
 // Assets/Plugins/. THREADING: every call must come from ONE thread (Unity's main thread); the
-// per-frame calls are non-blocking. See https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/api.md + https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/concurrency.md.
+// per-frame calls are non-blocking. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md + https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/concurrency.md.
 //
 // Marshalling rules that matter here:
 //   * C `bool` is 1 byte  -> [MarshalAs(UnmanagedType.I1)].
@@ -40,7 +40,7 @@ namespace BwAudio
 
     /// <summary>Mirrors bwa_source_kind: what a source IS, which is what bwa_source_preset fills a
     /// complete BwaSourceDesc for. Nothing in the preset table is measured — a kind differs from
-    /// Default only where a doc already argues the case. See https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/api.md, "What each preset rests on".</summary>
+    /// Default only where a doc already argues the case. See https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md, "What each preset rests on".</summary>
     public enum BwaSourceKind : int { Default = 0, Prop = 1, Voice = 2, Ambience = 3, Ui = 4 }
 
     /// <summary>Mirrors bwa_material_type: the engine's built-in acoustic materials, in ABI order
@@ -86,7 +86,7 @@ namespace BwAudio
     /// open sets the device's rate or fails), and its buffer already is the engine block.
     /// DeepBuffer asks for a deeper output buffer. Only the browser sink uses it, so it is a no-op
     /// on every backend Unity reaches; it is here so the enum mirrors the ABI.
-    /// https://github.com/aforren1/cave-audio/blob/5885fc659412/docs/api.md's "Latency classes" maps PsychPortAudio's 0..4 onto these.</summary>
+    /// https://github.com/aforren1/cave-audio/blob/4a388da49198/docs/api.md's "Latency classes" maps PsychPortAudio's 0..4 onto these.</summary>
     [System.Flags]
     public enum BwaSinkFlags : uint { None = 0, Exclusive = 0x1, ExactRate = 0x2, TightBuffer = 0x4, DeepBuffer = 0x8 }
 
@@ -246,6 +246,9 @@ namespace BwAudio
         [DllImport(DLL, CallingConvention = CC)] public static extern BwaResult bwa_stop(IntPtr e);
         [DllImport(DLL, CallingConvention = CC)] public static extern void   bwa_destroy(IntPtr e);
         [DllImport(DLL, CallingConvention = CC)] public static extern IntPtr bwa_last_error(IntPtr e);     // PtrToStringUTF8; null = none
+        // Why bwa_start will refuse with ErrLayout, or null when it will not. Settled at create and never
+        // overwritten (unlike bwa_last_error); the string lives until bwa_destroy. See LayoutError below.
+        [DllImport(DLL, CallingConvention = CC)] public static extern IntPtr bwa_get_layout_error(IntPtr e);
         [DllImport(DLL, CallingConvention = CC)] public static extern IntPtr bwa_get_audio_backend(IntPtr e);  // "<backend>:<device>" / "null" / "manual" / "none"; binaural/both append "(steam HRTF|simple-pan monitor)"
 
         // ---- Device query (engine-free; call before bwa_create to populate a device picker for
@@ -435,12 +438,16 @@ namespace BwAudio
         [DllImport(DLL, CallingConvention = CC)] public static extern uint bwa_material_preset(IntPtr e, BwaMaterialPreset preset);
         [DllImport(DLL, CallingConvention = CC)] public static extern uint bwa_material_define(IntPtr e, float[] absorption, float scattering, float[] transmission);
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_material_release(IntPtr e, uint token);
+        // The caller's static mesh. The ray-traced scene is this PLUS the room's walls (set_box /
+        // set_ground), which the engine holds apart: neither call replaces the other. All-null clears
+        // this mesh only.
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_scene_set_mesh_mat(IntPtr e, float[] verts, int nverts, int[] tris, int ntris, uint[] triMaterial);
+        // The room: the ISM shoebox and its walls in the ray-traced scene, beside the caller's mesh.
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_scene_set_box(IntPtr e, float w, float h, float d, uint[] faces);
         // The outdoor degenerate of the box: ONE horizontal mirror plane at height y (room meters) — the
-        // ground bounce, the dominant early reflection when there is no room. Replaces any prior box
-        // (one room at a time); live-safe like the box (reflections re-solve next block); works with and
-        // without the Steam build.
+        // ground bounce, the dominant early reflection when there is no room. Replaces any prior box,
+        // walls included (one room at a time); live-safe like the box (reflections re-solve next block);
+        // works with and without the Steam build.
         // pressureRelease flips the reflection's polarity — set it when the "ground" is a water surface
         // and the listener is under it (the Lloyd's-mirror comb).
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_scene_set_ground(IntPtr e, float y, uint mat, [MarshalAs(UnmanagedType.I1)] bool pressureRelease);
@@ -543,7 +550,7 @@ namespace BwAudio
         // values and struct layouts only WITHIN a major.minor, so a DLL with a different major.minor may
         // marshal every struct in this file wrong — silent corruption, not a crash. tools/release.ps1
         // rewrites this line with the header's defines, and CI fails a push where the two disagree.
-        public const uint BoundVersion = (0u << 16) | (23u << 8) | 3u;   // 0.23.3
+        public const uint BoundVersion = (0u << 16) | (24u << 8) | 0u;   // 0.24.0
 
         /// <summary>A packed BWA_VERSION as "major.minor.patch", for logs.</summary>
         public static string VersionString(uint v) => (v >> 16) + "." + ((v >> 8) & 0xFF) + "." + (v & 0xFF);
@@ -690,17 +697,21 @@ namespace BwAudio
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_tuning_preset(BwaSetup setup, out BwaTuning outTuning);
         [DllImport(DLL, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)]
         public static extern bool bwa_get_tuning(IntPtr e, out BwaTuning outTuning);
-        // Completion as an EVENT. Drains handles whose voices ended; prefer it over edge-detecting
-        // bwa_source_is_playing, which misses any sound shorter than your frame interval.
+        // Completion as an EVENT. Drains handles whose voices ended (ran out, or an explicit stop
+        // landed); prefer it over edge-detecting bwa_source_is_playing, which misses any sound
+        // shorter than your frame interval.
         [DllImport(DLL, CallingConvention = CC)] public static extern uint bwa_poll_ended(IntPtr e, [Out] uint[] outHandles, uint cap, out ulong dropped);
         // The loop-boundary sibling: drains the handles whose voices WRAPPED at a loop point. A looping
-        // voice never ends, so bwa_poll_ended reports it exactly never — this is how you pace trials or
+        // voice never ends on its own, so bwa_poll_ended reports it only on a stop — this is how you pace trials or
         // cue visuals off a loop. ONE entry per WRAP, so a short region wrapping several times inside one
         // audio block yields several entries. Its own bounded, drop-oldest ring and its own dropped total.
         [DllImport(DLL, CallingConvention = CC)] public static extern uint bwa_poll_looped(IntPtr e, [Out] uint[] outHandles, uint cap, out ulong dropped);
-        // The ISM shoebox WITHOUT replacing the static mesh, and the box's own triangles, so the
-        // box can be composed with your geometry instead of replacing it.
+        // The ISM shoebox with NO walls in the ray-traced scene, and the box's own triangles, for a
+        // caller that puts the walls in its own mesh (then there is exactly one copy).
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_scene_set_ism_room(IntPtr e, float w, float h, float d, uint[] faces);
+        // Remove the room, both halves (the ISM room and set_box/set_ground's walls); the caller's
+        // static mesh stays. Live-safe: early reflections fade out.
+        [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_scene_clear_room(IntPtr e);
         [DllImport(DLL, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)]
         public static extern bool bwa_box_mesh(float w, float h, float d, uint[] faces, [Out] float[] outVerts, [Out] int[] outTris, [Out] uint[] outTriMaterial);
         [DllImport(DLL, CallingConvention = CC)] [return: MarshalAs(UnmanagedType.I1)]
@@ -752,6 +763,15 @@ namespace BwAudio
         public static string LastError(IntPtr e)
         {
             var p = bwa_last_error(e);
+            return p == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(p);
+        }
+
+        /// <summary>Why bwa_start will refuse this engine with ErrLayout (a layout file that did not
+        /// load, or BwaBedDecoder.Layout with no bed_decode block), or null when it will not. Stable from
+        /// bwa_create to bwa_destroy; no later call overwrites it.</summary>
+        public static string LayoutError(IntPtr e)
+        {
+            var p = bwa_get_layout_error(e);
             return p == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(p);
         }
 
