@@ -33,8 +33,8 @@ headers added.
 
 **The cost is one reload.** On a visitor's first load there is no worker yet, so the page is not
 isolated. The script registers one and reloads the page once. The second load is controlled by the
-worker, so it is isolated, and `crossOriginIsolated` is true from then on. The landing shell shows
-both states, which is why its answers can flip a moment after it opens.
+worker, so it is isolated, and `crossOriginIsolated` is true from then on. The landing shell reports
+both states under "Browser checks", which is why its answers can flip a moment after it opens.
 
 Two things follow. A private window with service workers disabled never becomes isolated, and a
 demo must refuse to start rather than fall back to a single-threaded engine. And the worker's
@@ -119,8 +119,8 @@ python -m http.server 8080 --directory bindings/web/_site
 ```
 
 `http.server` sets no headers at all, which is the point: it is the same situation GitHub Pages
-puts you in. Open `http://localhost:8080/`, let it reload once, and read the table. All four rows
-green means the worker is doing its job. `localhost` counts as a secure context, so a plain
+puts you in. Open `http://localhost:8080/`, let it reload once, and open "Browser checks". All four
+rows green means the worker is doing its job. `localhost` counts as a secure context, so a plain
 `http://` origin is enough here and nowhere else.
 
 **One trap on Windows.** Python's `mimetypes` reads the registry, where `.mjs` is often

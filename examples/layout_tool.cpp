@@ -2253,7 +2253,7 @@ static void draw_panel(void) {
         bwTip("hands-free sweep: the source orbits while moving near/far and high/low");
         if (ImGui::Combo("panner", &pv_panner, "DBAP\0SPCAP\0VBAP\0") && e)
             bwa_set_panner(e, (bwa_panner)pv_panner);   /* live A/B (atomic, safe while running) */
-        bwTip("A/B by ear while it plays - the switch is atomic (no glitch)");
+        bwTip("A/B by ear while it plays - the switch does not glitch");
         /* SPCAP's own knobs, in the same live-A/B group as the panner (B) and the observer model (V) */
         ImGui::BeginDisabled(pv_panner != BWA_PAN_SPCAP);
         if (ImGui::SliderFloat("focus", &pv_focus, 0.0f, 48.0f,
@@ -2277,7 +2277,7 @@ static void draw_panel(void) {
             if (e) bwa_set_spcap_focus(e, pv_focus, pv_density);
             mark_score();
         }
-        bwTip("send 0 for both (the ABI's revert-to-default sentinel)");
+        bwTip("set focus and density back to this layout's defaults");
         ImGui::TextDisabled("this layout derives focus %.1f", (double)pv_focus_def);
         ImGui::EndDisabled();
         /* DBAP's own knob, beside SPCAP's: the ear and the score read the same p */
@@ -2375,7 +2375,7 @@ static void draw_panel(void) {
     ImGui::SliderFloat("tone gain", &g_test_gain, 0.0f, 1.0f, "%.3f");
     bwTip("test-signal output level (linear). It is injected AFTER align, so the per-speaker gain trim "
           "above does NOT affect it - this is the only in-app control; the amps/Dante set room SPL. "
-          "Keep it modest (old fixed value was 0.4).");
+          "Keep it modest.");
     if (ImGui::Button("Snap all to constraints [K]", ImVec2(-1, 0))) do_snap();
     bwTip("project every speaker to its nearest allowed point: inside bounds, out of no-go and "
           "solid boxes (constraints.json next to the layout); y >= 0 always");

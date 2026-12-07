@@ -237,8 +237,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning")
 	float SpcapDensity = 0.f;
 	/** DBAP only: the exponent on DBAP's weight toward the source's bearing, ((1 + cos)/2)^p. 1 is the
-	 *  default cardioid; higher takes energy off the speakers behind the listener (4 is the value
-	 *  under trial against SPCAP). 0 or less = 1. Not part of a setup preset. */
+	 *  default cardioid; higher takes energy off the speakers behind the listener. 0 or less = 1.
+	 *  Not part of a setup preset. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning", meta = (ClampMin = "0", ClampMax = "64"))
 	float DbapDirectionExponent = 1.f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning")
@@ -248,7 +248,7 @@ public:
 	/** Widen sources that come close to the head. Meters; 0 = off. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning", meta = (ClampMin = "0"))
 	float NearSpreadRadius = 0.f;
-	/** Widen sources aimed where the array has no speaker. 1 = the honest width; 0 = off. */
+	/** Widen sources aimed where the array has no speaker. 1 = the width derived from the gap; 0 = off. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning", meta = (ClampMin = "0", ClampMax = "2"))
 	float HoleSpread = 0.f;
 	/** m/s. 343 = air, 1480 = underwater. Doppler and reflection delays glide to a change. */

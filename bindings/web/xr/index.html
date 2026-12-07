@@ -211,12 +211,10 @@
          xr/panel.js for why an immersive-vr session almost never does. -->
     <div id="overlay" hidden></div>
     <div id="startPanel">
-      <p>An immersive-vr session feeds the engine your head pose every frame, so a source stays
-         where it is in the room while you turn. That is the one thing the flat playground cannot
-         show you.</p>
-      <p>A browser resumes an AudioContext only from a user gesture, so nothing can make a sound
-         until you press a button. Put headphones on first: every scene is rendered for two ears.</p>
-      <p id="xrState">checking for an immersive-vr device</p>
+      <p>In VR the sound follows your head: a source stays where it is in the room while you
+         turn. That is the one thing the flat playground cannot show you.</p>
+      <p>Put headphones on first: every scene is rendered for two ears.</p>
+      <p id="xrState">checking for a VR headset</p>
       <p class="startButtons">
         <button id="enter">Enter VR</button>
         <button id="flat">Start flat preview</button>

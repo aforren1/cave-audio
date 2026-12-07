@@ -148,7 +148,7 @@ export function buildOptions(app) {
       options: ["cave_sim (the array, auditioned)", "binaural (direct per-source HRTF)"],
       get: () => (app.wantProfile === Profile.BINAURAL ? 1 : 0),
       set: (v) => { app.setProfile(v === 1 ? Profile.BINAURAL : Profile.CAVE_SIM); },
-      hint: "A create-time choice, so switching rebuilds the engine. Your AudioContext survives it.",
+      hint: "Switching restarts the audio. Expect a short gap.",
     },
     {
       /* A note with a LABEL: the panel's list signature reads the label, so the live text below
@@ -161,18 +161,15 @@ export function buildOptions(app) {
       options: BLOCK_CHOICES.map((b) => (b === XR_DEFAULT_BLOCK ? `${b} (default)` : `${b}`)),
       get: () => Math.max(0, BLOCK_CHOICES.indexOf(app.blockSize ?? XR_DEFAULT_BLOCK)),
       set: (v) => { app.setEngineOptions({ blockSize: BLOCK_CHOICES[v] }); },
-      hint: "A create-time choice, so switching rebuilds the engine and the AudioContext. " +
-            "A block renders inside one Web Audio callback, so a bigger block is a bigger render " +
-            "in one callback and nothing in the next; the output buffer below is the slack for it.",
+      hint: "Switching restarts the audio. A bigger block does more work in one callback and " +
+            "none in the next, so it needs the slack of the output buffer below.",
     },
     {
       kind: "select", label: "output buffer (latencyHint)",
       options: ["deep, 0.05 s (default)", "standard, interactive"],
       get: () => (isDeep(app.latencyHint ?? XR_DEFAULT_HINT) ? 0 : 1),
       set: (v) => { app.setEngineOptions({ latencyHint: LATENCY_HINTS[v] }); },
-      hint: "The AudioContext's latencyHint, fixed when a context is created, so switching builds " +
-            "a new context and a new engine. It needs no new gesture: the Enter VR press already " +
-            "unlocked audio for this page. Deep gives a render that overruns its callback room to " +
+      hint: "Switching restarts the audio. Deep costs latency and gives a slow render room to " +
             "finish before the output runs dry.",
     },
     {

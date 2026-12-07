@@ -26,7 +26,7 @@ namespace BwAudio
         [Header("Markers")]
         [Tooltip("Marker radius in meters.")]
         [Range(0.01f, 0.5f)] public float radius = 0.08f;
-        [Tooltip("Grow the marker with level as well as brightening it — easier to read from across the room.")]
+        [Tooltip("Grow the marker with level as well as brightening it, which is easier to read from across the room.")]
         public bool scaleWithLevel = true;
         [Range(1f, 3f)] public float maxScale = 1.8f;
 

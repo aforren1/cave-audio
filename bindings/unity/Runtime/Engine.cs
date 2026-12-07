@@ -84,21 +84,20 @@ namespace BwAudio
 
         [Header("Engine")]
         public BwaProfile profile = BwaProfile.Binaural;   // inspector dropdown; maps 1:1 to the C enum
-        [Tooltip("The surveyed speaker geometry, as a path RELATIVE TO Assets/StreamingAssets/ " +
-                 "(create that folder and put cave_layout.json in it). EMPTY runs the engine's built-in " +
-                 "default 26-speaker grid — the only way to opt into it. A non-empty path MUST load: on " +
-                 "a failed load the engine logs the reason and REFUSES to start (BWA_ERR_LAYOUT), so a " +
-                 "session can never silently pan over geometry that isn't the one in the room. " +
-                 "Binaural is the exception: it drives no speakers, so a MISSING file there runs the " +
-                 "default grid with a log line instead.")]
+        [Tooltip("The surveyed speaker geometry, as a path relative to Assets/StreamingAssets/. Empty " +
+                 "runs the engine's built-in 26-speaker grid, the only way to opt into it. A non-empty " +
+                 "path must load: on a failed load the engine logs the reason and refuses to start, so " +
+                 "a session never pans over geometry that is not the one in the room. Binaural is the " +
+                 "exception: it drives no speakers, so a missing file there runs the default grid " +
+                 "with one log line.")]
         [Clip(".json")] public string layoutFile = "cave_layout.json";
         public uint sampleRate = 48000;
         public uint blockSize = 256;
-        [Tooltip("Output-device policy. Auto: for a headphone profile try WASAPI then ASIO, for the " +
-                 "array try ASIO (Linux: JACK then ALSA; macOS: CoreAudio; Android: AAudio), and fall " +
-                 "back to the SILENT offline sink either way (the engine " +
-                 "keeps rendering — the inspector flags the silent fallback). Naming a backend is a " +
-                 "demand, so a missing device fails startup loudly. Null: force the offline sink.")]
+        [Tooltip("Output-device policy. Auto: a headphone profile tries WASAPI then ASIO, the array " +
+                 "tries ASIO (Linux: JACK then ALSA; macOS: CoreAudio; Android: AAudio), and either " +
+                 "falls back to the SILENT offline sink, which the inspector flags in Play mode. " +
+                 "Naming a backend is a demand: a missing device fails the start. Null forces the " +
+                 "offline sink.")]
         public BwaSinkType sink = BwaSinkType.Auto;
         [Tooltip("Device to open, for whichever backend opens it: the exact friendly name or stable " +
                  "id from Engine.Devices. Empty = that backend's default (ASIO: the first driver with " +
@@ -118,12 +117,10 @@ namespace BwAudio
         [Header("Desk fallback")]
         [Tooltip("What to run when the primary device above is NOT on this machine: a rig scene " +
                  "opened at a desk. CaveSim auditions the array as virtual speakers on headphones " +
-                 "(same layout file, room modeling kept). Binaural is the direct headphone render " +
-                 "(no speaker trims or correction filters). None = off: a missing device behaves " +
-                 "as the Sink field says. Decided once, in Start, before the engine is created, " +
-                 "from the device LISTS: a listed device that fails to open still fails the start " +
-                 "(or runs silent under Auto), and an installed driver with its hardware " +
-                 "unplugged reads as present.")]
+                 "(same layout file). Binaural is the direct headphone render. None = off. Decided " +
+                 "once, in Start, from the device LISTS: a listed device that fails to open still " +
+                 "fails the start (or runs silent under Auto), and an installed driver with its " +
+                 "hardware unplugged reads as present.")]
         public BwaFallbackProfile fallbackProfile = BwaFallbackProfile.None;
         [Tooltip("Sink for the fallback. Auto with an empty Fallback Device opens the machine's " +
                  "default stereo output.")]
@@ -206,7 +203,7 @@ namespace BwAudio
 
         [Header("Listener")]
         [Tooltip("The tracked head: your OptiTrack rigid body, or the XR camera at a desk. Required " +
-                 "when Feed Listener is on — without it the listener never moves from the array centroid.")]
+                 "when Feed Listener is on: without it the listener never moves from the array centroid.")]
         public Transform listener;          // OptiTrack head rigid body, or the XR camera at a desk
         [Tooltip("Find the listener by GameObject name while Listener is empty: for a head node that a " +
                  "VR toolkit creates at run time, after the scene starts. Looked up a few times a " +
@@ -218,13 +215,13 @@ namespace BwAudio
         [Tooltip("Internal tracking only (Feed Listener off): the Motive host IP, for the command " +
                  "handshake and rigid-body names. Empty = multicast-only (no handshake).")]
         public string natnetServer = "";
-        [Tooltip("Internal tracking only: the rigid body to follow — a numeric streaming ID, or a " +
+        [Tooltip("Internal tracking only: the rigid body to follow, a numeric streaming ID or a " +
                  "name (names need the server above). Empty = the first rigid body in the frame. " +
                  "Ports/multicast/interface use NatNet defaults; call Bwa.bwa_tracker_connect " +
                  "yourself for a non-default rig.")]
         public string natnetRigidBody = "";
         [Tooltip("Other occupants (up to 3). Panning becomes the per-speaker energy MEAN of everyone's " +
-                 "solve — each person hears the image biased toward their own spot, instead of one exact " +
+                 "solve: each person hears the image biased toward their own spot, instead of one exact " +
                  "listener and N wrong ones. Pushed every frame, like the primary listener.")]
         public Transform[] extraListeners;
         [Tooltip("Internal tracking only (Feed Listener off): lead the tracked position by your MEASURED " +
@@ -241,11 +238,11 @@ namespace BwAudio
         [Min(0f)] public float displayLatencySeconds = 0f;
 
         [Header("Output")]
-        [Tooltip("One ramped scalar over the whole mix — applied before the per-speaker trims (which stay " +
+        [Tooltip("One ramped scalar over the whole mix, applied before the per-speaker trims (which stay " +
                  "calibrated) and before the limiter. The volume knob / scene fade.")]
         [Range(0f, 2f)] public float masterGain = 1f;
         [Tooltip("Output protection limiter (engine default: ON). Linked across channels, so engaging " +
-                 "never shifts the spatial image. Protection against digital overs, NOT mastering — if it " +
+                 "never shifts the spatial image. Protection against digital overs, NOT mastering: if it " +
                  "engages in normal use, turn the content down.")]
         public bool limiter = true;
         [Tooltip("Limiter ceiling as a LINEAR peak amplitude in (0..1] (like every other gain). " +
@@ -272,11 +269,11 @@ namespace BwAudio
         public float spcapDensity = 0f;
         [Tooltip("DBAP only: sharpness of the weight toward the source's bearing, ((1 + cos)/2)^p. 1 is the " +
                  "default cardioid. Higher takes energy off the speakers behind you, which can pull a " +
-                 "source near a wall onto the wall behind; 4 is the value under trial. 0 or less = 1.")]
+                 "source near a wall onto the wall behind. 0 or less = 1.")]
         public float dbapDirectionExponent = 1f;
         [Tooltip("How a source's spread renders. LOBE: one reshaped solve (cheap, smooth). MDAP: a ring of " +
                  "virtual sources panned with the selected panner (panner-true, ~13x the solve cost). " +
-                 "SPECTRAL: frequency-dependent panning — 6 bands, each from its own direction in the " +
+                 "SPECTRAL: frequency-dependent panning, 6 bands, each from its own direction in the " +
                  "cone; width with nothing to collapse or comb-filter (the decorrelation alternative).")]
         public BwaSpreadMode spreadMode = BwaSpreadMode.Lobe;
         [Tooltip("Feed a wide source's speakers mutually INCOHERENT signals (velvet-noise filters), so it " +
@@ -288,17 +285,17 @@ namespace BwAudio
         public float nearSpreadRadius = 0f;
         [Tooltip("Widen sources aimed where the array has NO speaker (the CAVE barrel is open at both " +
                  "poles), instead of rendering them as a split image across two distant speakers. Inert " +
-                 "on an array that surrounds the listener. 1 = the honest width; 0 = off.")]
+                 "on an array that surrounds the listener. 1 = the width derived from the gap; 0 = off.")]
         [Range(0f, 2f)] public float holeSpread = 0f;
         [Tooltip("Speed of sound (m/s; live). Doppler and reflection delays derive from it and GLIDE to " +
                  "a change. 343 = air, 1480 = underwater; small values exaggerate Doppler (slow motion).")]
         public float speedOfSound = 343f;
         [Tooltip("For layouts carrying a room_eq_grid (bwa_calibrate --room-eq-grid): re-interpolate the LF " +
-                 "modal cuts at the live listener position. No-op without a grid; this is the kill switch.")]
+                 "modal cuts at the live listener position. No-op without a grid. Turn off to bypass it.")]
         public bool trackedRoomEq = true;
         [Tooltip("For layouts carrying a directivity model (tools/directivity/clf_to_json.py from the speaker " +
                  "vendor's CLF file): follow each speaker's off-axis loss onto the tracked head as a gain + HF " +
-                 "shelf per speaker. No-op without a model; this is the kill switch.")]
+                 "shelf per speaker. No-op without a model. Turn off to bypass it.")]
         public bool trackedDirectivity = true;
         [Tooltip("Re-align the array's arrival times on the TRACKED listener instead of the fixed array " +
                  "centroid, so time coherence follows the head. OFF by default: every delay change resamples, " +
@@ -318,25 +315,25 @@ namespace BwAudio
                  "constant over direction by construction (flattest on an irregular array). A by-ear call.")]
         public BwaBedDecoder bedDecoder = BwaBedDecoder.Default;
         [Tooltip("MATRIX: the static SH->speaker decode. PARAMETRIC: DirAC analysis re-pans the directional " +
-                 "part through the listener-relative panner — a recorded soundfield becomes WALKABLE " +
+                 "part through the listener-relative panner, so a recorded soundfield becomes WALKABLE " +
                  "(correct directions + parallax off-center). Live: beds crossfade, so it A/Bs.")]
         public BwaBedRenderer bedRenderer = BwaBedRenderer.Matrix;
         [Tooltip("max-rE weighting on the bed decode (and the FDN's render): tapers the high ambisonic " +
-                 "orders — fewer decode sidelobes, better localization AWAY from the sweet spot (the " +
+                 "orders: fewer decode sidelobes, better localization AWAY from the sweet spot (the " +
                  "walking-listener case), slightly wider main lobe. Live A/B, level-fair.")]
         public bool maxRe = true;
         [Tooltip("Band-split max-rE (needs Max Re on): apply the taper only ABOVE ~700 Hz and keep the " +
-                 "unweighted decode below — the ear localizes LF by pressure (plain decode) and HF by " +
+                 "unweighted decode below: the ear localizes LF by pressure (plain decode) and HF by " +
                  "energy (max-rE). The Gerzon basic-LF/max-rE-HF split. Bed matrix decodes only. Live A/B.")]
         public bool maxReSplit = false;
 
         [Header("Early reflections (image-source; no SDK needed)")]
         [Tooltip("Level of the per-source wall bounces (opt a source in with Emitter.earlyReflections). " +
-                 "Needs the Room Box below — that's the geometry they mirror off. These carry room size " +
+                 "Needs the Room Box below, the geometry they mirror off. These carry room size " +
                  "and source distance with real parallax; the reverb beds below carry the late tail.")]
         [Range(0f, 2f)] public float earlyReflectionGain = 1f;
 
-        [Header("Reflections — Steam Audio bed (load-time; needs the SDK)")]
+        [Header("Reflections: Steam Audio bed (load-time; needs the SDK)")]
         public bool enableReflections = false;
         [Range(0.1f, 3f)] public float reverbSeconds = 1.0f;
         [Range(1, 2)]     public int   reflectionOrder = 1;
@@ -345,9 +342,9 @@ namespace BwAudio
         public bool bakeReflections = false;
         [Range(0f, 2f)]   public float reverbGain = 1.0f;   // wet level; adjustable live via ReverbGain
 
-        [Header("Reflections — FDN reverb (load-time; NO SDK needed)")]
+        [Header("Reflections: FDN reverb (load-time; NO SDK needed)")]
         [Tooltip("A directional feedback-delay-network reverb. Takes the reverb tap INSTEAD of the Steam " +
-                 "bed (one bed at a time) and is fed by the same per-emitter reflection sends — so reverb " +
+                 "bed (one bed at a time) and is fed by the same per-emitter reflection sends, so reverb " +
                  "works in a build without Steam Audio. Decay is a DESIGN parameter: set what the content " +
                  "wants, do NOT copy the room's measured RT60 (the real room adds its own on top).")]
         public bool enableFdnReverb = false;
@@ -355,7 +352,7 @@ namespace BwAudio
         [Range(0.1f, 8f)] public float fdnRt60HighSeconds = 0.7f;
         public float fdnCrossoverHz = 2000f;
         [Tooltip("Anisotropic decay: scale the decay time toward this room-space direction (leave zero for " +
-                 "a uniform field). Factor < 1 = the field dies faster that way — an open or treated side.")]
+                 "a uniform field). Factor < 1 = the field dies faster that way: an open or treated side.")]
         public Vector3 fdnDecayDirection = Vector3.zero;
         [Range(0.1f, 2f)] public float fdnDecayFactor = 1f;
 
@@ -367,8 +364,8 @@ namespace BwAudio
 
         [Header("Scene view")]
         [Tooltip("Draw the speaker array. Stopped, these come from the layout FILE. In Play mode they " +
-                 "come from the ENGINE (bwa_get_speakers) and light up with each channel's live output " +
-                 "level — so you see the geometry actually being panned over. An empty Layout File shows " +
+                 "come from the ENGINE and light up with each channel's live output level, so you see " +
+                 "the geometry actually being panned over. An empty Layout File shows " +
                  "as the default 26-grid, not your room.")]
         public bool showSpeakers = true;
         [Range(0.02f, 0.5f)] public float speakerGizmoRadius = 0.12f;

@@ -24,7 +24,7 @@ namespace BwAudio
         [Header("Spatial")]
         public bool occlusion = false;                       // geometry between source + listener attenuates it
         [Tooltip("Image-source EARLY reflections: the six first-order wall bounces, each rendered as a " +
-                 "real point source at its mirrored position and panned like any other — so they keep " +
+                 "real point source at its mirrored position and panned like any other, so they keep " +
                  "correct direction AND parallax as the listener walks, which a shared reverb bed can't " +
                  "do. Needs a room box (Engine). No Steam Audio needed. Pairs with the FDN reverb, " +
                  "which renders the late tail.")]
@@ -46,17 +46,17 @@ namespace BwAudio
         [Range(0f, 1f)] public float spread = 0f;
         [Tooltip("Physical radius in METERS (0 = point). The width becomes the angle the radius subtends " +
                  "from the listener, so the source stays the same PHYSICAL size as the listener walks. " +
-                 "Floors `spread` — the larger of the two wins.")]
+                 "Floors Spread: the larger of the two wins.")]
         public float sizeMeters = 0f;
 
-        [Header("Propagation (opt-in; derived from source↔listener distance)")]
+        [Header("Propagation (opt-in; derived from source-to-listener distance)")]
         [Tooltip("Render through the propagation delay (distance/c): pitch up approaching, down receding. " +
                  "Best for fast movers; adds the real propagation latency.")]
         public bool doppler = false;
-        [Tooltip("Distance-driven HF low-pass — far sources sound duller.")]
+        [Tooltip("Distance-driven HF low-pass: far sources sound duller.")]
         public bool airAbsorption = false;
         [Tooltip("LF shelf that tracks the distance attenuation, so a far source reads far, not THIN. " +
-                 "A perceptual stylization — leave off for strict realism.")]
+                 "A perceptual stylization: leave off for strict realism.")]
         public bool loudnessComp = false;
         [Tooltip("Near-field proximity boost: LF rises as the source closes inside ~1 m of the listener " +
                  "(up to +6 dB at the head), so 'at arm's length' reads as bass, not just level. " +

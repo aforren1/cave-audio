@@ -1709,7 +1709,7 @@ static void draw_panel(void) {
                 ImGui::TextColored(abx_flash_ok ? ImVec4(0.50f, 0.92f, 0.55f, 1.0f) : ImVec4(0.96f, 0.55f, 0.55f, 1.0f),
                                    "last: %s (X was %s)", abx_flash_ok ? "CORRECT" : "wrong", abx_last_x ? "B" : "A");
         } else {
-            ImGui::TextWrapped("listen to A, B, X (switching is seamless - that's the point), then answer.");
+            ImGui::TextWrapped("listen to A, B and X, then answer.");
         }
     } else if (cur_scene == 5) {                          /* Ambisonic bed */
         chk("spin the field [SPACE]", &bed_spin);
@@ -1773,13 +1773,12 @@ static void draw_panel(void) {
         }
         bwTip("diffuse-bed decoder. Load-time, so switching REBUILDS the engine - "
               "expect a brief pause; audio and playhead restart");
-        ImGui::TextWrapped("8x4x8 m plaster room; clicks/bursts show the tail. SAD vs AllRAD differ most on an irregular layout.");
+        ImGui::TextWrapped("8x4x8 m plaster room; clicks/bursts show the tail. AllRAD and EPAD differ most on an irregular layout.");
 
         ImGui::SeparatorText("movable occluder");
         if (chk("dynamic wall [N]", &rev_wall_on)) rev_apply_wall();
         bwTip("add a concrete wall (a dynamic instanced mesh) between source and listener WHILE the "
-              "bed runs - occlusion mutes the direct sound and the reverb re-traces off it. This is the "
-              "runtime-geometry-with-reflections path (blocker 1): moving geometry no longer locks the scene.");
+              "bed runs - occlusion mutes the direct sound and the reverb re-traces off it.");
         chk("auto-sweep [SPACE]", &rev_wall_sweep);
         bwTip("slide the wall through the source->listener line; hear occlusion AND the reverb shift together");
         if (rev_wall_on) ImGui::TextDisabled("wall at z = %.2f", rev_wall_z); else ImGui::TextDisabled("no wall");
@@ -1797,9 +1796,8 @@ static void draw_panel(void) {
               "shorter - dive and hear the delay glide, not step");
         ImGui::TextDisabled("source %s the surface%s", source_pos.y > WATER_Y ? "ABOVE" : "below",
                             wat_crossed == 1 ? " - path CROSSES (muffled)" : "");
-        ImGui::TextWrapped("The api.md 'listener submerges' recipe, live and phonon-free. Per-source "
-                           "where the path crosses the boundary, room-wide for the medium itself. "
-                           "R/F pushes the source through the surface.");
+        ImGui::TextWrapped("A source muffles where its path crosses the surface; the medium itself "
+                           "changes the whole room. R/F pushes the source through the surface.");
     }
 
     ImGui::Separator();

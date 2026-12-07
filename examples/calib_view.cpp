@@ -1933,7 +1933,7 @@ static void zy_solve(void) {
     } else {
         Z.surv_solved = false;
         snprintf(Z.surv_msg, sizeof Z.surv_msg,
-                 "refused (spread %.2f): the claps are too coplanar or clustered — the capsules' HEIGHTS "
+                 "refused (spread %.2f): the claps are too coplanar or clustered, so the capsules' HEIGHTS "
                  "are unconstrained. Clap from above and below, not just a ring.", Z.surv_spread);
     }
 }
@@ -2058,7 +2058,7 @@ static void tab_zylia(void) {
 #endif
     ZpShared* sh = Z.live ? Z.live : (Z.simulate ? &Z.sim : NULL);
     if (!sh) {
-        ImGui::TextDisabled("open the ZM-1 (or enable simulate) — clap anywhere around the array and a dot\n"
+        ImGui::TextDisabled("open the ZM-1 (or enable simulate), then clap anywhere around the array and a dot\n"
                             "appears on the capsule sphere where the clap came from (mapping + geometry check)");
         return;
     }
@@ -2087,7 +2087,7 @@ static void tab_zylia(void) {
 
     if (Z.short_ch)
         ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f),
-                           "%s exposes %d inputs — the ZM-1 needs %d. DOA disabled: the missing capsules "
+                           "%s exposes %d inputs; the ZM-1 needs %d. DOA disabled: the missing capsules "
                            "would enter the fit as silent arrivals and point somewhere confidently wrong.\n"
                            "Meters below are live, so this is still usable to check what IS arriving.",
                            sh->title ? sh->title : "?", sh->nch, ZYLIA_MICS);
@@ -2133,7 +2133,7 @@ static void tab_zylia(void) {
         ImGui::TextWrapped(
             "The built-in table knows the ZM-1's shape but NOT which ASIO channel feeds which capsule, "
             "nor how the array is turned on its stand. Both give a confident, wrong direction. Clap from "
-            "6+ known spots — high and low, not just a ring — and the geometry, the channel order and the "
+            "6+ known spots (high and low, not just a ring) and the geometry, the channel order and the "
             "orientation all fall out together. No sweep, no second audio device.");
         ImGui::Spacing();
 

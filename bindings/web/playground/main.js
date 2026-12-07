@@ -173,13 +173,13 @@ function drawControls() {
         }
         drawControls();
       },
-      hint: "A create-time choice, so switching rebuilds the engine, and with it the AudioContext.",
+      hint: "Switching restarts the audio. Expect a short gap.",
     },
     {
       kind: "file", label: "speaker layout (cave_layout.json)", accept: ".json,application/json",
       set: (text, name) => loadLayout(text, name),
-      hint: "Rebuilds the array on the surveyed geometry in the file, and the cones follow " +
-            `bwa_get_speakers. Leave it alone for the default 24-speaker dome (${DOME_NAME}).`,
+      hint: "Load your own array: the cones move to the speakers in the file. Leave it alone " +
+            `for the default 24-speaker dome (${DOME_NAME}).`,
     },
     ...(app.rig.layoutName !== DOME_NAME && app.domeBytes
       ? [{
@@ -191,14 +191,11 @@ function drawControls() {
       kind: "select", label: "stimulus", options: app.rig.stimulusNames(),
       get: () => app.rig.signal,
       set: (v) => app.rig.setSignal(v),
-      hint: "Each one is a wav the engine loaded and loops itself, so a switch is one " +
-            "bwa_source_play and is heard inside a block.",
     },
     {
       kind: "file", label: "your own clip (wav, flac, mp3)", accept: "audio/*", binary: true,
       set: (bytes, name) => loadClip(bytes, name),
-      hint: "Decoded by the browser, folded to mono, and loaded as an engine asset the same way " +
-            "the built-in stimuli are.",
+      hint: "A stereo file is folded to mono.",
     },
     {
       kind: "slider", label: "master gain", min: 0, max: 1.5, step: 0.01,

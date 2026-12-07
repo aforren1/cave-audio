@@ -4,6 +4,12 @@ All notable changes to `com.brainworks.bw_audio`.
 
 ## [Unreleased]
 
+### Changed: inspector text
+
+- Tooltips, help boxes and the Live status lines are reworded: shorter in places, and without
+  the engine's C names (`bwa_start`, `BWA_ERR_LAYOUT`). The clip dropdown marks a missing file
+  as "(not found)". No field, default or behavior changed.
+
 ## [0.25.0]
 
 ### Changed: every play fades in over a fixed 5 ms raised cosine

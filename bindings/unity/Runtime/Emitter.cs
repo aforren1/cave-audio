@@ -28,7 +28,7 @@ namespace BwAudio
                  "synchronous. Queue and PlayOneShot cannot be held, so they refuse a clip that is still " +
                  "decoding and say so.")]
         public bool loadAsync = false;
-        [Tooltip("Playback rate (1 = native). In-memory clips only — streamed clips ignore it.")]
+        [Tooltip("Playback rate (1 = native). In-memory clips only: streamed clips ignore it.")]
         [Range(0.25f, 4f)] public float pitch = 1f;
 
         [Header("Events")]
@@ -36,7 +36,7 @@ namespace BwAudio
                  "stop (Stop, StopAt, FadeOut, Engine.StopGroup/StopAll) landed. Once per play.")]
         public UnityEvent onFinished = new UnityEvent();
         [Tooltip("Fires each time a LOOPING clip wraps back to its loop start. A looping voice never " +
-                 "finishes on its own, so onFinished reports it only once you stop it — this is the " +
+                 "finishes on its own, so onFinished reports it only once you stop it. This is the " +
                  "event to pace experimental trials or cue visuals from. One call per wrap, so a loop " +
                  "shorter than a frame fires several times in one frame.")]
         public UnityEvent onLoop = new UnityEvent();

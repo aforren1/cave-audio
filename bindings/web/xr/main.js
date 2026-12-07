@@ -101,11 +101,11 @@ const supportReady = XrRuntime.supported().then((yes) => {
   app.xrSupported = yes;
   if (yes) {
     el("xrState").textContent =
-      "This browser reports an immersive-vr device. Put the headset on, then press Enter VR.";
+      "This browser reports a VR headset. Put it on, then press Enter VR.";
   } else {
     el("xrState").textContent =
-      "No immersive-vr device here. WebXR is either missing or has no headset attached, so the " +
-      "head cannot track and this page has nothing the flat playground does not already do.";
+      "No VR headset here: WebXR is either missing or has no headset attached. Without head " +
+      "tracking this page has nothing the flat playground does not already do.";
     el("noXr").hidden = false;
     el("enter").disabled = true;
   }

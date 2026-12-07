@@ -39,7 +39,7 @@ namespace BwAudio.EditorTools
                 m.source == MaterialAsset.Source.Preset
                     ? "Uses the engine's built-in coefficients for this material."
                     : "Bands are low / mid / high. Absorption = what a reflection loses. Transmission = " +
-                      "what passes THROUGH (the spectral tilt of occluded sound — this is what makes a " +
+                      "what passes THROUGH (the spectral tilt of occluded sound, which is what makes a " +
                       "wall muffle rather than just quieten).",
                 MessageType.Info);
         }

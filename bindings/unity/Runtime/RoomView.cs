@@ -23,7 +23,7 @@ namespace BwAudio
     public sealed class RoomView : MonoBehaviour
     {
         [Header("Color")]
-        [Tooltip("Matches the gizmo and the raylib tools: green truss, red keep-out, orange obstacles.")]
+        [Tooltip("Matches the gizmo, bwa_layout_tool and bwa_playground: green truss, red keep-out, orange obstacles.")]
         public Color bounds    = new Color(90 / 255f, 200 / 255f, 120 / 255f);
         public Color nogo      = new Color(235 / 255f, 90 / 255f, 90 / 255f);
         public Color obstacles = new Color(245 / 255f, 165 / 255f, 70 / 255f);

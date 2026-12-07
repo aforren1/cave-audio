@@ -20,7 +20,7 @@ namespace BwAudio
         [Tooltip("A path relative to Assets/StreamingAssets, or an absolute path. Empty plays nothing.")]
         [Clip] public string clip = "";
         [Tooltip("The clip is legacy FuMa B-format (.amb-style: WXYZ order, MaxN, W -3 dB) rather than " +
-                 "AmbiX — converted at load, so everything downstream is identical.")]
+                 "AmbiX. Converted at load, so everything downstream is identical.")]
         public bool fumaClip = false;
         public bool loop = true;
         [Tooltip("Play the clip when the component starts, and again on every re-enable. The first play " +
@@ -39,7 +39,7 @@ namespace BwAudio
                  "says. The field stays world-locked when the origin moves. Glides to the target (~1 " +
                  "turn/s), so it is click-free live.")]
         [Range(-180f, 180f)] public float yawDegrees = 0f;
-        [Tooltip("Tilt the field's front upward (+) or downward (-) — LEVEL a capture that wasn't upright, " +
+        [Tooltip("Tilt the field's front upward (+) or downward (-): level a capture that wasn't upright, " +
                  "or tilt it for effect. Same glide as yaw. Applied roll, then pitch, then yaw.")]
         [Range(-90f, 90f)] public float pitchDegrees = 0f;
         [Tooltip("Tilt the field's top toward the scene's right (+) or left (-). Same glide as yaw.")]
@@ -51,7 +51,7 @@ namespace BwAudio
                  "landed. Once per play.")]
         public UnityEvent onFinished = new UnityEvent();
         [Tooltip("Fires each time a LOOPING bed wraps back to its loop start. A looping bed never " +
-                 "finishes on its own, so onFinished reports it only once you stop it — this is the " +
+                 "finishes on its own, so onFinished reports it only once you stop it. This is the " +
                  "event to pace experimental trials or cue visuals from. One call per wrap, so a loop " +
                  "shorter than a frame fires several times in one frame.")]
         public UnityEvent onLoop = new UnityEvent();

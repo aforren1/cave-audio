@@ -32,7 +32,7 @@ namespace BwAudio.EditorTools
             // An absolute path is a supported value (Engine.AssetPath) that no StreamingAssets list holds.
             bool absolute = cur.Length > 0 && Path.IsPathRooted(cur) && File.Exists(cur);
             bool missing = cur.Length > 0 && idx < 0 && !absolute;
-            if (idx < 0) { opts.Insert(0, cur.Length == 0 ? "(none)" : absolute ? cur : cur + "  — not found"); idx = 0; }
+            if (idx < 0) { opts.Insert(0, cur.Length == 0 ? "(none)" : absolute ? cur : cur + "  (not found)"); idx = 0; }
 
             const float browseW = 24f, gap = 2f;
             var popupR  = new Rect(pos.x, pos.y, pos.width - browseW - gap, pos.height);
@@ -40,7 +40,7 @@ namespace BwAudio.EditorTools
 
             // The tooltip carries the one thing the field can't show: WHERE the file has to live.
             string tip = missing
-                ? "Not found under Assets/StreamingAssets/ — put the file there; the path is relative to it."
+                ? "Not found under Assets/StreamingAssets/. Put the file there; the path is relative to it."
                 : (string.IsNullOrEmpty(label.tooltip)
                     ? "A path RELATIVE to Assets/StreamingAssets/ (the engine loads the file itself)."
                     : label.tooltip);
@@ -52,7 +52,7 @@ namespace BwAudio.EditorTools
             if (EditorGUI.EndChangeCheck() && sel >= 0 && sel < opts.Count && files.Contains(opts[sel]))
                 prop.stringValue = opts[sel];
 
-            if (GUI.Button(browseR, "…"))
+            if (GUI.Button(browseR, "..."))
             {
                 string root = Application.streamingAssetsPath;
                 string filter = string.Join(",", exts.Select(e => e.TrimStart('.')));
@@ -66,7 +66,7 @@ namespace BwAudio.EditorTools
                         Scan(exts, force: true);
                     }
                     else EditorUtility.DisplayDialog("BwAudio",
-                        "Pick a file UNDER Assets/StreamingAssets — the engine loads it from there at runtime.", "OK");
+                        "Pick a file UNDER Assets/StreamingAssets: the engine loads it from there at runtime.", "OK");
                 }
             }
         }
