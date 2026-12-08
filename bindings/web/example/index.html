@@ -143,9 +143,10 @@ document.getElementById("go").addEventListener("click", async () => {
       /* One lap every 6 seconds, 2 m out, at ear height: x = 2 sin(a), y = 1.5, z = 2 cos(a),
        * the orbit every minimal example shares. +X is left for an identity listener, so it starts
        * dead ahead and passes the LEFT ear first. */
-      const a = ((performance.now() - t0) / 6000) * Math.PI * 2;
+      const now = performance.now();
+      const a = ((now - t0) / 6000) * Math.PI * 2;
       src.setPosition(Math.sin(a) * 2, 1.5, Math.cos(a) * 2);
-      engine.pushFrame();               /* one message, one commit: the frame is coherent */
+      engine.pushFrame();               /* one message, one commit */
 
       requestAnimationFrame(tick);
     };

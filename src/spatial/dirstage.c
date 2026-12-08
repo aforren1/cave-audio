@@ -110,11 +110,17 @@ void dirstage_process(DirStage* s, float* bus, uint32_t n) {
                 else        { for (uint32_t i = 0; i < cn; ++i) v[8*i + l] = 0.f; }
             }
             vec_biquad8(v, cn, (const float (*)[8])c, sv);
-            for (uint32_t l = 0; l < nl; ++l) { float* x = &bus[(size_t)shk[q0 + l] * n + c0]; for (uint32_t i = 0; i < cn; ++i) x[i] = v[8*i + l]; }
+            for (uint32_t l = 0; l < nl; ++l) {
+                float* x = &bus[(size_t)shk[q0 + l] * n + c0];
+                for (uint32_t i = 0; i < cn; ++i) x[i] = v[8*i + l];
+                vec_snap(x, cn);   /* denormal guard: a 2.9 kHz shelf's tail goes subnormal inside one
+                                    * block (65 samples per channel at 256), ahead of the state snap below */
+            }
         }
         for (uint32_t l = 0; l < nl; ++l) {
             const uint32_t k = shk[q0 + l];
-            s->x1[k] = sv[0][l]; s->x2[k] = sv[1][l]; s->y1[k] = sv[2][l]; s->y2[k] = sv[3][l];
+            s->x1[k] = bwa_snap(sv[0][l]); s->x2[k] = bwa_snap(sv[1][l]);   /* denormal guard (dsp/denorm.h) */
+            s->y1[k] = bwa_snap(sv[2][l]); s->y2[k] = bwa_snap(sv[3][l]);
         }
     }
     if (settled) s->live = 0;                      /* landed on identity: resume the fast path */

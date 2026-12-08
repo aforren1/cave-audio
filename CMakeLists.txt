@@ -1084,6 +1084,16 @@ if(BWA_BUILD_TESTS)
   add_test(NAME abuse COMMAND test_abuse)
   bwa_copy_runtime_dll(test_abuse)
 
+  # bwa_commit_stamped through the ABI on the manual sink: the client's frame time reaches one thing,
+  # the Doppler target, so the test measures the pitch of a fly-by. Links the DLL because the
+  # conversion under test (a double on any epoch -> the core's ns stamp) lives in engine.c.
+  add_executable(test_commit_stamped test/commit_stamped_test.c ${BWA_OS_SRC})   # ${BWA_OS_SRC}: os_sleep_ms only
+  target_include_directories(test_commit_stamped PRIVATE src)
+  target_link_libraries(test_commit_stamped PRIVATE bw_audio)
+  bwa_link_os(test_commit_stamped PRIVATE)
+  add_test(NAME commit_stamped COMMAND test_commit_stamped)
+  bwa_copy_runtime_dll(test_commit_stamped)
+
   # Fill-then-apply source configuration (bwa_source_preset / _create_desc / _apply / _get_desc).
   # Links the DLL, like test_abuse: the struct_size guard and the stale-handle drop are ABI
   # contracts, so they have to be exercised through the real exported entry points.
@@ -1249,6 +1259,12 @@ if(BWA_BUILD_TESTS)
   target_link_libraries(test_fdn PRIVATE bwa_core)
   add_test(NAME fdn COMMAND test_fdn)
 
+  # The software denormal guard (src/dsp/denorm.h), run with x86's flush-to-zero mode switched OFF
+  # so the suite computes the recursive filters the way wasm does. No atomics, so no MSVC flag.
+  add_executable(test_denormal test/denormal_test.c)
+  target_link_libraries(test_denormal PRIVATE bwa_core)
+  add_test(NAME denormal COMMAND test_denormal)
+
   # Image-source early reflections: the shoebox mirror geometry (the rt test drives the render).
   add_executable(test_ism test/ism_test.c)
   target_link_libraries(test_ism PRIVATE bwa_core)
@@ -1336,7 +1352,7 @@ if(BWA_BUILD_TESTS)
       COMMAND ${CMAKE_COMMAND} -DUNITY_EXE=${BWA_UNITY_EXE}
               -DREPO=${CMAKE_SOURCE_DIR}
               -DPROJECT_DIR=${BWA_UNITY_TEST_PROJECT}
-              -DMIN_TESTS=98
+              -DMIN_TESTS=102
               -P ${CMAKE_SOURCE_DIR}/bindings/unity/test~/run_unity_tests.cmake)
     # The first run resolves packages and imports the project from scratch; later runs reuse its
     # Library cache. RUN_SERIAL because the editor takes an exclusive lock on that project.
@@ -1368,14 +1384,14 @@ if(BWA_BUILD_TESTS)
       COMMAND ${CMAKE_COMMAND} -DUNREAL_ROOT=${BWA_UNREAL_ROOT}
               -DREPO=${CMAKE_SOURCE_DIR}
               -DPROJECT_DIR=${BWA_UNREAL_TEST_DIR}/host
-              -DMIN_TESTS=80
+              -DMIN_TESTS=82
               -P ${CMAKE_SOURCE_DIR}/bindings/unreal/test/run_unreal_tests.cmake)
     add_test(NAME unreal_automation_ndisplay
       COMMAND ${CMAKE_COMMAND} -DUNREAL_ROOT=${BWA_UNREAL_ROOT}
               -DREPO=${CMAKE_SOURCE_DIR}
               -DPROJECT_DIR=${BWA_UNREAL_TEST_DIR}/host-nd
               -DNDISPLAY=ON
-              -DMIN_TESTS=83
+              -DMIN_TESTS=85
               -P ${CMAKE_SOURCE_DIR}/bindings/unreal/test/run_unreal_tests.cmake)
     # The first run compiles the plugin and builds the editor's derived data for the project.
     # RUN_SERIAL because both entries drive an editor, and UnrealBuildTool takes a global mutex.
@@ -1383,11 +1399,17 @@ if(BWA_BUILD_TESTS)
                          PROPERTIES TIMEOUT 3600 RUN_SERIAL TRUE)
   endif()
 
-  # ---- diagnostics (built under BWA_BUILD_TESTS, but NOT registered as ctests: they print reports
-  # for eyeballing, with no pass/fail assertion) ----
-  # Doppler-quality probe: prints an FFT spectrum of a Doppler-shifted signal, not a ctest.
+  # ---- the Doppler probe. Most of its modes print reports for eyeballing (the spectrum, --wobble,
+  # --matrix, --steps) and are not ctests. ONE mode has an exit code and is registered: --stamped
+  # quick renders about 190 clients with TRUE clocks twice, with the engine's stamp and with the
+  # frame's own time, and fails on any client-clock restart or on a cell where the frame's time
+  # scores worse. The docs' "a true clock does not restart" was cited from the full sweep (about
+  # 1470 cells, 12 minutes) and nothing gated it until 2026-12-08. The full sweep stays a manual
+  # run before a change to rt.c's dopc_commit. ----
   add_executable(test_doppler_fft test/doppler_fft.c)
   target_link_libraries(test_doppler_fft PRIVATE bwa_core)
+  add_test(NAME doppler_stamped COMMAND test_doppler_fft --stamped quick)
+  set_tests_properties(doppler_stamped PROPERTIES TIMEOUT 900)
 
   # Optional: AddressSanitizer build of the sound test (M3 unload-safety / UAF check).
   # AddressSanitizer over the tests most likely to catch a lifetime bug: the sound retire handshake

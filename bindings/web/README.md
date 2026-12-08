@@ -47,7 +47,9 @@ Same split as `bindings/python`, for the same reason.
   keyed by the name minus `BWA_`. So `CONSTANTS.MAX_CHANNELS` is `BWA_MAX_CHANNELS`.
 - **`src/engine.js` is the idiomatic layer.** `Engine`, `Sound`, `Source`, `PushSource`, `Bed`,
   `Listener`, with the auto-commit model the Python layer has: a commit-gated write lands at once,
-  unless you are inside `frame()`, which defers to one commit at the block's exit.
+  unless you are inside `frame()`, which defers to one commit at the block's exit. `commit(time)`
+  and `frame(body, time)` take an optional frame time in seconds, which makes the commit a
+  `bwa_commit_stamped`. Nothing is stamped for you in this layer.
 
 Both run on the control thread. A page reaches them through `src/client.js`.
 
@@ -96,8 +98,10 @@ A frame is one message, whatever the source count.
 ```js
 engine.listener.setPose(px, py, pz, qx, qy, qz, qw);   // free: writes a shared buffer
 src.setPosition(x, y, z);                              // free
-engine.pushFrame();                                    // one message, one commit
+engine.pushFrame(now);                                 // one message, one commit
 ```
+
+`now` is the timestamp your `requestAnimationFrame` callback was handed.
 
 `setPose` and `setPosition` write a `SharedArrayBuffer` the control thread reads. `pushFrame()`
 publishes them with one atomic write and one small `postMessage`, and the control side applies the
@@ -107,6 +111,27 @@ A message per call was the obvious alternative and it is worse in the way that m
 with a pose and 32 sources is 33 structured clones, each landing on the Worker's task queue in its
 own turn, so one visual frame's writes reach the mixer spread across several audio blocks. That is
 the incoherence `CMD_COMMIT` exists to prevent.
+
+### The frame's time
+
+By default the commit carries no time (`bwa_commit`), and the engine stamps it when the control
+side handles it. The frame's time is opt-in (`bwa_commit_stamped`). Only Doppler reads it: a
+Doppler source's pitch then follows your motion and not the moment the control thread got to
+your message. The commit still lands at once.
+
+- `engine.frameTime` is the one switch. `false` is the default. `true` stamps each frame with
+  the time you hand `pushFrame`. A function `(frameTimeMs) => seconds` supplies a clock of your
+  own, and setting one is the opt-in. It must be real, unscaled time. If it returns a value
+  that is not finite, that frame commits with no time.
+- `pushFrame(frameTimeMs)` takes milliseconds, the unit `requestAnimationFrame` gives you. Pass
+  the callback's timestamp. In an immersive XR session pass `XRFrame.predictedDisplayTime`, the
+  time the frame's poses are predicted for. The argument is read only while `frameTime` is on.
+- `pushFrame()` with no argument, `frameTime` on, uses `performance.now()`. That is the time of
+  the call, which carries the jitter of where in the frame you made it.
+- Leave it off behind a deep output buffer (`latencyHint: "playback"`, a headset). The device
+  pulls audio in bursts there, and a frame time can cost more than it saves. The example,
+  playground and XR pages leave it off.
+  [docs/integration.md](../../docs/integration.md#the-frame-time) has the numbers.
 
 Only sources whose position changed are written, so a static scene costs nothing, and the sequence
 number means a burst of frames collapses to its newest state rather than replaying stale ones.
@@ -158,7 +183,8 @@ The ACTIVE count is `engine.info.channelCount`: the layout's speaker count, anyw
 | `start()` | promise | resolves to a fresh `info` |
 | `stop()`, `destroy()` | promise | |
 | `createSource()`, `createPushSource()`, `createBed()` | promise | |
-| `pushFrame()` | sync | publishes the staged frame |
+| `pushFrame(frameTimeMs)` | sync | publishes the staged frame. The time is read only while `frameTime` is on |
+| `frameTime` | property | `false` (the default), `true` or `(frameTimeMs) => seconds`. See "The frame's time" |
 | `health()` | promise | `blocks`, `xruns`, `droppedFrames`, `driverResyncs`, `lateBlocks`, `streamStarves`, `peakLoad`, `deviceLost`, `roomEqBypasses`, `roomEqBypassed`, `eqRoomMeasured`, `measured`. On the worklet sink `xruns` and `droppedFrames` are the browser's own output underruns (see "Reading the health numbers") |
 | `renderBlock()` | promise | manual sink only. `{channels, nframes, data}`, planar, a copy |
 | `setMasterGain(linear)` | promise | |
@@ -632,7 +658,11 @@ Under ctest they run against the module that the build tree linked last. ctest s
 `tests/helper.mjs` falls back to `dist/`, so the tests check the last staged build. They run under
 node, with the null and manual sinks: the generated table against the module's real exports, engine
 lifecycle and the commit model on the null sink, and a manual-sink render that pins laterality and
-the frame slab against real samples.
+the frame slab against real samples. `client_frame.test.mjs` drives the page-side client in the
+`"main"` topology and pins that `pushFrame` makes the plain commit by default, the frame time it
+puts on the slab once `frameTime` is on, that a source moved once
+in a frame the control side skipped still arrives, and that a half from another build is refused
+at `init`.
 `constants.test.mjs` needs no module: it pins `MAX_CHANNELS` and `DEFAULT_GRID` in the generated
 table, so a header edit the generator cannot parse fails a test instead of handing a page
 `undefined`.

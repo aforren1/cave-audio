@@ -776,6 +776,14 @@ namespace BwAudio
         // Commit-gated like the pose (push it in the same frame block, before bwa_commit).
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_set_extra_listeners(IntPtr e, float[] xyz, uint count);
         [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_commit(IntPtr e);
+        // bwa_commit plus the caller's time for the frame it just animated. The commit takes effect NOW,
+        // exactly like bwa_commit: the time schedules nothing. It only tells a Doppler source WHEN the
+        // committed motion was sampled, so a commit made a few ms late in its frame no longer reads as a
+        // change of speed. Seconds on any real, unscaled clock (any epoch; only differences matter).
+        // A time that is not finite, or a call before bwa_start, is plain bwa_commit. Engine.LateUpdate
+        // calls this only when asked to: Engine.stampFrameTime (Time.unscaledTimeAsDouble) or a static
+        // Engine.FrameTimeProvider. The default is bwa_commit.
+        [DllImport(DLL, CallingConvention = CC)] public static extern void bwa_commit_stamped(IntPtr e, double frameTimeSeconds);
 
         // ---- convenience ----
         /// <summary>Human-readable last error (null if clean). Does not take ownership of the pointer.</summary>

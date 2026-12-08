@@ -5,6 +5,7 @@
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
@@ -233,8 +234,83 @@ void BwaEngine::_ready() {
 			get_resolved_block_size()));
 }
 
+/* The time this frame's commit carries, seconds, or NAN for none. NAN is the default: the time
+ * is opt-in (stamp_frame_time, or a frame_time_provider, which is an opt-in by itself). The clock
+ * below runs either way, so turning the switch on in the middle of a run starts from a clock that
+ * already has its history and not from a step.
+ *
+ * Why the summed delta and not a tick read: this node runs LAST in the frame (process_priority
+ * 1000), so "now" is the frame's start plus however long every other _process took, and that
+ * varying part is exactly the error the time exists to remove. Godot has no "time this frame
+ * began" readback, but the delta it hands out is the step the scene just moved by, and with
+ * delta smoothing on it is already snapped to the display's refresh. Summing it gives the clock
+ * the motion is smooth in.
+ *
+ * Why divide time_scale out: the audio runs in real time. At time_scale 0.5 a node still crosses
+ * the room at half its authored speed, and that real speed is what the Doppler shift must follow.
+ * A scaled clock would double it.
+ *
+ * At time_scale 0 the delta is 0 whatever the real step was, so the real step comes from the tick
+ * counter instead. That carries the in-frame jitter, but nothing that animates by delta is moving
+ * then, so there is nothing for it to disturb.
+ *
+ * WHICH time_scale: the one Godot multiplied THIS delta by, read at the top of the iteration, and
+ * there is no readback for that either. A script that sets Engine.time_scale in its _process has
+ * already changed it by the time this node runs, and dividing the old delta by the new scale would
+ * stamp that one frame wrong by the ratio of the two. So the scale is remembered from the end of
+ * the last frame, and when it has changed since, the tick step says which of the two the delta
+ * was made with (they differ by the ratio, the tick jitter is a few ms).
+ *
+ * What this clock is NOT: it stops while the tree is paused (this node does not process), it
+ * falls behind real time when a long frame makes Godot clamp its delta, and it is not real time
+ * at all under a fixed frame step (Movie Maker, --fixed-fps). The first two are a clock that
+ * stands still and then runs behind: the engine plays a short one through (7 cents once, measured
+ * at 50 to 125 ms), restarts its Doppler playout past 150 ms, and between about 130 and 150 ms
+ * runs 4 s on a delay that is too short (0.44 cents rms). A fixed frame step is a clock at the
+ * wrong rate, which is no better than no frame time (bw_audio.h has the table); set
+ * frame_time_provider there. */
+double BwaEngine::frame_time(double delta) {
+	const uint64_t ticks = Time::get_singleton()->get_ticks_usec();
+	const double scale_now = Engine::get_singleton()->get_time_scale();
+	const double scale_was = frame_clock_scale < 0.0 ? scale_now : frame_clock_scale;
+	const double real = frame_clock_ticks ? (double)(ticks - frame_clock_ticks) * 1e-6 : 0.0;
+	double step = real; /* a delta of 0 was made with a scale of 0: only the ticks know the step */
+	if (delta > 0.0) {
+		double scale = scale_was > 0.0 ? scale_was : scale_now;
+		if (scale_was > 0.0 && scale_now > 0.0 && scale_now != scale_was && frame_clock_ticks &&
+				std::fabs(delta / scale_now - real) < std::fabs(delta / scale_was - real)) {
+			scale = scale_now;
+		}
+		if (scale > 0.0) {
+			step = delta / scale;
+		}
+	}
+	frame_clock_ticks = ticks;
+	frame_clock_scale = scale_now;
+	if (std::isfinite(step) && step > 0.0) {
+		frame_clock_s += step;
+	}
+	if (frame_time_provider.is_null()) {
+		return stamp_frame_time ? frame_clock_s : NAN;
+	}
+	const char *why = "is not valid (its object was freed?)";
+	if (frame_time_provider.is_valid()) {
+		const Variant v = frame_time_provider.call();
+		if (v.get_type() == Variant::FLOAT || v.get_type() == Variant::INT) {
+			return (double)v;
+		}
+		why = "did not return a number";
+	}
+	if (!frame_time_provider_warned) {
+		frame_time_provider_warned = true;
+		UtilityFunctions::push_warning(vformat(
+				"BwaEngine: frame_time_provider %s, so frames are committed with no time. "
+				"Return seconds, or NAN on purpose.", why));
+	}
+	return NAN;
+}
+
 void BwaEngine::_process(double delta) {
-	(void)delta;
 	if (!eng) {
 		if (editor_watch) {
 			editor_watch_origin();
@@ -265,7 +341,15 @@ void BwaEngine::_process(double delta) {
 		}
 	}
 
-	bwa_commit(eng); // ...and one atomic snapshot of the pair
+	/* ...and one atomic snapshot of the pair. With no frame time (the default) that is the plain
+	 * bwa_commit, spelled out so a reader does not have to know what the stamped call does with a
+	 * NAN. */
+	last_frame_time = frame_time(delta);
+	if (std::isnan(last_frame_time)) {
+		bwa_commit(eng);
+	} else {
+		bwa_commit_stamped(eng, last_frame_time);
+	}
 
 	/* ...and only THEN the event drains: bwa_commit runs the pass that FILLS both event rings, so
 	 * draining before it reads a frame-old picture and delays every signal by a frame. */
@@ -1877,6 +1961,9 @@ void BwaEngine::_bind_methods() {
 
 	M(set_listener, "path"); M0(get_listener);
 	M(set_feed_listener, "enabled"); M0(get_feed_listener);
+	M(set_stamp_frame_time, "enabled"); M0(get_stamp_frame_time);
+	M(set_frame_time_provider, "provider"); M0(get_frame_time_provider);
+	M0(get_last_frame_time);
 	M(set_listener_pose, "position", "rotation");
 	M0(get_listener_transform);
 	M(set_extra_listeners, "positions");
@@ -2067,6 +2154,13 @@ void BwaEngine::_bind_methods() {
 			"set_listener", "get_listener");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "feed_listener"), "set_feed_listener",
 			"get_feed_listener");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "stamp_frame_time"), "set_stamp_frame_time",
+			"get_stamp_frame_time");
+	/* Script-only (no usage flags): a Callable has no inspector editor and must not be saved into
+	 * a scene. */
+	ADD_PROPERTY(PropertyInfo(Variant::CALLABLE, "frame_time_provider", PROPERTY_HINT_NONE, "",
+						 PROPERTY_USAGE_NONE),
+			"set_frame_time_provider", "get_frame_time_provider");
 
 	ADD_GROUP("Rendering", "");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "panner", PROPERTY_HINT_ENUM, "DBAP,SPCAP,VBAP"),

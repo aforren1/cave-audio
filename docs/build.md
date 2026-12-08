@@ -457,9 +457,9 @@ older UPM parsers reject. When git cannot answer (no tag, shallow clone, no git 
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` has six jobs. `windows`, `android`, `linux` and `macos` build and test
-one platform each. `wheels` builds the release wheels. `package` packs the bindings and, on a tag,
-cuts the release. A second workflow, `.github/workflows/pages.yml`, publishes the browser demo.
+`.github/workflows/ci.yml` has eight jobs. `windows`, `android`, `linux` and `macos` build and test
+one platform each. `wheels-linux`, `wheels-macos` and `wheels-windows` build the release wheels.
+`package` packs the bindings and, on a tag, cuts the release. A second workflow, `.github/workflows/pages.yml`, publishes the browser demo.
 
 ### Rules every build job follows
 
@@ -564,8 +564,15 @@ Windows job does; a warm one restores the archives and costs a few minutes.
   install in AlmaLinux 8 and do not need to: a binding compiled on the runner against a glibc-2.28
   shared object is an ordinary ABI client, and the reverse is what does not work.
 - **Each builds a Godot GDExtension.** Both flavors (`editor` and `template_release`) build in
-  their own trees, cached on the pinned godot-cpp commit, and the copies bound for the bindings
-  are stripped.
+  their own trees, and the copies bound for the bindings are stripped. The trees are cached. The
+  cache key holds the pinned godot-cpp commit and a toolchain fingerprint: the runner image and
+  its version, and the CMake, Python and host compiler versions. A restored tree is only
+  incremental while the toolchain it was built with is the one on the runner. When the Python
+  path or the compiler changes, godot-cpp generates its bindings again and all 2176 objects
+  compile again. A cache hit never saves, so a key without the fingerprint keeps serving the stale
+  tree: the Linux step went from 1 minute to 25 that way. Each Godot build also checks for this.
+  When the cache hit and the build still ran the binding generator, or CMake detected the
+  compiler again, the step writes a `godot-cpp cache` warning to the run summary.
 - **Each ships an engine artifact**, the same way the android job does:
   `bw_audio-linux-x64-<ver>-r<N>` (`lib/libbw_audio.so`, `include/bw_audio.h`, `LICENSE`,
   `THIRD_PARTY-NOTICES.md`, `DIST.txt`) and `bw_audio-macos-universal-<ver>-r<N>` (the same tree
@@ -602,7 +609,7 @@ The `windows`, `linux` and `macos` jobs each run `uv build --wheel --python 3.12
 
 These three prove the binding still builds and tests where the engine was just built. They tag for
 the machine that built them, which is why **none of them is a release asset**: the release wheels
-all come from the [`wheels`](#wheels) job. The Android job builds no wheel: there is no Python
+all come from the [`wheels`](#wheels) jobs. The Android job builds no wheel: there is no Python
 there. `bindings/python/README.md` is the manual.
 
 ### MATLAB and Octave in the desktop jobs
@@ -646,10 +653,13 @@ The `package` job assembles the six MEX files into one toolbox; see [`package`](
 
 ### `wheels`
 
-The `wheels` job builds the nine wheels a release ships. A wheel `uv build` produces on a runner
+Three jobs build the nine wheels a release ships: `wheels-linux`, `wheels-macos` and
+`wheels-windows`. They share one list of steps through a YAML anchor, and each waits only for the
+desktop job that built its engine SDK. `needs` belongs to a job and not to a matrix leg, so one
+matrix job made the Linux wheels wait for the Windows job, which is the longest one. A wheel `uv build` produces on a runner
 is tagged for that runner and for one interpreter: the image's glibc on Linux, the runner's own
 architecture on macOS, and cp312 everywhere because that is what the step pins. None of that is
-what a release hands a stranger. So this job runs [cibuildwheel](https://cibuildwheel.pypa.io/)
+what a release hands a stranger. So these jobs run [cibuildwheel](https://cibuildwheel.pypa.io/)
 on `windows-latest`, `ubuntu-latest` and `macos-latest`, and every release wheel comes from there.
 
 - **Three wheels per platform: `cp310`, `cp311` and `cp312-abi3`.** nanobind's `STABLE_ABI`
@@ -658,10 +668,10 @@ on `windows-latest`, `ubuntu-latest` and `macos-latest`, and every release wheel
   version-specific wheel. 3.10 is the floor, set by the pinned nanobind, which declares
   `Requires-Python >=3.10`. Building cp313 or cp314 would produce the cp312 file again under
   another name, so `pyproject.toml`'s `build` selector names exactly those three.
-- **No wheel builds an engine.** The job downloads the engine SDK each desktop job installed and
+- **No wheel builds an engine.** Each job downloads the engine SDK its desktop job installed and
   hands cibuildwheel the path, so it compiles the nanobind extension and nothing else, and builds
-  no phonon at all. The cost is that the job `needs: [windows, linux, macos]` instead of running
-  beside them; what it gives back is a phonon build and an engine build per platform.
+  no phonon at all. The cost is that each job runs after its desktop job instead of beside it.
+  What it gives back is a phonon build and an engine build per platform.
 - **The suite runs against the installed wheel**, inside the container on Linux, the same rule
   the three per-runner builds follow. Nothing in it opens a device, so a container is enough.
 
@@ -693,7 +703,7 @@ on `windows-latest`, `ubuntu-latest` and `macos-latest`, and every release wheel
   the composite action runs. It writes a stamp beside the staged archives naming the image and
   compiler that produced them, and rebuilds when the stamp does not match, so a developer's own
   `lib/linux-x64` cannot ride into a wheel on the project copy cibuildwheel puts in the container.
-- The `wheels` job overrides cibuildwheel's `before-all` to nothing, because the engine arrives
+- The wheels jobs override cibuildwheel's `before-all` to nothing, because the engine arrives
   prebuilt. Run cibuildwheel by hand from a checkout and the `pyproject.toml` before-all still does
   the full job.
 - auditwheel repairs with `--exclude libasound.so.2 --exclude libjack.so.0`. The engine loads both
@@ -705,7 +715,7 @@ on `windows-latest`, `ubuntu-latest` and `macos-latest`, and every release wheel
   the extension's `$ORIGIN` runpath intact. The wheel imports on a machine with NEITHER library;
   each backend simply reports itself unavailable.
 - The `linux` job caches the container-built phonon under a key that names the image, and the
-  `wheels` job pins the same image. They have to agree: the engine the wheel carries is that
+  `wheels-linux` job pins the same image. They have to agree: the engine the wheel carries is that
   job's, and a wheel whose extension is compiled in one image against an engine from another is
   the mismatch a manylinux tag promises is absent. Bump the two pins together.
 
@@ -721,8 +731,9 @@ on `windows-latest`, `ubuntu-latest` and `macos-latest`, and every release wheel
 
 ### `package`
 
-`package` compiles nothing. It waits for all five build jobs
-(`needs: [windows, android, linux, macos, wheels]`), downloads the four pack inputs and the
+`package` compiles nothing. It waits for all seven build jobs
+(`needs: [windows, android, linux, macos, wheels-linux, wheels-macos, wheels-windows]`),
+downloads the four pack inputs and the
 release wheels, packs the Godot addon, the Unity package, the Unreal plugins and the MATLAB
 toolbox, and on a tag creates the release. Each package carries every platform's engine library
 (the Unreal plugins carry the Windows one only), which is why one job has to see them all. Keeping it apart from the build jobs lets the longest job in the matrix start
@@ -797,7 +808,7 @@ doesn't:
 - `bw_audio-steam-audio-src-<tag>.zip`: the Steam Audio source statically linked into the same
   DLL, at its pinned commit, with the in-repo patch and a README naming the commit. Same reason as
   the asset above, applied to the other statically linked dependency.
-- `bw_audio-<abi>-<python>-<platform>.whl`, **nine** of them, all from the `wheels` job: three
+- `bw_audio-<abi>-<python>-<platform>.whl`, **nine** of them, all from the three wheels jobs: three
   Pythons (`cp310-cp310`, `cp311-cp311`, `cp312-abi3`) on each of `win_amd64`,
   `manylinux_2_28_x86_64` and macOS `universal2`. The Python binding, with the engine library
   inside each wheel. Attached as wheels rather than zipped, because `pip` and `uv` install a

@@ -37,6 +37,7 @@ __declspec(dllimport) int bwa_prof_report(void);
 #define BLK  256u
 #define WAVF "bwa_bench_sit.wav"
 #define BEDF "bwa_bench_bed.wav"
+#define CLKF "bwa_bench_click.wav"
 static int g_zones;   /* "zones" arg: dump the per-zone breakdown for each situation */
 static const char* g_layout;   /* "layout=" arg: the rig rows' layout (NULL = skip them) */
 static const char* g_only;     /* "only=" arg: name filter */
@@ -54,6 +55,37 @@ static int write_sine_wav(const char* path, double freq, uint32_t sr, uint32_t f
     fwrite(&byterate, 4, 1, f); fwrite(&ba, 2, 1, f); fwrite(&bits, 2, 1, f);
     fwrite("data", 1, 4, f); fwrite(&data, 4, 1, f);
     for (uint32_t i = 0; i < frames; ++i) { float s = 0.5f * (float)sin(2.0 * 3.14159265358979 * freq * i / sr); fwrite(&s, 4, 1, f); }
+    fclose(f);
+    return 1;
+}
+
+/* A click train with EXACT silence between the clicks: a 2 ms Hann-windowed noise burst every
+ * 250 ms (the web playground's default stimulus). The silence is the point. Every recursive filter
+ * then decays toward zero, which is free under x86's flush-to-zero mode and is what the software
+ * denormal guard (src/dsp/denorm.h) exists for everywhere else. */
+static int write_click_wav(const char* path, uint32_t sr, uint32_t frames) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    uint32_t data = frames * 4, riff = 36 + data, byterate = sr * 4, sz = 16;
+    uint16_t fmt = 3, ch = 1, ba = 4, bits = 32;
+    fwrite("RIFF", 1, 4, f); fwrite(&riff, 4, 1, f); fwrite("WAVE", 1, 4, f);
+    fwrite("fmt ", 1, 4, f); fwrite(&sz, 4, 1, f);
+    fwrite(&fmt, 2, 1, f); fwrite(&ch, 2, 1, f); fwrite(&sr, 4, 1, f);
+    fwrite(&byterate, 4, 1, f); fwrite(&ba, 2, 1, f); fwrite(&bits, 2, 1, f);
+    fwrite("data", 1, 4, f); fwrite(&data, 4, 1, f);
+    const uint32_t period = sr / 4, burst = sr / 500;
+    uint32_t lcg = 12345u;
+    for (uint32_t i = 0; i < frames; ++i) {
+        const uint32_t k = i % period;
+        float s = 0.f;
+        if (k == 0) lcg = 12345u;
+        if (k < burst) {
+            lcg = lcg * 1664525u + 1013904223u;
+            const float w = 0.5f - 0.5f * (float)cos(2.0 * 3.14159265358979 * k / (burst - 1));
+            s = 0.25f * w * ((float)lcg / 2147483648.0f - 1.0f);
+        }
+        fwrite(&s, 4, 1, f);
+    }
     fclose(f);
     return 1;
 }
@@ -97,6 +129,10 @@ typedef struct {
     int nolim;                          /* protection limiter OFF (it defaults on) */
     int rig;                            /* use the layout= file (skipped without one) */
     int moving;                         /* listener walks a small circle each block (re-solves every voice) */
+    int fly;                            /* every SOURCE moves each block (about 2 m/s), so a Doppler voice's
+                                         * target ramps between snapshots: the playout clock's own cost */
+    int gaps;                          /* the click train instead of the tone, with the web medium-boundary
+                                         * scene's occlusion bands and spread: the denormal rows */
 } Sit;
 
 /* Put the timing thread where a real audio thread runs. On a hybrid CPU (P + E cores) a
@@ -163,7 +199,7 @@ static int run_sit(const Sit* s, bwa_sound snd_unused, Stats* out, int K) {
     }
     if (bwa_start(e) != 0) { printf("  %-22s bwa_start: %s\n", s->name, bwa_last_error(e)); bwa_destroy(e); return -1; }
 
-    bwa_sound snd = bwa_load_sound(e, WAVF);
+    bwa_sound snd = bwa_load_sound(e, s->gaps ? CLKF : WAVF);
     if (!snd) { printf("  %-22s load: %s\n", s->name, bwa_last_error(e)); bwa_stop(e); bwa_destroy(e); return -1; }
 
     if (s->decorr) bwa_set_decorrelation(e, true);
@@ -172,16 +208,22 @@ static int run_sit(const Sit* s, bwa_sound snd_unused, Stats* out, int K) {
     if (s->cap)    bwa_set_dual_band_cap(e, true);
     if (s->nolim)  bwa_set_limiter(e, false);
     bwa_set_listener_pose(e, 0.0f, 1.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+    bwa_source vs[64];
     for (int i = 0; i < s->nvoices; ++i) {
         bwa_source v = bwa_source_create(e);
+        if (i < 64) vs[i] = v;
         bwa_source_play(e, v, snd, true);                  /* looped: steady mix load every block */
-        bwa_source_set_gain(e, v, 0.1f);
+        bwa_source_set_gain(e, v, s->gaps ? 1.0f : 0.1f);
         float a = (float)i * (6.2831853f / (float)(s->nvoices > 0 ? s->nvoices : 1));
         bwa_source_set_pos(e, v, 2.5f * cosf(a), 1.5f, 2.5f * sinf(a));
         if (s->doppler)     bwa_source_set_doppler(e, v, true);
         if (s->air)         bwa_source_set_air_absorption(e, v, true);
-        if (s->spread)      bwa_source_set_spread(e, v, 0.6f);
-        if (s->occl_manual) { float bands[3] = { 0.5f, 0.3f, 0.12f }; bwa_source_set_occlusion_manual(e, v, 0.35f, bands); }
+        if (s->spread)      bwa_source_set_spread(e, v, s->gaps ? 0.8f : 0.6f);
+        if (s->occl_manual) {
+            /* the gap rows take the web medium-boundary scene's own level and bands */
+            const float tilt[3] = { 0.5f, 0.3f, 0.12f }, water[3] = { 1.0f, 0.2f, 0.033f };
+            bwa_source_set_occlusion_manual(e, v, s->gaps ? 0.03f : 0.35f, s->gaps ? water : tilt);
+        }
         if (s->reflections || s->fdn || s->reflect_bed) bwa_source_set_reverb(e, v, true);   /* feed the aux send */
         if (s->pathing)     bwa_source_set_pathing(e, v, true);
         if (s->ism)         bwa_source_set_early_reflections(e, v, true);
@@ -205,6 +247,14 @@ static int run_sit(const Sit* s, bwa_sound snd_unused, Stats* out, int K) {
         if (s->moving) {                                   /* a walking, turning listener: every voice re-solves */
             float a = 0.01f * (float)b;
             bwa_set_listener_pose(e, 0.3f * cosf(a), 1.5f, 0.3f * sinf(a), 0.0f, sinf(0.5f * a), 0.0f, cosf(0.5f * a));
+            bwa_commit(e);
+        }
+        if (s->fly) {
+            for (int i = 0; i < s->nvoices && i < 64; ++i) {
+                const float a = (float)i * (6.2831853f / (float)s->nvoices) + 0.004f * (float)b;
+                const float r = 2.5f + sinf(0.01f * (float)b);
+                bwa_source_set_pos(e, vs[i], r * cosf(a), 1.5f, r * sinf(a));
+            }
             bwa_commit(e);
         }
         double t0 = bwa_now_us();
@@ -235,7 +285,9 @@ int main(int argc, char** argv) {
         printf("note: 'zones' needs a dll built with -DBWA_PROFILE_SELF; showing totals only.\n");
         g_zones = 0;
     }
-    if (!write_sine_wav(WAVF, 220.0, SR, SR) || !write_bed_wav(BEDF, SR, SR)) { printf("wav write failed\n"); return 1; }
+    if (!write_sine_wav(WAVF, 220.0, SR, SR) || !write_bed_wav(BEDF, SR, SR) || !write_click_wav(CLKF, SR, SR)) {
+        printf("wav write failed\n"); return 1;
+    }
 
     const double budget_us = 1.0e6 * (double)BLK / (double)SR;   /* 5333.3 us at 256/48k */
 
@@ -254,6 +306,7 @@ int main(int argc, char** argv) {
         { "8v cave_sim",                .sim = 1, .nvoices = 8 },
         { "8v occlusion EQ",            .nvoices = 8, .occl_manual = 1 },
         { "8v Doppler+air",             .nvoices = 8, .doppler = 1, .air = 1 },
+        { "8v Doppler+air, flying",     .nvoices = 8, .doppler = 1, .air = 1, .fly = 1 },
         { "8v spread (LOBE)",           .nvoices = 8, .spread = 1 },
         { "8v spread+decorrelate",      .nvoices = 8, .spread = 1, .decorr = 1 },
         { "8v ISM early refl",          .nvoices = 8, .ism = 1 },
@@ -263,6 +316,10 @@ int main(int argc, char** argv) {
         { "8v Steam pathing",           .nvoices = 8, .pathing = 1, .settle_ms = 500 },
         { "16v all-on (no-SDK)",        .nvoices = 16, .doppler = 1, .air = 1, .spread = 1, .decorr = 1,
                                         .occl_manual = 1, .fdn = 1 },
+        /* The denormal rows: flat on a shipped build. Their max column is what a build with no
+         * flush mode and no software guard shows (BWA_DENORM_NO_HW + BWA_DENORM_NO_SOFT). */
+        { "1v binaural, click gaps",    .binaural = 1, .nvoices = 1, .gaps = 1, .occl_manual = 1, .spread = 1 },
+        { "8v air+ISM, click gaps",     .nvoices = 8, .gaps = 1, .air = 1, .ism = 1, .occl_manual = 1 },
         { "rig: idle",                  .rig = 1 },
         { "rig: 16v DBAP, moving",      .rig = 1, .nvoices = 16, .moving = 1 },
         { "rig: 8v cave_sim, moving",   .rig = 1, .sim = 1, .nvoices = 8, .moving = 1 },
@@ -289,5 +346,6 @@ int main(int argc, char** argv) {
            "      background sim threads (30/12/10 Hz, below-normal priority) and is not counted here.\n");
     remove(WAVF);
     remove(BEDF);
+    remove(CLKF);
     return 0;
 }

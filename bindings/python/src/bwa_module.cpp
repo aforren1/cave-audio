@@ -1031,4 +1031,9 @@ NB_MODULE(_bwa, m) {
     m.def("commit", [](Engine& e) { bwa_commit(live(e)); }, "e"_a,
           "Promote this frame's position and pose updates as one snapshot, and drain the event "
           "ring. Once per frame, last.");
+    m.def("commit_stamped", [](Engine& e, double frame_time_seconds) { bwa_commit_stamped(live(e), frame_time_seconds); },
+          "e"_a, "frame_time_seconds"_a,
+          "The same commit, taking effect now, plus the time of the frame it carries: seconds on any "
+          "real, unscaled clock of yours. It schedules nothing. The Doppler target reads the time, "
+          "nothing else does.");
 }

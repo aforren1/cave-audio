@@ -776,6 +776,24 @@ int main(void) {
             }
             CHECK(ok && mc == mr, "vec_scale_clamp: clamp, scrub NaN/Inf to 0, meter the result");
         }
+
+        {   /* vec_snap against bwa_snap, bit for bit: an odd length so the scalar tail runs, with
+             * values on both sides of the floor in both signs, a subnormal, a NaN and an Inf. The
+             * probe values are built from bits, so no arithmetic here depends on the FP mode. */
+            enum { SN = 37 };
+            float x[SN], r[SN];
+            for (int j = 0; j < SN; ++j) x[j] = ((j & 1) ? -1.f : 1.f) * BWA_DENORM_FLOOR * (0.25f + 0.125f * (float)j);
+            const uint32_t sub = 0x00000123u;                         /* a positive subnormal */
+            memcpy(&x[5], &sub, sizeof sub);
+            x[9] = NAN; x[14] = INFINITY; x[20] = 0.25f; x[21] = -0.f; x[36] = -BWA_DENORM_FLOOR * 0.5f;
+            for (int j = 0; j < SN; ++j) r[j] = bwa_snap(x[j]);
+            vec_snap(x, SN);
+            int nz = 0, kept = 0;
+            for (int j = 0; j < SN; ++j) { if (r[j] == 0.f) ++nz; else ++kept; }
+            CHECK(memcmp(x, r, sizeof x) == 0, "vec_snap: bit-identical to bwa_snap over the row and its tail");
+            CHECK(nz >= 8 && kept >= 8 && x[5] == 0.f && x[36] == 0.f && x[9] != x[9] && x[14] == INFINITY && x[20] == 0.25f,
+                  "vec_snap: under the floor -> 0 (a subnormal too); NaN, Inf and signal kept");
+        }
         printf("vec.h kernels: worst |error| vs double reference %.3g\n", worst);
         CHECK(worst < 1e-5, "vec.h kernels match their double-precision references");   /* float rounding ~2e-6;
                                                                                            * a lane or offset slip ~0.1 */

@@ -337,6 +337,9 @@ src/
                          measurement and the Doppler probe. NEVER the audio thread.
     sos.h                speed of sound for the MEASUREMENT tools and the layout schema. Control
                          side only, never the audio thread.
+    denorm.h             the software denormal guard (BWA_DENORM_FLOOR 1e-20, bwa_snap): wasm has no
+                         flush-to-zero mode and rt_render sets FTZ/DAZ on x86 only. Compiled on every
+                         platform. See Traps. [web]
     vec.h                the audio thread's small SIMD kernels (SSE / AArch64 NEON / plain C), each over
                          ONE contiguous bus row: closed-form gain-ramped MACs (ramp_mac, ramp_mat_mac),
                          a decode-matrix row (mat_mac), the correction FIR over a linear history
@@ -863,7 +866,7 @@ through a tagged run).
 BUILDING AND PACKING ARE TWO JOBS since 2026-09-16. `windows` builds and tests the Windows engine
 and every binding that links it, waits for NOTHING, and ends by uploading its own fixed-name
 `windows-pack-input` the way the other three jobs do. `package` is the one that waits (`needs:
-[windows, android, linux, macos, wheels]`): it compiles nothing, downloads the four pack inputs plus
+[windows, android, linux, macos, wheels-linux, wheels-macos, wheels-windows]`): it compiles nothing, downloads the four pack inputs plus
 the release wheels, packs the Godot addon, the Unity package, the Unreal plugins and the MATLAB
 toolbox, and on a tag cuts the release. The per-platform engine artifacts are uploaded by the jobs that built them, so
 they survive a packing failure. Two consequences in the scripts: the windows job now builds the
@@ -894,8 +897,10 @@ again for each of the two Godot flavours, and again inside the wheel build - fou
 were only meant to be the same. CI now installs the SDK right after ctest and configures every
 binding against it, and each staging step asserts the file it staged against the SDK's. The Linux
 engine is built inside the manylinux_2_28 container (tools/ci/build-engine-manylinux.sh) so the
-release wheel and the tested binary are the same file; the `wheels` job builds no engine and no
-phonon and therefore `needs: [linux, macos]`. Local test counts do not change - configure
+release wheel and the tested binary are the same file; the wheels jobs build no engine and no
+phonon, so each `needs` the desktop job that installed its SDK (THREE jobs sharing one step list
+through a YAML anchor since 2026-12-07: `needs` is per job, not per matrix leg, and the one matrix
+job made the Linux wheels wait for Windows). Local test counts do not change - configure
 everything in one tree and you get the same suite. What changes is CI's per-tree split: the engine
 tree registers 82 on Windows at full options and 52 off it, and each job's bindings tree registers
 the binding tests alone.
@@ -910,7 +915,10 @@ lower in every desktop count below; added 2026-10-15, the CI counts with it are 
 (`calibrate_sim_room_aim`/`_trim`, `calibrate_verify_omni`/`_zylia`, `calibrate_zylia_trims`,
 `calibrate_aim_sheet`, `calibrate_live_zylia`, `calibrate_zylia_localize`, `calibrate_capsule_survey`,
 `calibrate_sweep_quality`; `calibrate_exclude` and `calibrate_utf8_path` came after them on 2026-11-18,
-so every Windows count in this section is two higher than written), the six tracked-placement runs (`calibrate_track_settle`/
+so every Windows count in this section is two higher than written; `denormal` came on 2026-12-07
+on EVERY platform, so every count in this section, on every platform, is one higher again, and
+`commit_stamped` on 2026-12-08 the same way, one more, and `doppler_stamped` the same day, one more
+again: `test_doppler_fft --stamped quick`, about 45 s on the dev box, run on Windows only so far), the six tracked-placement runs (`calibrate_track_settle`/
 `_ring`/`_bump`/`_refuse`/`_survey`/`_twist`) plus `calibrate_grid_rows`, the twelve optical-survey tests (`survey` plus eleven `speaker_survey_*`),
 and the four
 `example_*` runs (the console examples driven with `--tests`: offline sink, short waits), all
@@ -979,13 +987,13 @@ builds a `cp312-abi3` WHEEL on each of the three desktops, installs it into a fr
 that same pytest suite from the INSTALLED wheel rather than the source tree - shipped as
 `bw_audio-python-<platform>-<ver>`. Those three are the FAST GATE and are tagged for the runner
 that built them AND for the one interpreter the step pins, so none of them is a release asset; a
-separate `wheels` job builds the NINE a RELEASE ships with cibuildwheel, on all three desktops
+separate set of three jobs (`wheels-linux` / `-macos` / `-windows`) builds the NINE a RELEASE ships with cibuildwheel, on all three desktops
 (`manylinux_2_28` in a container, macOS `universal2`, Windows in place with nuget-installed
 CPythons). Three per platform: `cp310` and `cp311` version-specific, `cp312-abi3` covering 3.12 and
 every later Python, which is nanobind's stable-ABI floor; 3.10 is the language floor, set by the
 pinned nanobind's own `Requires-Python`. cibuildwheel's Windows `delvewheel` repair is turned OFF -
 it fails on this wheel and a working repair would mangle the engine's filename out from under
-`os.add_dll_directory`. The wheels job is also why the phonon recipe is now ONE
+`os.add_dll_directory`. The wheels jobs are also why the phonon recipe is now ONE
 script, `tools/phonon/build-phonon.sh`, that both the composite action and the container's
 before-all call - a composite action runs on the runner, and a wheel's phonon has to come from the
 image that links it. `rt.c` is the concurrency
@@ -1045,6 +1053,209 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
   phonon's AMBISONIC binaural decode (cave_sim, and any spread share) is built from minimum-phase
   HRIRs, so it measures only about 0.15 ms at 90 degrees. `bwa_minimal` now says so when it runs on
   the simple pan.
+- **Flush-to-zero is an x86 mode, so a decaying filter is a late block everywhere else.** `rt_render`
+  sets FTZ/DAZ on x86 only. wasm has no such mode, and in the browser a click train through the
+  occlusion EQ turned 0.3 ms blocks into 2 ms blocks once per click: the tail went subnormal and then
+  ran through the spread share's 16 SH channels and the HRTF FFT (web playground, medium boundary
+  scene, 2026-12-07; a 1e-25 noise floor on the input removed every spike, which is the quick test
+  for this class). `src/dsp/denorm.h` is the software guard, compiled on every platform. It has two
+  halves and both are needed: every recursive state is snapped under 1e-20 at the end of its chunk,
+  and a stage that feeds more DSP also flushes its output rows (`vec_snap`). The state snap alone left
+  491 subnormal samples in the SH field, because a tail crosses from the floor to the subnormals
+  inside one block. The FDN is snapped per sample, since its state is seconds of delay line. A new
+  IIR state on the audio thread goes into `VOICE_IIR_MONO` / `VOICE_IIR_BED` (rt.c) or gets its own
+  snap, and `test_denormal` runs with the hardware flush off (`rt_set_hw_denormal_flush`) to check
+  it. On x86 the cost is invisible, so only that test and a `-DBWA_DENORM_NO_HW` bench build can see
+  a missing guard. Native reproduction: 1775 us p99 without the guard, 150 with it (docs/profiling.md,
+  "Denormals"). In wasm under node (the emsdk 6.0.10 container, the web module through the manual
+  sink, same scene, same source with `-DBWA_DENORM_NO_SOFT` against without): 2.0 to 3.3 ms worst
+  block per second with the guard compiled out, 0.2 to 0.6 with it. Not run on ARM
+  or in a browser yet, and `vec_snap`'s NEON branch has never been compiled.
+- **"No local Emscripten" is false on the dev box: `wslc` runs the pinned emsdk container.** `emcc`
+  is not on PATH, and a claim that the browser leg "needs a Pages deploy" went out on that check
+  alone. `wslc run --rm -v <snapshot>:/snap -v <out>:/out emscripten/emsdk:6.0.10 ...` with
+  `tools/wasm/build-web.sh` builds the web module in about 2 minutes (the wasm phonon is staged
+  under `third_party/steam-audio-artifacts/lib/wasm32`). Build from a tar snapshot inside the
+  container and stage to a directory outside the repo: a bind-mounted build dir breaks
+  FetchContent's rename on a Windows host, and the script regenerates `abi.js` in the source tree.
+- **A publish slot the audio thread clears on create drops what the caller published for the new
+  handle.** `CMD_SRC_CREATE` reset the occlusion slot "for the prior occupant", but the slot is gated
+  on the whole handle, so that publish was already inert, and the clear instead wiped any publish
+  made between `rt_source_create` and the drain: manual occlusion set on a new source's first frame
+  was lost until the caller changed it. It hid for months because the tests it broke could not fail:
+  the zero-band EQ test and two bench rows published before their first render and so never ran the
+  EQ at all. Found 2026-12-07 when the denormal test's occlusion would not take. The one stale case
+  the gate cannot see is the 16-bit generation wrapping onto an old handle, and `alloc_handle` drops
+  that on the control thread. Rule: a test of a published value asserts that the value TOOK (a level,
+  not only "finite").
+- **Doppler turned commit timing into pitch; the fix is timestamped snapshots played in the past,
+  not prediction.** The delay target used to be the committed distance: a staircase whose step
+  TIMES are the drain times (rounded to the block, bunched when a device pulls blocks in a burst,
+  late after a hitch) behind a 2-pole smoother, so timing came out as pitch wobble. A 7.8 m/s
+  fly-by on 60 Hz frames and 256-frame blocks: 0.8 cents rms on time, 3.2 pulled 2048 frames at a
+  time, 8.8 at 4096, 30 worst on a 100 ms hitch (a short-frame spectrum cannot see it, an
+  instantaneous-frequency probe can: `test_doppler_fft --wobble <f> <block> <fps>`, and `--matrix`
+  for 540 schedules). Since 2026-12-07 `bwa_commit` stamps each commit on the control thread
+  (`rt_commit_stamped`; no stamp on the manual sink or before start, where a commit's time is the block
+  that drains it), CMD_COMMIT files a snapshot (rt.c `DopClock`, per-voice `dop_hist`), and the
+  target is the snapshots interpolated at a playout time a little behind the newest: the longest
+  interval plus the worst lateness over 4 s plus 2 ms (24 ms at 60 Hz on 256), capped at 150 ms.
+  Never worse in the 540 cells; 0.1 to 0.2 cents where the staircase had 1 to 9; hitches after the
+  first play through; the FIRST hitch still stalls (26 cents). `rt_set_doppler_snapshots(c, 0)` is
+  the old target, for the probe and the tests only. A dead-reckoned target was tried first the same
+  day and lost on the headphone paths. What the two attempts taught:
+  a predictor that switches on and off steps its output by the prediction, and interpolating in
+  the past has no such state. An estimate that learns only from samples that fit it has wrong
+  fixed points it never leaves; the playout delay learns from EVERY commit (a windowed maximum).
+  Never compare the two threads' clocks: stamps against stamps, frames against frames, and steer
+  the offset between them. A measured sum (lateness and interval coinciding) breathes on a slow
+  beat (256-frame blocks in 480-frame pulls); bound the two separately and add them. An interval
+  past the cap is a GAP, not a cadence: learned, a 1 s stall held the pitch 150 ms late for the
+  next 4 s. The ramp inside a block is the closed form here too: `ds += step` at a delay of 500
+  rounds the same way 256 times, a 0.03 cent sawtooth. A probe's timing model must be physical:
+  a "late commit" row that moved the stamp and not the drain showed the snapshots losing where
+  they win. And sweep block size, device period, frame rate and commits per frame before believing
+  a timing estimator (the dead reckoning's table was one of each). Even that sweep had an edge an
+  independent review walked off: it stopped at 144 fps, a 100 ms hitch is 15.4 of those frames,
+  and the ring holds 16 snapshots; at 240 Hz the ring filled and one segment was stretched over the
+  rest of the delay, a 90 ms chord that cuts every turn in the path (the reviewer's model: 0.2
+  cents to 1.0, 9 worst). The ring now thins itself to an even share of the delay. A fixed-size
+  history needs a test at more events per window than it holds, and on a path that TURNS:
+  positions are interpolated, so a straight line at constant speed is exact on any chord and the
+  first version of that test passed with the thinning disabled. The same review found `tracked` meant "a tracker is attached",
+  not "it has published": a silent Motive put the committed listener outside the snapshots.
+  Unverified by ear, on a real device, on ARM.
+- **The client's frame time is public, `bwa_commit_stamped(e, frame_time_seconds)`, and NO
+  BINDING PASSES ONE BY DEFAULT (2026-12-08).** The four engine bindings first stamped every
+  frame with a host clock, and the owner turned that into an opt-in the same day, on the
+  numbers: with the engine's own stamp the snapshots already read 0.1 to 0.2 cents, a frame
+  time buys about 0.4 in the live case (a commit 0 to 5 ms late), and what a host clock can do
+  to it costs more than that (8 to 30 cents for one step or stall played through, 17 to 36 for
+  a restart behind 2048- to 4096-frame pulls, and 14 of 1468 true-clock clients scoring worse
+  over a whole pass than with no frame time: 8 behind 4096-frame pulls, 6 at 30 Hz with commits
+  up to 5 ms late). A feature whose failure mode
+  is larger than its gain does not get to be a default. The switches: `Engine.stampFrameTime`
+  (Unity), `BwaEngine.stamp_frame_time` (Godot), `ABwaEngine::bStampFrameTime` (Unreal),
+  `engine.frameTime = true` (web client); the three web pages pass no time and have no UI for
+  it. ONE RULE IN ALL FOUR: a provider is an opt-in by itself (its time is used whatever the
+  switch says), the switch selects the built-in clock while no provider is set, and with
+  neither the call is the plain `bwa_commit`. Each suite pins the default and both ways in.
+  Where it is worth turning on: an offline render on the manual sink with large blocks, and a
+  commit that trails its frame by a varying few ms when the clock is clean real time. Where it
+  is not: deep device pulls, a host clock that steps or is scaled, Godot's summed delta under a
+  clamped or fixed step.
+  The engine's own stamp is when `bwa_commit` was CALLED, so a commit made a varying time after
+  the frame it animated carried that as pitch (0 to 5 ms: 0.47 cents rms), and the manual sink,
+  with no clock, rounded frame times to the block (0.69 at 256/60, 1.94 at 1024/30). With the
+  frame's own time all of them read 0.05 to 0.08 (`test_commit_stamped`, `--report`, `--live`). It
+  schedules nothing, which is why it is not `_at`. Seconds on any clock: engine.c counts from the
+  first time it saw (`cst_base`, biased so 0 stays "no stamp") and `rt_commit_client` carries an
+  epoch. rt.c keeps each CLOCK as its own timeline (`RT_CLOCK_NONE` / `_ENGINE` / one id per
+  client epoch) and restarts the playout when the id changes. What the client clock taught:
+  a client's clock can STEP where the engine's cannot, and the playout delay's "gap" rule only
+  looks at intervals, so a stamp an hour ahead left the playout waiting an hour. The first rule
+  for that (a lateness outside the window by more than the 150 ms cap restarts) was tested with
+  steps of 1000 s only, and an independent review found the step UNDER the cap was the worst
+  clock there was: forward 100 ms read 29 cents and held the delay at the cap for 8 s, because
+  nothing saw it. Test a threshold rule just below its threshold, not only far past it. The
+  same review found a slow frame counted twice with a frame-start stamp: the commit is late AND
+  the next stamp interval is long, and the delay is their separately bounded sum (100 ms: 142
+  where 122 covers it). A separable bound counts one event twice when the two terms are not
+  independent; the interval is now the smaller of the stamp interval and the arrival interval,
+  on every clock. The rules now (rt.c `dopc_commit`, THE CLIENT'S CLOCK): a stamp earlier than
+  everything in the 4 s window by max(half the delay, one interval + 2 ms) restarts, but only
+  in a drain where the stamps JUMPED (a stamp interval longer than every interval in the
+  window, plus 2 ms, so never while the window holds no interval), with all the commits of one
+  drain judged against the window as it stood before the drain; a stamp
+  earlier than the LAST one restarts only when the cap leaves its lateness no room; two commits
+  running that are late past the cap restart; a commit later than the window's LATEST by more
+  than the cap less one interval is a gap and is not learned. What writing
+  them taught: a restart is a teleport by speed x delay, so a rule that fires on a TRUE clock
+  is worse than the step it hunts, and two rules did (a 100 ms frame behind an 85 ms device
+  pull is "late past the cap"; a frame rate 0.1% off the pull period wraps the lateness by a
+  whole pull, early or late, and stays there). `test_doppler_fft --stamped` renders 1468
+  true-clock clients and requires 0 restarts and no steady loss past 0.25 cents against the
+  engine's stamp; its quick form (194 clients) is the `doppler_stamped` ctest, and
+  `test_rt_feature` check 13 pins a dozen of them. A second review the same day deleted three
+  parts of the rules with every test green, and what that taught: A HARNESS WHOSE FIRST FRAME IS
+  ALWAYS ON TIME CANNOT SEE A START-UP RULE. The wait after a restart (then 16 commits and 1 s)
+  could be removed because every scripted client committed frame 0 at time 0. With late first
+  frames no wait is 186 restarts in 66 of 194 clients. The first repair was a shorter counter
+  (4 frames and 50 ms) with a re-arm on an arrival gap (a 4 s pause empties the window: 16 of
+  40 phases restarted on 512/60), coalesced commits counted once, and a fallback interval for a
+  client slower than the cap (5 commits a second: a restart every 30 to 60 s). A mutation run
+  on THAT showed three of the four parts unpinned, because TWO FIXES FOR ONE FAILURE HIDE EACH
+  OTHER: the re-arm and the fallback each passed every test with the other deleted. Deleting
+  the fallback as the redundant one then broke a client NO test had: a slow first frame that
+  lands alone before a 4096-frame pull (one lateness of 16 ms in the window, the next pull's
+  frames from 85 ms down to 2). A SURVIVING MUTATION IS DEAD CODE OR A MISSING TEST, AND YOU DO
+  NOT KNOW WHICH UNTIL YOU CAN SAY WHAT THE LINE WAS FOR. What all four parts were for is one
+  sentence, and it is the rule now: the margin is an interval, so with no interval in the
+  window there is no rule. No counter, no timer, no re-arm: a restart, a long pause and a slow
+  client all leave the window without one. The half-delay term of the margin was the last
+  survivor, and it is there for the PRICE as much as for any true clock (a 30 ms step behind a
+  4096-frame pull is 12 cents played through and 38 restarted), so a test that reads cents
+  holds it. AN EARLY ARRIVAL IS NOT A STEPPED CLOCK: judging a drain as a whole fixed the
+  deep-pull step and made two TRUE clocks restart that had not before, a queue that clears
+  (commits 40 ms behind their frames, then on time) and a device that drops 43 ms of audio,
+  because both leave every later lateness lower, as a step does. A copy of the reviewer's own
+  probe found it (0 restarts on the rules it had reviewed, 6 on the fix); no test of mine had
+  a lateness that FELL for good. What tells a step apart is the stamp interval, so the rule
+  asks for that too (0.4 cents played through where a restart was 11), and the wait fell out
+  of the same condition. RERUN THE REVIEWER'S PROBES ON THE FIX, not only the tests the fix
+  came with. A
+  RESTART COSTS SPEED x DELAY, NOT A CONSTANT: "4.7 cents" was the shallow client's figure (17
+  behind a 2048-frame pull's 61 ms, 36 behind a 4096's 104 ms), and every row that prices or
+  places a restart needs the pull depth in it. Behind a deep pull the forward-step rule was
+  also wrong, because the commits of one drain were judged one at a time against a window each
+  of them moved (a 60 ms step behind 2048 restarted in 7 of 12 phases of the pull, 12 now). And
+  a gap test measured from the window's EARLIEST counts a deep pull's own spread as the stall:
+  measured from the latest, one rule fixed both the 140 ms frame (150 ms of delay for 4 s with
+  the frame's time, 25 with `bwa_commit`) and the cells behind 4096-frame pulls where the
+  frame's time lost to the engine's stamp. Never run two probe processes in one directory:
+  `test_doppler_fft` writes its tone into the cwd and a shared file corrupted a whole sweep.
+  What is left: two true clocks still restart (a device dropout of 150 ms or more, by "earlier
+  than the whole cap", and a queue that clears ON a slow frame, which shows both signs of a
+  step: 22 cents where the slow frame alone is 21); a forward step shorter than the margin is
+  not told from a skipped frame with a quick one after it (8.4 cents at 20 ms), and a clock
+  that stands still for under 150 ms reads as one slow frame (30 cents at 100 ms), and one that stops for 130 to 150 ms and then runs on that far behind
+  gets the squeeze the backward rule exists to prevent (12.6 ms of delay, 0.44 rms for 4 s:
+  no stamp goes backward and no commit is late past the cap); the table is in `bw_audio.h`. `rt_doppler_playout_lag` counts from the
+  window's earliest stamp, so after a backward step it reads the step for 4 s while the real
+  delay is unchanged: fit the lag from the audio (`test_commit_stamped`) before believing it.
+  A time that is not finite makes that call a plain `bwa_commit`, which is another clock, so
+  each one costs two restarts: a NaN every 37th frame read 1.6 cents, worse than no time at
+  all, and the cheaper rules (reuse the last time, extrapolate from arrival) each hid a bad
+  clock instead. Both calls in every frame is the same thing all the time: 0.82 rms, worse than
+  never stamping (0.69). Before `bwa_start` the commit lands and the time is ignored: the first
+  half is pinned only because the test ends on the commit under test (only the LAST commit
+  before start can be told from a dropped one), and the second half still has NO test that can
+  fail. The binding suites for Unity, Godot and Unreal pin the time each binding COMPUTED (a
+  diagnostic), not that `bwa_commit_stamped` was the call; only MATLAB has a pin (the gateway
+  rejects a non-scalar). The web slab is a seqlock now (`protocol.js`): the Worker read the
+  frame in place while the page could be writing the next one. A DELTA PROTOCOL CANNOT SKIP A
+  FRAME: the slab carries only what moved, so the first seqlock, whose reader gave up on a frame
+  it could not read whole, lost that move for good. The host now publishes the last sequence it
+  applied (`SLAB_ACK`) and the client keeps an entry (and the pose) in every frame until a
+  sequence at or after its write is acknowledged. `PROTOCOL_VERSION` is checked both ways at
+  INIT, because a cached page beside a new Worker read the old layout without a word. The
+  validating read is a compareExchange: a plain load after non-atomic copies is not ordered
+  under the JS memory model, and breaking it stays GREEN on x86, so that one has no test here.
+  In the bindings the hard part is the HOST clock (the built-in one behind each switch), which
+  must be the one the motion is smooth in AND real, unscaled time. Unity has it
+  (`Time.unscaledTimeAsDouble`).
+  Unreal's is `UWorld::GetRealTimeSeconds` and not `FApp::GetCurrentTime`, which stands still in
+  a test host that ticks the world by hand. Godot has no frame-start readback at all: `BwaEngine`
+  sums the `_process` delta with `Engine.time_scale` divided out, and the scale a delta was made
+  with is the one read at the TOP of the iteration, so a script that sets `time_scale` in its own
+  `_process` had the frame divided by the wrong one until the tick step was used to tell the two
+  apart (`demo/frame.gd` changes it both before and after the engine in a frame). Python and
+  MATLAB stamp nothing for you. Providers: `Engine.FrameTimeProvider` (Unity),
+  `BwaEngine.frame_time_provider` (Godot), `FBwaCluster::FrameTimeProvider` (Unreal),
+  `engine.frameTime` as a function (web client). The Unreal edits, the switch and its two tests
+  included, were NOT COMPILED (no UE on the machine that wrote them), so the floors of 82 and
+  85 are counted by hand; `Time.captureFramerate`, a paused Unity editor, nDisplay's
+  primary-node clock and `XRFrame.predictedDisplayTime` on a headset are unchecked.
 - **Laterality checks must never drive DC.** A DC-driven `steam_decode` laterality assertion had
   inverted polarity (the default HRTF's per-ear DC gains oppose its audible ILD), mis-diagnosed a
   correct encode, and shipped a left/right mirror that only a by-ear report caught. Drive tones,

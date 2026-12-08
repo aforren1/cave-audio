@@ -943,7 +943,10 @@ delay ring. The engine does not compute the pitch shift: it falls out of the cha
 the read tap's glide rate *is* the resampling ratio `1 - v_radial/c`. So you never supply a
 velocity. The
 delay saturates past 8 m to bound the ring (`src/core/rt.c:80`). This is a **per-source** delay and
-composes with the per-speaker align delay, which does a different job.
+composes with the per-speaker align delay, which does a different job. The target delay is read
+from timestamped commits, interpolated a little in the past, so the pitch follows the motion and
+not the frame timing. `bwa_commit_stamped` puts your own frame time on a commit. See
+[spatialization.md](./spatialization.md#doppler-follows-your-motion-not-your-frame-timing).
 
 ### Loudness compensation
 

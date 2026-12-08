@@ -33,7 +33,10 @@
  * the Worker and resuming an AudioContext are all promises. `BwaEngine.create()` owns all of it
  * and everything after it is a promise or a free slab write.
  */
-import { FLAG_POSE, OPS, SLAB_COUNT, SLAB_FLAGS, SLAB_HEADER, SLAB_POSE, SLAB_SEQ, SLAB_STRIDE, slabBytes } from "./protocol.js";
+import {
+  FLAG_POSE, FLAG_TIME, OPS, PROTOCOL_VERSION, SLAB_ACK, SLAB_COUNT, SLAB_FLAGS, SLAB_HEADER, SLAB_POSE, SLAB_SEQ,
+  SLAB_STRIDE, SLAB_TIME, checkProtocol, frameTimeSeconds, slabAcked, slabBytes, slabWriteBegin, slabWriteEnd,
+} from "./protocol.js";
 
 export { Profile, SinkType, SinkFlags, BwaError } from "./engine.js";
 
@@ -56,6 +59,7 @@ export class ClientSource extends ClientHandle {
     super(engine, handle);
     this.x = 0; this.y = 0; this.z = 0;
     this._dirty = false;
+    this._sent = null;               /* the seq of the frame that last carried this, until it is acknowledged */
     this._alive = true;
   }
   /** Free: writes three numbers. Nothing crosses a thread until `pushFrame()`. */
@@ -95,6 +99,7 @@ export class ClientListener {
     this.engine = engine;
     this.pose = new Float32Array([0, 0, 0, 0, 0, 0, 1]);
     this._dirty = false;
+    this._sent = null;               /* the seq of the frame that last carried this, until it is acknowledged */
   }
   /** Free, staged, commit-gated: lands with the rest of the frame at `pushFrame()`. */
   setPose(px, py, pz, qx, qy, qz, qw) {
@@ -166,7 +171,22 @@ export class BwaEngine {
     const slab = new SharedArrayBuffer(slabBytes(maxSources));
     this._u32 = new Uint32Array(slab);
     this._f32 = new Float32Array(slab);
-    this._seq = 0;
+    this._f64 = new Float64Array(slab);
+    /**
+     * What time a frame's commit carries. OPT-IN, and THE one switch:
+     *   false     the default: no time (`bwa_commit`). The engine times each commit itself, when
+     *             the control side handles it, on a clock that cannot step or run at a scale.
+     *   true      the page's frame time (`bwa_commit_stamped`): the `pushFrame(frameTimeMs)`
+     *             argument, else `performance.now()`
+     *   function  `(frameTimeMs) => seconds` on a clock of your own (real, unscaled time);
+     *             it is handed what `true` would have used. Setting one is the opt-in.
+     * A function that returns a value that is not finite makes that frame's commit unstamped.
+     * Leave it off behind a deep output buffer (latencyHint "playback", a headset): the device
+     * pulls audio in bursts there, and a Doppler restart costs several times what it costs on a
+     * shallow one, against a few tenths of a cent gained (docs/integration.md, "The frame time").
+     * @type {boolean | ((frameTimeMs: number) => number)}
+     */
+    this.frameTime = false;
 
     const engineOpts = {
       profile: opts.profile ?? 1,
@@ -205,8 +225,9 @@ export class BwaEngine {
       const { Host } = await import("./host.js");
       this._host = new Host();
       this.info = await this._host.init({
-        moduleFactory: async () => M, engine: engineOpts, slab, files: opts.files,
+        protocol: PROTOCOL_VERSION, moduleFactory: async () => M, engine: engineOpts, slab, files: opts.files,
       });
+      checkProtocol(this.info.protocol, "the control side (host.js)");
       return;
     }
 
@@ -223,7 +244,8 @@ export class BwaEngine {
         p.reject(err);
       }
     };
-    this.info = await this._call(OPS.INIT, { wasmUrl, engine: engineOpts, slab, files: opts.files });
+    this.info = await this._call(OPS.INIT, { protocol: PROTOCOL_VERSION, wasmUrl, engine: engineOpts, slab, files: opts.files });
+    checkProtocol(this.info.protocol, "the control side (worker.js)");     /* an older worker.js does not say */
   }
 
   _call(op, msg = {}) {
@@ -245,34 +267,61 @@ export class BwaEngine {
    * Publish this frame's staged pose and source positions. ONE message whatever the source count,
    * and no allocation: the slab is a SharedArrayBuffer written in place. Call it once per visual
    * frame, after your `setPose`/`setPosition` calls.
+   *
+   * The argument is read only when `frameTime` is on (it is off by default, and then the commit
+   * carries no time). Hand it the frame's own time: the timestamp `requestAnimationFrame` gave
+   * your callback, in ms. In an immersive XR session pass `XRFrame.predictedDisplayTime` instead,
+   * because the callback's own timestamp there is when the callback ran, not a frame time. The
+   * time takes effect on nothing but the Doppler target, which follows your motion against it.
+   * @param {number} [frameTimeMs] ms on the `performance` clock. Omitted: `performance.now()`.
    */
-  pushFrame() {
+  pushFrame(frameTimeMs) {
     const u32 = this._u32;
     const f32 = this._f32;
     let flags = 0;
-    if (this.listener._dirty) {
-      const p = this.listener.pose;
+    const seq0 = Atomics.load(u32, SLAB_SEQ);
+    /* A frame is a delta, so an entry stays in the frames until the control side says it applied
+     * one that carried it: a frame it skipped (this write landing before it read the last one)
+     * would otherwise lose the move of anything that does not move again (protocol.js, ACK). */
+    const ack = Atomics.load(u32, SLAB_ACK);
+    const seq1 = ((seq0 | 1) + 1) >>> 0;        /* the seq slabWriteEnd gives this frame */
+    slabWriteBegin(u32);                        /* the seq is odd from here to slabWriteEnd */
+    const L = this.listener;
+    if (L._sent !== null && slabAcked(ack, L._sent)) L._sent = null;
+    if (L._dirty || L._sent !== null) {
+      const p = L.pose;
       for (let i = 0; i < 7; ++i) f32[SLAB_POSE + i] = p[i];
-      this.listener._dirty = false;
+      L._dirty = false;
+      L._sent = seq1;
       flags |= FLAG_POSE;
     }
     let n = 0;
     for (const s of this._sources.values()) {
-      if (!s._dirty) continue;
+      if (s._sent !== null && slabAcked(ack, s._sent)) s._sent = null;
+      if (!s._dirty && s._sent === null) continue;
       if (n >= this._maxSources) break;         /* the rest go next frame; nothing is lost */
       const o = SLAB_HEADER + n * SLAB_STRIDE;
       u32[o] = s.handle;
       f32[o + 1] = s.x; f32[o + 2] = s.y; f32[o + 3] = s.z;
       s._dirty = false;
+      s._sent = seq1;
       n++;
     }
-    if (!flags && n === 0) return;              /* nothing changed: do not wake the control thread */
+    if (!flags && n === 0) {                    /* nothing changed: do not wake the control thread */
+      Atomics.store(u32, SLAB_SEQ, seq0);       /* and nothing was written: the frame there is still whole */
+      return;
+    }
+    const policy = this.frameTime;
+    if (policy) {                               /* off (the default): no FLAG_TIME, a plain commit */
+      const t = frameTimeSeconds(policy, frameTimeMs ?? performance.now());
+      if (t === t) { this._f64[SLAB_TIME >> 1] = t; flags |= FLAG_TIME; }       /* NaN = no time */
+    }
     u32[SLAB_FLAGS] = flags;
     u32[SLAB_COUNT] = n;
-    /* The seq goes LAST and atomically: the control side reads it first and treats everything
-     * before it as published. Same publish-then-flag ordering rule the engine's own live knobs
-     * use (CLAUDE.md), read in the other order. */
-    Atomics.store(u32, SLAB_SEQ, ++this._seq);
+    /* The seq goes even LAST and atomically, which publishes the frame: the control side copies
+     * the slab out and keeps the copy only if the seq was even and did not move (protocol.js,
+     * SEQ IS A SEQLOCK). */
+    slabWriteEnd(u32);
     if (this._host) this._host.applyFrame();
     else this._worker.postMessage({ op: OPS.FRAME });
   }

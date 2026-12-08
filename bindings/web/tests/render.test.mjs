@@ -37,9 +37,22 @@ before(async () => {
   await host.init({
     moduleFactory: async () => M,
     engine: { profile: PROFILE_BINAURAL, sink: SINK_MANUAL, blockSize: 256 },
-    slab,
+    slab, protocol: proto.PROTOCOL_VERSION,
   });
   host.handle("start", {});
+});
+
+test("a page that speaks another frame protocol is refused at init, before anything is built", async () => {
+  const { Host } = await loadSrc("host.js");
+  const s2 = new SharedArrayBuffer(proto.slabBytes(4));
+  let built = 0;
+  const factory = async () => { built++; throw new Error("the module was built"); };
+  /* no version at all is what a released client.js (protocol 1: seq 1, 2, 3) sends */
+  await assert.rejects(new Host().init({ moduleFactory: factory, engine: {}, slab: s2 }), /frame protocol 1 /);
+  await assert.rejects(new Host().init({ moduleFactory: factory, engine: {}, slab: s2, protocol: proto.PROTOCOL_VERSION + 1 }),
+                       /frame protocol 3 /);
+  assert.equal(built, 0, "a refused init still built the module");
+  assert.equal(host.info().protocol, proto.PROTOCOL_VERSION, "info() does not say which protocol the control side speaks");
 });
 
 after(() => { try { host.handle("destroy", {}); } catch { /* already gone */ } });
@@ -90,7 +103,7 @@ test("the batched frame message moves a source, and laterality follows it", () =
     const o = proto.SLAB_HEADER;
     u32[o] = src.handle;
     f32[o + 1] = x; f32[o + 2] = y; f32[o + 3] = z;
-    Atomics.store(u32, proto.SLAB_SEQ, Atomics.load(u32, proto.SLAB_SEQ) + 1);
+    proto.slabWriteEnd(u32);
     host.handle("frame", {});
   };
 
@@ -124,14 +137,120 @@ test("a repeated seq is skipped, so a burst of frame messages collapses", () => 
   const o = proto.SLAB_HEADER;
   u32[o] = src.handle;
   f32[o + 1] = 1; f32[o + 2] = 0; f32[o + 3] = 0;
-  Atomics.store(u32, proto.SLAB_SEQ, 12345);
+  Atomics.store(u32, proto.SLAB_SEQ, 12346);
   host.handle("frame", {});
   /* The first half of the assertion, and it is the half that stops this test from being one that
    * cannot fail: a frame path that never ran would leave lastSeq where it was, and the "a repeat
    * changed nothing" check below would then pass for the wrong reason. */
-  assert.equal(host.lastSeq, 12345, "the frame was not applied at all");
+  assert.equal(host.lastSeq, 12346, "the frame was not applied at all");
   host.handle("frame", {});
   host.handle("frame", {});
-  assert.equal(host.lastSeq, 12345, "the same seq was applied more than once");
+  assert.equal(host.lastSeq, 12346, "the same seq was applied more than once");
   src.destroy();
+});
+
+test("a frame the page is still writing (an odd seq) is not applied, and is once it is whole", () => {
+  const e = host.engine;
+  const src = e.createSource();
+  const before = host.lastSeq;
+  proto.slabWriteBegin(u32);
+  assert.equal(Atomics.load(u32, proto.SLAB_SEQ) & 1, 1, "slabWriteBegin did not leave the seq odd");
+  u32[proto.SLAB_FLAGS] = 0;
+  u32[proto.SLAB_COUNT] = 1;
+  const o = proto.SLAB_HEADER;
+  u32[o] = src.handle;
+  f32[o + 1] = 2; f32[o + 2] = 0; f32[o + 3] = 0;
+  let seen = spyCommits(() => host.handle("frame", {}));
+  assert.equal(seen.plain + seen.stamped.length, 0, "a half-written frame was committed");
+  assert.equal(host.lastSeq, before, "a half-written frame was taken as applied");
+  proto.slabWriteEnd(u32);
+  seen = spyCommits(() => host.handle("frame", {}));
+  assert.equal(seen.plain + seen.stamped.length, 1, "the whole frame was not committed once");
+  assert.equal(host.lastSeq, Atomics.load(u32, proto.SLAB_SEQ));
+  assert.equal(host.lastSeq & 1, 0);
+  src.destroy();
+});
+
+/* Count the two commit calls at the raw layer, the way bindings/python's tests spy on _bwa. */
+function spyCommits(fn) {
+  const raw = host.raw;
+  const real = { commit: raw.commit, commit_stamped: raw.commit_stamped };
+  const seen = { plain: 0, stamped: [] };
+  raw.commit = (p) => { seen.plain++; return real.commit(p); };
+  raw.commit_stamped = (p, t) => { seen.stamped.push(t); return real.commit_stamped(p, t); };
+  try { fn(); } finally { raw.commit = real.commit; raw.commit_stamped = real.commit_stamped; }
+  return seen;
+}
+
+test("a frame message with a time commits with bwa_commit_stamped, and the time is a double", () => {
+  const e = host.engine;
+  const src = e.createPushSource();
+  src.setGain(1.0);
+  src.play(0);
+  const f64 = new Float64Array(slab);
+  /* a clock reading that a float32 cannot hold: 2^24 seconds and a quarter */
+  const T = 16777216.25;
+  const send = (x, flags, t) => {
+    u32[proto.SLAB_FLAGS] = flags;
+    u32[proto.SLAB_COUNT] = 1;
+    for (let i = 0; i < 6; ++i) f32[proto.SLAB_POSE + i] = 0;
+    f32[proto.SLAB_POSE + 6] = 1;
+    f64[proto.SLAB_TIME >> 1] = t;
+    const o = proto.SLAB_HEADER;
+    u32[o] = src.handle;
+    f32[o + 1] = x; f32[o + 2] = 0; f32[o + 3] = 0;
+    proto.slabWriteEnd(u32);
+    host.handle("frame", {});
+  };
+
+  let seen = spyCommits(() => send(-3, proto.FLAG_POSE | proto.FLAG_TIME, T));
+  assert.deepEqual(seen.stamped, [T], "the frame's time did not reach bwa_commit_stamped intact");
+  assert.equal(seen.plain, 0, "a timed frame also made a plain commit");
+  energy((c) => src.push(c), 24);
+  const right = energy((c) => src.push(c), 24);
+
+  /* the time schedules nothing: an hour ahead still lands at the next block */
+  seen = spyCommits(() => send(3, proto.FLAG_POSE | proto.FLAG_TIME, T + 3600));
+  assert.deepEqual(seen.stamped, [T + 3600]);
+  energy((c) => src.push(c), 24);
+  const left = energy((c) => src.push(c), 24);
+  assert.ok(right[1] / right[0] > 1.15 && left[1] / left[0] < 0.87,
+            `a stamped frame did not move the source: R/L ${(right[1] / right[0]).toFixed(3)} then ${(left[1] / left[0]).toFixed(3)}`);
+
+  /* no FLAG_TIME: the slab's stale time must not be used */
+  seen = spyCommits(() => send(-3, proto.FLAG_POSE, T + 7200));
+  assert.equal(seen.plain, 1, "a frame with no time did not make a plain commit");
+  assert.deepEqual(seen.stamped, [], "a frame with no time flag was stamped with the slab's old time");
+  src.destroy();
+});
+
+test("the engine layer's commit and frame take an optional time", () => {
+  const e = host.engine;
+  const src = e.createSource();
+  let seen = spyCommits(() => { src.setPosition(1, 0, 0); });
+  assert.equal(seen.plain, 1, "an autocommitted write is a plain commit: nothing is stamped for you");
+  assert.deepEqual(seen.stamped, []);
+  seen = spyCommits(() => { e.commit(2.5); e.commit(); });
+  assert.deepEqual(seen.stamped, [2.5]);
+  assert.equal(seen.plain, 1);
+  seen = spyCommits(() => {
+    e.frame(() => {
+      e.frame(() => { src.setPosition(2, 0, 0); }, 9.0);       /* the outermost time wins */
+      e.commit();                                               /* a bare commit inside takes the frame's */
+      src.setPosition(3, 0, 0);
+    }, 4.0);
+    e.frame(() => { src.setPosition(1, 0, 0); });               /* and it does not outlive the frame */
+  });
+  assert.deepEqual(seen.stamped, [4.0, 4.0]);
+  assert.equal(seen.plain, 1);
+  src.destroy();
+});
+
+test("the page's frame-time rule: the frame's own time, off, or a clock of the page's", () => {
+  const f = proto.frameTimeSeconds;
+  assert.equal(f(true, 16500), 16.5, "true = the frame time, ms to seconds");
+  assert.ok(Number.isNaN(f(false, 16500)), "false = no time");
+  assert.equal(f((ms) => ms / 1000 + 100, 2000), 102, "a function = the page's own clock, in seconds");
+  assert.ok(Number.isNaN(f(() => Infinity, 1)), "a clock that is not finite is no time");
+  assert.ok(Number.isNaN(f(true, NaN)), "a frame time that is not finite is no time");
 });

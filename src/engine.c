@@ -153,6 +153,10 @@ struct bwa_engine {
                                    * EVERY setter below must update it, or the two writer paths
                                    * (individual setters and bwa_apply_tuning) drift apart. */
     int           beds_warned;    /* the "two reverb beds, one tap" notice, once */
+    double        cst_base;       /* bwa_commit_stamped: the first client time seen, which every later one is
+                                   * measured from (see BWA_COMMIT_STAMP_BIAS_NS) */
+    uint32_t      cst_epoch;      /* bumped each time cst_base moves: the core restarts its clock on it */
+    bool          cst_have;
     uint64_t      kind_drops_seen;  /* rt_held_kind_drops as of the last bwa_commit, so a NEW drop
                                      * (an async play whose asset landed as the other kind) becomes
                                      * a bwa_last_error notice instead of a silent no-sound */
@@ -2771,8 +2775,8 @@ void bwa_get_listener_pose(bwa_engine* e, float p[3], float q[4]) {
 
 /* ---- frame boundary ---- */
 
-void bwa_commit(bwa_engine* e) {
-    if (!e) return;
+/* everything a commit does ahead of the commit command itself; bwa_commit and bwa_commit_stamped share it */
+static void commit_pump(bwa_engine* e) {
     /* Adopt finished async decodes BEFORE the commit, so a load that landed this frame is bound to
      * its waiting voice within the same frame boundary the rest of the pose/position state gets. */
     assets_pump(e->assets);
@@ -2786,5 +2790,50 @@ void bwa_commit(bwa_engine* e) {
         set_error(e, "bwa_commit: an async asset landed as the other kind than the play that was waiting on it "
                      "(a bed on a point source, or a mono asset on a bed) - the play was dropped, not bound");
     }
-    rt_commit(e->rt);
+}
+
+void bwa_commit(bwa_engine* e) {
+    if (!e) return;
+    commit_pump(e);
+    /* Stamp the commit with when it was made, so the Doppler target follows this thread's frame
+     * timing and not the block boundaries (rt_commit_stamped). Not before start: those commits all
+     * drain in the first block, however far apart they were made. Not on the manual sink: its
+     * caller pumps the blocks, so the block a commit drains in IS its time, and a wall clock
+     * would make an offline render differ from run to run. */
+    uint64_t stamp = 0;
+    if (e->started && bwa_get_sink_type(e) != BWA_SINK_MANUAL) { stamp = os_monotonic_ns(); if (!stamp) stamp = 1; }
+    rt_commit_stamped(e->rt, stamp);
+}
+
+/* The client's time becomes a ns stamp RELATIVE TO THE FIRST TIME SEEN, plus a bias. Relative,
+ * because the reading itself times 1e9 leaves an integer's range at 9.2e9 s, while the difference
+ * of two readings loses nothing the readings had: it is exact when they are within a factor of 2
+ * of each other (Sterbenz), which two readings of a clock at 1e9 s always are, and otherwise it is
+ * rounded to its own last bit, finer than either reading's. What a double cannot hold is the
+ * reading: 0.1 us at 1e9 s. Biased, so that the one stamp the core reads as "no stamp", 0, is out of
+ * reach: BWA_COMMIT_STAMP_SPAN_S bounds the offset (the finite check is not a range check: 1e300 is
+ * finite and its difference from anything is not a ns count), and the assert below is the whole
+ * guarantee. No test renders it: without the bias only a time EQUAL to the first one would read 0
+ * and make that commit a plain bwa_commit. That is the first commit itself, which would start the
+ * clock one commit later, and a clock that came back to its first reading, which has stepped and
+ * restarts the Doppler playout anyway. Past the span the time is a
+ * new clock: the base moves there and the epoch the core sees changes, which it renders as a gap. */
+#define BWA_COMMIT_STAMP_BIAS_NS  ((uint64_t)1 << 62)
+#define BWA_COMMIT_STAMP_SPAN_S   1000000000            /* an integer, for the assert; compared as a double */
+_Static_assert((uint64_t)BWA_COMMIT_STAMP_SPAN_S * 1000000000u + 1u < BWA_COMMIT_STAMP_BIAS_NS,
+               "an offset inside the span must leave the biased stamp above 0 and below 2^63");
+
+void bwa_commit_stamped(bwa_engine* e, double frame_time_seconds) {
+    if (!e) return;
+    /* Before start the time is dropped, like bwa_commit's own stamp: no block has rendered, so
+     * every commit made so far drains in the first one and there is no audio clock to place a
+     * time against. A time that is not finite is not a time. Either way the commit still lands,
+     * as bwa_commit. */
+    if (!e->started || !isfinite(frame_time_seconds)) { bwa_commit(e); return; }
+    commit_pump(e);
+    if (!e->cst_have || !(fabs(frame_time_seconds - e->cst_base) <= BWA_COMMIT_STAMP_SPAN_S)) {
+        e->cst_base = frame_time_seconds; e->cst_have = true; e->cst_epoch++;
+    }
+    const int64_t off_ns = (int64_t)llround((frame_time_seconds - e->cst_base) * 1e9);
+    rt_commit_client(e->rt, BWA_COMMIT_STAMP_BIAS_NS + (uint64_t)off_ns, e->cst_epoch);
 }

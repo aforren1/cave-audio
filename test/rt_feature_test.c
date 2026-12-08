@@ -181,6 +181,56 @@ static void onset_path_tap(void* ud, float* bus, uint32_t n, const float* lp, co
     for (size_t i = 0; i < (size_t)ambi_ch * n; ++i) g_onset_path_peak = fmaxf(g_onset_path_peak, fabsf(ambi[i]));
 }
 
+/* Doppler snapshot checks: a core with one looping 1 kHz voice, Doppler on, at (x0, 1.2, 0), and
+ * the listener at (0, 1.2, 0) facing +z, so the distance is x. snapshots = 0 is the old target, the
+ * committed distance as a staircase. */
+static RtCore* dop_core(const char* wav, int snapshots, float x0, uint32_t* h) {
+    char e[128] = {0};
+    RtCore* c = rt_create(8, 4, RATE, CH);
+    if (!c) return NULL;
+    rt_set_limiter(c, 0);
+    rt_set_doppler_snapshots(c, snapshots);
+    const float lp[3] = { 0.f, 1.2f, 0.f }, lq[4] = { 0.f, 0.f, 0.f, 1.f };
+    rt_set_listener(c, lp, lq);
+    const uint32_t s = rt_load_sound(c, wav, e, sizeof e);
+    *h = rt_source_create(c);
+    rt_source_set_pos(c, *h, x0, 1.2f, 0.f);
+    rt_source_set_doppler(c, *h, true);
+    rt_source_play(c, *h, s, true);
+    rt_commit(c);
+    return c;
+}
+/* The scripted client's wall clock. Block b is rendered at dop_wall: on time (dev = 0), or when the
+ * device period that holds its first frame begins (dev = that period in frames, so 256-frame blocks
+ * in 480-frame pulls arrive one or two at a time). */
+static double dop_wall(int b, uint32_t dev) {
+    const uint64_t f = (uint64_t)b * N;
+    return (double)(dev ? f / dev * dev : f) / RATE;
+}
+/* A scripted 60 Hz client. Returns 1 while a video frame is due at `wall`, with the frame's own time
+ * in *t (the position a client would commit is the one at that time). hitch_every > 0: every
+ * hitch_every-th frame takes 100 ms. */
+typedef struct { double next; int fc; } DopSched;
+static int dop_frame_due(DopSched* k, double wall, int hitch_every, double* t) {
+    if (wall < k->next) return 0;
+    *t = k->next;
+    k->fc++;
+    k->next += (hitch_every > 0 && k->fc % hitch_every == 0) ? 0.1 : 1.0 / 60.0;
+    return 1;
+}
+/* What bwa_commit does on a device sink: the commit carries the control thread's clock. The offset
+ * only keeps the stamp off 0, which means "no stamp". */
+static void dop_commit(RtCore* c, double t) { rt_commit_stamped(c, (uint64_t)((t + 100.0) * 1e9)); }
+/* One block's pitch error in cents: the read delay's slope over the block against a source receding
+ * at v m/s. */
+static double dop_cents(float d, float prev, double v) {
+    return 1200.0 * log2((1.0 - (double)(d - prev) / N) / (1.0 - v / 343.0));
+}
+/* The bounds of the wobble check, in cents; the check also requires the staircase to miss each by
+ * 3x. Measured values are in the test's own output. */
+#define DOP_SNAP_RMS_CENTS   0.10
+#define DOP_SNAP_WORST_CENTS 0.30
+
 int main(void) {
     layout_default(&LD);                          /* listener stays at the default (the array center, LD.ref) */
     const char* WAV = "bwa_rt_fconst.wav";          /* distinct from rt_core_test's scratch wav */
@@ -2200,6 +2250,726 @@ int main(void) {
         }
     }
 
+    /* Doppler snapshots: the delay target is the committed positions interpolated on a playout clock
+     * that runs a little behind the newest commit (rt.c, BWA_DOP_KNOTS), so the client's frame timing
+     * and the device's pull pattern stop being pitch. Every check drives a scripted client on its own
+     * wall clock (dop_wall / dop_frame_due / dop_commit) and reads the voice's read delay through
+     * rt_doppler_delay; the "before" is the same core on the committed staircase
+     * (rt_set_doppler_snapshots(c, 0)). */
+    {
+        const char* SWD = "bwa_rt_dopsnap.wav";
+        if (write_sine_wav(SWD, 1000.0, 16 * N)) {
+            const double V = 3.0, FS = (double)RATE / 343.0;            /* m/s; samples of delay per meter */
+            bwa_timestamp ts = { 0, 0 };
+            uint32_t h = 0;
+
+            /* 1. THE WOBBLE BOUND. A source receding at 3 m/s on 60 Hz frames; the pitch error is the
+             *    read delay's per-block slope against V/c.
+             *      case 0: even frames, 256-frame blocks pulled in 480-frame device periods (WASAPI
+             *              shared mode). The commit's lateness walks a sawtooth and the staircase
+             *              turns it into wobble. This is the cell the dead reckoning LOST in.
+             *      case 1: on-time blocks, a 100 ms hitch every 30th frame. The first hitch falls in
+             *              the unmeasured start and grows the playout delay; the later ones are
+             *              played through it. The staircase stalls and lurches on each. */
+            for (int cs = 0; cs < 2; ++cs) {
+                double worst[2] = { 0, 0 }, rms[2] = { 0, 0 };
+                for (int sn = 0; sn < 2; ++sn) {
+                    RtCore* c = dop_core(SWD, sn, 1.f, &h);
+                    CHECK(c != NULL, "rt_create (Doppler snapshots)");
+                    if (!c) continue;
+                    DopSched k = { 0.0, 0 }; double tf, sq = 0; float prev = 0.f; int cnt = 0;
+                    for (int b = 0; b < 412; ++b) {                      /* 2.2 s: 1 m out to 7.6 m */
+                        while (dop_frame_due(&k, dop_wall(b, cs == 0 ? 480u : 0u), cs == 1 ? 30 : 0, &tf)) {
+                            rt_source_set_pos(c, h, (float)(1.0 + V * tf), 1.2f, 0.f); dop_commit(c, tf);
+                        }
+                        rt_render(c, bus, N, &ts);
+                        const float d = rt_doppler_delay(c, h);
+                        if (b > 170) {                                   /* past the first 0.9 s */
+                            const double cents = dop_cents(d, prev, V);
+                            sq += cents * cents; ++cnt; if (fabs(cents) > worst[sn]) worst[sn] = fabs(cents);
+                        }
+                        prev = d;
+                    }
+                    rms[sn] = sqrt(sq / cnt);
+                    rt_destroy(c);
+                }
+                printf("doppler snapshots: pitch error, %s, cents rms / worst: staircase %.3f / %.3f, snapshots %.3f / %.3f\n",
+                       cs == 0 ? "256-frame blocks in 480-frame pulls" : "a 100 ms hitch every 30th frame", rms[0], worst[0], rms[1], worst[1]);
+                CHECK(rms[1] < DOP_SNAP_RMS_CENTS && worst[1] < DOP_SNAP_WORST_CENTS,
+                      cs == 0 ? "Doppler snapshots: blocks pulled in device bursts add no pitch error"
+                              : "Doppler snapshots: a hitching client's later hitches add no pitch error");
+                CHECK(rms[0] > 3.0 * DOP_SNAP_RMS_CENTS && worst[0] > 3.0 * DOP_SNAP_WORST_CENTS,
+                      "Doppler snapshots: the staircase target fails the same bounds with margin (the test can see the wobble)");
+            }
+
+            /* 2. A SOURCE THAT MOVES WITH A COMMITTED LISTENER KEEPS ITS DISTANCE. Both ride +x at
+             *    10 m/s, the source 2 m ahead; both are read at one playout time, so the read
+             *    delay must not move.
+             *      mode 0: one commit per frame.
+             *      mode 1: the source is committed, then the listener 20 us later (the Python and
+             *              MATLAB layers commit on every write). The two share a snapshot.
+             *      mode 2: the listener's commit comes 5 ms later: two snapshots, and the distance
+             *              does move. This is the mode that shows the check can fail. */
+            {
+                float dev[3] = { 0, 0, 0 };
+                for (int mode = 0; mode < 3; ++mode) {
+                    RtCore* c = dop_core(SWD, 1, 2.f, &h);
+                    if (!c) { CHECK(0, "rt_create (Doppler snapshots, rigid)"); continue; }
+                    DopSched k = { 0.0, 0 }; double tf, pend = -1.0; float d0 = 0.f, pl[3] = { 0, 0, 0 };
+                    const float q[4] = { 0.f, 0.f, 0.f, 1.f };
+                    for (int b = 0; b < 282; ++b) {                      /* 1.5 s */
+                        const double wall = dop_wall(b, 480u);
+                        if (pend >= 0.0 && pend <= wall) { rt_set_listener(c, pl, q); dop_commit(c, pend); pend = -1.0; }
+                        while (dop_frame_due(&k, wall, 0, &tf)) {
+                            const float x = (float)(10.0 * tf);
+                            const float lp[3] = { x, 1.2f, 0.f };
+                            rt_source_set_pos(c, h, x + 2.f, 1.2f, 0.f);
+                            if (mode == 0) rt_set_listener(c, lp, q);
+                            dop_commit(c, tf);
+                            if (mode == 1) { rt_set_listener(c, lp, q); dop_commit(c, tf + 20e-6); }
+                            if (mode == 2) { memcpy(pl, lp, sizeof pl); pend = tf + 0.005;
+                                             if (pend <= wall) { rt_set_listener(c, pl, q); dop_commit(c, pend); pend = -1.0; } }
+                        }
+                        rt_render(c, bus, N, &ts);
+                        const float d = rt_doppler_delay(c, h);
+                        if (b == 94) d0 = d;                             /* 0.5 s in */
+                        if (b > 94 && fabsf(d - d0) > dev[mode]) dev[mode] = fabsf(d - d0);
+                    }
+                    rt_destroy(c);
+                }
+                printf("doppler snapshots: a source moving with the listener, read delay excursion in samples: "
+                       "%.5f one commit, %.5f two commits 20 us apart, %.5f two commits 5 ms apart\n", dev[0], dev[1], dev[2]);
+                CHECK(dev[0] < 0.02f, "Doppler snapshots: a source that moves with a committed listener keeps its delay");
+                CHECK(dev[1] < 0.02f, "Doppler snapshots: source and listener committed back to back share one snapshot");
+                CHECK(dev[2] > 0.2f,  "Doppler snapshots: committed 5 ms apart they do not (the rigid check can fail)");
+            }
+
+            /* 3. NOTHING IS EXTRAPOLATED. Each mode starts with 0.5 s of steady motion from 1 m, then
+             *    renders 1 s more.
+             *      mode 0: the commits STOP. The playout runs to the last snapshot and holds it: the
+             *              delay lands on the last committed distance and never passes it.
+             *      mode 1: the source TELEPORTS 3.5 m in one frame (210 m/s) and the commits stop:
+             *              the delay glides to the new distance, never past it, and no faster
+             *              than the staircase's own glide (a jump must not chirp worse than it
+             *              did). */
+            for (int mode = 0; mode < 2; ++mode) {
+                double peak[2] = { 0, 0 }, want = 0; float dfin[2] = { 0, 0 }, dmax[2] = { 0, 0 }, dlast[2] = { 0, 0 };
+                for (int sn = 0; sn < 2; ++sn) {
+                    RtCore* c = dop_core(SWD, sn, 1.f, &h);
+                    if (!c) { CHECK(0, "rt_create (Doppler snapshots, bounds)"); continue; }
+                    DopSched k = { 0.0, 0 }; double tf, x_last = 1.0; float d = 0.f, dprev = 0.f;
+                    int ev = 0;
+                    for (int b = 0; b < 94 + 188; ++b) {
+                        while (dop_frame_due(&k, dop_wall(b, 0u), 0, &tf)) {
+                            if (tf < 0.5) x_last = 1.0 + V * tf;
+                            else if (mode == 0) continue;                /* no more commits */
+                            else { if (ev) continue; x_last += 3.5; ev = 1; }
+                            rt_source_set_pos(c, h, (float)x_last, 1.2f, 0.f); dop_commit(c, tf);
+                        }
+                        rt_render(c, bus, N, &ts);
+                        dprev = d; d = rt_doppler_delay(c, h);
+                        if (d > dmax[sn]) dmax[sn] = d;
+                        if (b > 94 && fabs((double)(d - dprev)) > peak[sn]) peak[sn] = fabs((double)(d - dprev));
+                    }
+                    want = x_last * FS; dfin[sn] = d; dlast[sn] = d - dprev;
+                    rt_destroy(c);
+                }
+                printf("doppler snapshots, mode %d: final delay %.3f samples (want %.3f), peak %.3f, last step %.2g; "
+                       "largest step over one block %.2f (staircase %.2f)\n", mode, dfin[1], want, dmax[1], (double)dlast[1], peak[1], peak[0]);
+                if (mode == 0) CHECK(fabsf(dlast[1]) < 1e-4f, "Doppler snapshots: commits stop -> the target holds");
+                /* 0.25 samples, not 0: each smoother pole stops moving once its step rounds to nothing
+                 * in float, 0.02 to 0.05 samples short at these delays. One frame of extrapolation
+                 * would be 7 samples. */
+                CHECK(fabs(dfin[1] - want) < 0.25 && dmax[1] < want + 0.25,
+                      mode == 0 ? "Doppler snapshots: commits stop -> the delay lands on the last committed distance, never past it"
+                                : "Doppler snapshots: a teleport lands on the new distance, never past it");
+                if (mode == 1) CHECK(peak[1] <= peak[0] && peak[0] > 20.0,
+                                     "Doppler snapshots: a teleport glides no faster than it did on the staircase");
+            }
+
+            /* 4. A STILL SOURCE THROUGH A STOP AND A RESUME: the commits stop for a second and come
+             *    back with the same positions. Not one bit of the read delay may move (the dead
+             *    reckoning stepped 65 cents here). Then the client's stamps and the blocks are the
+             *    only things that changed, so the output is bit-identical to the staircase's; a
+             *    moving source's is not, which is what shows the comparison can fail. */
+            {
+                uint32_t ha = 0, hb = 0;
+                RtCore* ca = dop_core(SWD, 0, 2.3f, &ha);
+                RtCore* cb = dop_core(SWD, 1, 2.3f, &hb);
+                static float busb[CH * N];
+                if (ca && cb) {
+                    DopSched k = { 0.0, 0 }; double tf; int same = 1, differs = 0, still = 1; float d0 = 0.f;
+                    for (int b = 0; b < 600; ++b) {                      /* 3.2 s */
+                        while (dop_frame_due(&k, dop_wall(b, 480u), 0, &tf)) {
+                            if (tf > 0.8 && tf < 1.8) continue;          /* the stop */
+                            const float sx = tf < 2.4 ? 2.3f : (float)(2.3 + V * (tf - 2.4));
+                            rt_source_set_pos(ca, ha, sx, 1.2f, 0.f); rt_source_set_pos(cb, hb, sx, 1.2f, 0.f);
+                            dop_commit(ca, tf); dop_commit(cb, tf);
+                        }
+                        rt_render(ca, bus, N, &ts); rt_render(cb, busb, N, &ts);
+                        const int eq = memcmp(bus, busb, sizeof bus) == 0;
+                        const float d = rt_doppler_delay(cb, hb);
+                        if (b == 0) d0 = d;
+                        if (b < 450) { if (!eq) same = 0; if (d != d0) still = 0; }
+                        else if (!eq) differs = 1;
+                    }
+                    CHECK(still, "Doppler snapshots: a still source's delay does not move when the commits stop and resume");
+                    CHECK(same, "Doppler snapshots: a scene where nothing moves renders bit-identical to the staircase");
+                    CHECK(differs, "Doppler snapshots: a moving source does not (the bit-identity check can fail)");
+                } else CHECK(0, "rt_create (Doppler snapshots, still)");
+                if (ca) rt_destroy(ca);
+                if (cb) rt_destroy(cb);
+            }
+
+            /* 5. NO STAMP (rt_commit: the manual sink, and every other test in this file). A commit's
+             *    time is the block that drains it, which is exact for a caller who pumps the blocks
+             *    himself. Committed every third block, the snapshots are three blocks apart, the
+             *    playout runs exactly that plus the margin behind, and steady motion is on pitch.
+             *    The staircase steps every third block and its pitch ripples at that period. */
+            {
+                double worst[2] = { 0, 0 }, lag = 0;
+                for (int sn = 0; sn < 2; ++sn) {
+                    RtCore* c = dop_core(SWD, sn, 1.f, &h);
+                    if (!c) { CHECK(0, "rt_create (Doppler snapshots, no stamp)"); continue; }
+                    float prev = 0.f; uint32_t starves = 0;
+                    for (int b = 0; b < 400; ++b) {
+                        if (b % 3 == 0) { rt_source_set_pos(c, h, (float)(1.0 + V * (double)b * N / RATE), 1.2f, 0.f); rt_commit(c); }
+                        rt_render(c, bus, N, &ts);
+                        const float d = rt_doppler_delay(c, h);
+                        if (b > 250) { const double cents = fabs(dop_cents(d, prev, V)); if (cents > worst[sn]) worst[sn] = cents; }
+                        prev = d;
+                    }
+                    if (sn) lag = rt_doppler_playout_lag(c, &starves);
+                    rt_destroy(c);
+                }
+                printf("doppler snapshots, no stamp, a commit every third block: worst pitch error %.4f cents (staircase %.4f), playout %.1f frames behind\n",
+                       worst[1], worst[0], lag);
+                /* 0.05 cents, not 0. The read delay is a float: near 500 samples a step of 0.0087
+                 * per sample is 286.5 of its ulps, and where the step sits on that tie the delay
+                 * can run a few blocks at 286 flat (0.03 cents) before the smoother's lag pulls it
+                 * back. Measured here: 0.001, and 0.15 on the staircase. */
+                CHECK(worst[1] < 0.05, "Doppler snapshots: unstamped commits are on pitch");
+                CHECK(worst[0] > 0.1, "Doppler snapshots: the staircase is not, committed every third block (the check can fail)");
+                CHECK(fabs(lag - (3 * N + 0.002 * RATE)) < 1.0, "Doppler snapshots: unstamped commits play out one interval and the margin behind");
+            }
+
+            /* 5b. THE DELAY RE-AIMS SLOWLY. One 100 ms hitch at 1 s grows the playout delay; 4 s
+             *    later the window forgets it and the delay comes back down. It does so inside a 1%
+             *    change of the playout rate, which is 1% of the shift in pitch (0.04 cents at this
+             *    speed), so the 83 ms take 8 s and nothing chirps. */
+            {
+                RtCore* c = dop_core(SWD, 1, 1.f, &h);
+                if (c) {
+                    DopSched k = { 0.0, 0 }; double tf, worst = 0, lag_hi = 0, lag_end = 0; float prev = 0.f; uint32_t st = 0;
+                    for (int b = 0; b < 1500; ++b) {                     /* 8 s */
+                        while (dop_frame_due(&k, dop_wall(b, 0u), 0, &tf)) {
+                            rt_source_set_pos(c, h, (float)(1.0 + 0.8 * tf), 1.2f, 0.f); dop_commit(c, tf);
+                            if (k.fc == 60) k.next += 0.1 - 1.0 / 60.0;
+                        }
+                        rt_render(c, bus, N, &ts);
+                        const float d = rt_doppler_delay(c, h);
+                        const double lag = rt_doppler_playout_lag(c, &st);
+                        if (b == 375) lag_hi = lag;                      /* 2 s */
+                        if (b > 375) { const double cents = fabs(dop_cents(d, prev, 0.8)); if (cents > worst) worst = cents; }
+                        lag_end = lag; prev = d;
+                    }
+                    printf("doppler snapshots: playout delay %.1f ms after a hitch, %.1f ms 7 s later, worst pitch error on the way %.3f cents\n",
+                           lag_hi / RATE * 1e3, lag_end / RATE * 1e3, worst);
+                    CHECK(lag_hi > 0.100 * RATE && lag_end < lag_hi - 0.020 * RATE, "Doppler snapshots: the playout delay comes back down once the window forgets a hitch");
+                    CHECK(worst < 0.15, "Doppler snapshots: the delay re-aims without a chirp");
+                    rt_destroy(c);
+                } else CHECK(0, "rt_create (Doppler snapshots, re-aim)");
+            }
+
+            /* 6. THE PLAYOUT DELAY LEARNS, AND IS BOUNDED. A 60 Hz client on time: about one frame
+             *    plus one block behind. A 100 ms hitch runs the playout out of snapshots once and
+             *    leaves the delay past 100 ms, so the second hitch does not run it out again.
+             *    A 1 s stop is a gap, not a cadence: it is not learned, and the delay after it is
+             *    the delay before it. Run 1 has a 149 ms hitch instead, which is learned and would
+             *    ask for 154 ms: the delay stops at the 150 ms cap. */
+            for (int run = 0; run < 2; ++run) {
+                RtCore* c = dop_core(SWD, 1, 1.f, &h);
+                if (c) {
+                    const double hitch = run == 0 ? 0.100 : 0.149;
+                    DopSched k = { 0.0, 0 }; double tf, lag_a = 0, lag_b = 0, lag_s = 0, lag_c = 0; uint32_t st = 0, st_a = 0, st_b = 0, st_c = 0;
+                    for (int b = 0; b < 900; ++b) {                      /* 4.8 s */
+                        while (dop_frame_due(&k, dop_wall(b, 0u), 0, &tf)) {
+                            if (run == 0 && tf > 3.0 && tf < 4.0) continue;      /* the stop */
+                            rt_source_set_pos(c, h, (float)(1.0 + 0.5 * tf), 1.2f, 0.f); dop_commit(c, tf);
+                            if (k.fc == 60 || k.fc == 110) k.next += hitch - 1.0 / 60.0;   /* the hitches, at 1.0 s and 1.9 s */
+                        }
+                        rt_render(c, bus, N, &ts);
+                        const double lag = rt_doppler_playout_lag(c, &st);
+                        if (b == 170) { lag_a = lag; st_a = st; }        /* 0.9 s: before the first hitch */
+                        if (b == 330) { lag_b = lag; st_b = st; }        /* 1.76 s: after it */
+                        if (b == 520) { st_c = st; }                     /* 2.8 s: after the second */
+                        if (b == 560) lag_s = lag;                       /* 2.99 s: before the stop */
+                        if (b >= 760 && b < 800 && fabs(lag - lag_s) > lag_c) lag_c = fabs(lag - lag_s);  /* 4.05 s on: the first 0.2 s after it */
+                    }
+                    if (run == 0) {
+                        printf("doppler snapshots: playout delay %.1f ms on a steady client (%u run-outs), %.1f ms after a 100 ms hitch (%u), "
+                               "%u after a second hitch, %.1f ms before a 1 s stop and within %.2f ms of that after it\n",
+                               lag_a / RATE * 1e3, st_a, lag_b / RATE * 1e3, st_b, st_c, lag_s / RATE * 1e3, lag_c / RATE * 1e3);
+                        CHECK(lag_a > 0.017 * RATE && lag_a < 0.030 * RATE, "Doppler snapshots: a steady 60 Hz client plays out one frame and one block behind");
+                        CHECK(st_b == st_a + 1 && lag_b > 0.100 * RATE && lag_b < 0.125 * RATE, "Doppler snapshots: a hitch runs the playout out once and the delay grows to cover it");
+                        CHECK(st_c == st_b, "Doppler snapshots: the next hitch of that size plays through");
+                        CHECK(lag_s > 0.100 * RATE && lag_c < 0.001 * RATE, "Doppler snapshots: a 1 s stop is not learned (the delay after it is the delay before it)");
+                    } else {
+                        printf("doppler snapshots: playout delay %.2f ms after a 149 ms hitch\n", lag_b / RATE * 1e3);
+                        CHECK(lag_b > 0.1499 * RATE && lag_b < 0.1501 * RATE, "Doppler snapshots: the delay stops at the cap");
+                    }
+                    rt_destroy(c);
+                } else CHECK(0, "rt_create (Doppler snapshots, delay)");
+            }
+
+            /* 7. AN ENABLE IN MID-FLIGHT IS ON PITCH AT ONCE. The source has been moving on stamped
+             *    commits with Doppler off; switched on, the line starts on the motion (every voice
+             *    keeps its snapshots) with the smoother already behind the ramp. The staircase starts
+             *    at rest and glides to the pitch over a tenth of a second. */
+            {
+                double err[2] = { 0, 0 };
+                for (int sn = 0; sn < 2; ++sn) {
+                    RtCore* c = dop_core(SWD, sn, 1.f, &h);
+                    if (!c) { CHECK(0, "rt_create (Doppler snapshots, enable)"); continue; }
+                    rt_source_set_doppler(c, h, false);
+                    DopSched k = { 0.0, 0 }; double tf; float prev = 0.f;
+                    for (int b = 0; b < 130; ++b) {
+                        while (dop_frame_due(&k, dop_wall(b, 0u), 0, &tf)) { rt_source_set_pos(c, h, (float)(1.0 + V * tf), 1.2f, 0.f); dop_commit(c, tf); }
+                        if (b == 112) rt_source_set_doppler(c, h, true);     /* 0.6 s in */
+                        rt_render(c, bus, N, &ts);
+                        const float d = rt_doppler_delay(c, h);
+                        if (b >= 113 && b < 118) { const double cents = fabs(dop_cents(d, prev, V)); if (cents > err[sn]) err[sn] = cents; }
+                        prev = d;
+                    }
+                    rt_destroy(c);
+                }
+                printf("doppler snapshots: worst pitch error in the 27 ms after an enable in mid-flight, cents: staircase %.2f, snapshots %.3f\n", err[0], err[1]);
+                CHECK(err[1] < 0.3, "Doppler snapshots: an enable in mid-flight starts on pitch");
+                CHECK(err[0] > 5.0, "Doppler snapshots: the staircase glides there (the enable check can fail)");
+            }
+
+            /* 8. A PLAY STARTS WHERE ITS COMMIT PUTS THE SOURCE. A pooled source sits at 1 m, then in
+             *    one frame it is moved to 4 m and played. That move is not a motion: the delay
+             *    starts on 4 m and stays. (Kept snapshots would sweep it there over a frame, a chirp
+             *    on every such play.) */
+            {
+                char e[128] = {0};
+                RtCore* c = dop_core(SWD, 1, 1.f, &h);
+                if (c) {
+                    const uint32_t snd2 = rt_load_sound(c, SWD, e, sizeof e);
+                    DopSched k = { 0.0, 0 }; double tf, peak = 0; float prev = 0.f, first = 0.f; int played = -1;
+                    for (int b = 0; b < 150; ++b) {
+                        while (dop_frame_due(&k, dop_wall(b, 0u), 0, &tf)) {
+                            if (tf > 0.4 && played < 0) { rt_source_set_pos(c, h, 4.f, 1.2f, 0.f); rt_source_play(c, h, snd2, true); played = b; }
+                            dop_commit(c, tf);
+                        }
+                        rt_render(c, bus, N, &ts);
+                        const float d = rt_doppler_delay(c, h);
+                        if (played >= 0 && b == played) first = d;
+                        if (played >= 0 && b > played && fabs((double)(d - prev)) > peak) peak = fabs((double)(d - prev));
+                        prev = d;
+                    }
+                    printf("doppler snapshots: a source moved 3 m and played in one frame: first delay %.3f samples (want %.3f), largest step after it %.5f\n",
+                           first, 4.0 * FS, peak);
+                    CHECK(played >= 0 && fabs(first - 4.0 * FS) < 0.01 && peak < 0.01, "Doppler snapshots: a play starts at its committed position with no sweep");
+                    rt_destroy(c);
+                } else CHECK(0, "rt_create (Doppler snapshots, play)");
+            }
+
+            /* 9. A TRACKED LISTENER STILL DRIVES THE DELAY. The tracker's pose moves per block,
+             *    outside any commit, so it is not in the snapshots: it ramps from the last block's
+             *    pose to this one. A listener walking at 1.5 m/s toward a still source. */
+            {
+                RtCore* c = dop_core(SWD, 1, 6.f, &h);
+                if (c) {
+                    static PoseSlot slot;                                /* single writer (this thread) */
+                    memset(&slot, 0, sizeof slot);
+                    const float q[4] = { 0.f, 0.f, 0.f, 1.f };
+                    const float p0[3] = { 0.f, 1.2f, 0.f };
+                    pose_write(&slot, p0, q);
+                    rt_set_tracker(c, &slot);
+                    double worst = 0; float prev = 0.f;
+                    for (int b = 0; b < 300; ++b) {                      /* 1.6 s: 6 m in to 3.6 m */
+                        const float p[3] = { (float)(1.5 * (double)b * N / RATE), 1.2f, 0.f };
+                        pose_write(&slot, p, q);
+                        if (b % 3 == 0) rt_commit(c);                    /* a client that commits, and no listener in it */
+                        rt_render(c, bus, N, &ts);
+                        const float d = rt_doppler_delay(c, h);
+                        if (b > 120) { const double cents = fabs(dop_cents(d, prev, -1.5)); if (cents > worst) worst = cents; }
+                        prev = d;
+                    }
+                    printf("doppler snapshots: tracked listener walking at 1.5 m/s, worst pitch error %.4f cents\n", worst);
+                    /* measured 0.006; a ramp that accumulates per sample gives 0.035 (rt.c, the closed form) */
+                    CHECK(worst < 0.02, "Doppler snapshots: a tracked listener's motion is on pitch");
+                    rt_set_tracker(c, NULL);
+                    rt_destroy(c);
+                } else CHECK(0, "rt_create (Doppler snapshots, tracker)");
+            }
+            /* 10. A FAST CLIENT DOES NOT RUN THE RING OUT. 240 Hz commits and one 140 ms frame: the
+             *    playout delay grows to 35 commit intervals, and the ring holds 16 snapshots. The
+             *    ring thins itself to cover the delay, so the source still follows its path. The
+             *    path swings 1.5 m along the line of sight once a second: positions are what the
+             *    snapshots interpolate, so on a straight line at constant speed any chord is exact
+             *    and only a path that turns can show one. The reference is the exact delay at the
+             *    playout clock's own time through the same smoother, in doubles. A ring that fills
+             *    and stretches one segment over the rest plays 90 ms chords here, samples off. */
+            {
+                RtCore* c = dop_core(SWD, 1, 4.f, &h);
+                if (c) {
+                    const double kk = 1.0 / (0.032 * RATE);              /* BWA_DOPPLER_TAU */
+                    double next = 0.0, p1 = 0, p2 = 0, t1_prev = 0, worst = 0, lag = 0; int fc = 0; uint32_t st = 0;
+                    for (int b = 0; b < 340; ++b) {                      /* 1.8 s */
+                        while (dop_wall(b, 0u) >= next) {
+                            rt_source_set_pos(c, h, (float)(4.0 + 1.5 * sin(6.283185307179586 * next)), 1.2f, 0.f); dop_commit(c, next);
+                            next += ++fc == 48 ? 0.140 : 1.0 / 240.0;    /* the long frame, at 0.2 s */
+                        }
+                        rt_render(c, bus, N, &ts);
+                        const double d = rt_doppler_delay(c, h);
+                        lag = rt_doppler_playout_lag(c, &st);
+                        const double t1 = (double)(b + 1) * N - lag;     /* the playout time at this block's end, frames */
+                        if (b == 75) p1 = p2 = d;                        /* 0.4 s: start the reference on the engine */
+                        if (b > 75) for (uint32_t i = 0; i < N; ++i) {
+                            const double tt = (t1_prev + (t1 - t1_prev) * (double)i / N) / RATE;
+                            p1 += ((4.0 + 1.5 * sin(6.283185307179586 * tt)) * FS - p1) * kk; p2 += (p1 - p2) * kk;
+                        }
+                        if (b > 131 && fabs(d - p2) > worst) worst = fabs(d - p2);    /* 0.7 s on: one full swing */
+                        t1_prev = t1;
+                    }
+                    printf("doppler snapshots: 240 Hz client after a 140 ms frame, playout %.1f ms behind, read delay within %.3f samples of the exact path\n",
+                           lag / RATE * 1e3, worst);
+                    CHECK(lag > 0.130 * RATE, "Doppler snapshots: the fast client's delay grew past the ring's 16 intervals (the check has its premise)");
+                    CHECK(worst < 0.5, "Doppler snapshots: a client faster than the ring is long still follows its path");
+                    rt_destroy(c);
+                } else CHECK(0, "rt_create (Doppler snapshots, fast client)");
+            }
+
+            /* 11. A TRACKER THAT IS ATTACHED AND SILENT IS NOT A TRACKED LISTENER. Until the slot has
+             *    a pose (Motive not streaming, a wrong body id) the listener is the committed one,
+             *    and it must be read from the snapshots like the source: the two ride together at
+             *    10 m/s and the delay holds. */
+            {
+                RtCore* c = dop_core(SWD, 1, 2.f, &h);
+                if (c) {
+                    static PoseSlot silent;                              /* never written */
+                    memset(&silent, 0, sizeof silent);
+                    rt_set_tracker(c, &silent);
+                    DopSched k = { 0.0, 0 }; double tf; float d0 = 0.f, dev = 0.f;
+                    const float q[4] = { 0.f, 0.f, 0.f, 1.f };
+                    for (int b = 0; b < 282; ++b) {                      /* 1.5 s */
+                        while (dop_frame_due(&k, dop_wall(b, 480u), 0, &tf)) {
+                            const float x = (float)(10.0 * tf);
+                            const float lp[3] = { x, 1.2f, 0.f };
+                            rt_source_set_pos(c, h, x + 2.f, 1.2f, 0.f); rt_set_listener(c, lp, q); dop_commit(c, tf);
+                        }
+                        rt_render(c, bus, N, &ts);
+                        const float d = rt_doppler_delay(c, h);
+                        if (b == 94) d0 = d;
+                        if (b > 94 && fabsf(d - d0) > dev) dev = fabsf(d - d0);
+                    }
+                    printf("doppler snapshots: a silent tracker attached, source riding with the committed listener: read delay excursion %.5f samples\n", dev);
+                    CHECK(dev < 0.02f, "Doppler snapshots: an attached tracker with no pose leaves the committed listener in the snapshots");
+                    rt_set_tracker(c, NULL);
+                    rt_destroy(c);
+                } else CHECK(0, "rt_create (Doppler snapshots, silent tracker)");
+            }
+            /* 12. A CLIENT'S CLOCK MAY STEP, STOP OR CHANGE, AND THE PLAYOUT COMES BACK (bwa_commit_stamped:
+             *    the stamps are the client's, and a client's clock is not the engine's monotonic one).
+             *    A 60 Hz client on 256-frame blocks in 480-frame pulls, the source receding at 0.5 m/s
+             *    throughout; at 1.5 s its clock (0) steps back 1000 s, (1) steps forward 1000 s,
+             *    (2) stops for 1 s while the commits go on, (3) gives way to unstamped commits for
+             *    0.5 s, (4) gives way to the ENGINE's stamps for 0.5 s (bwa_commit on a device sink:
+             *    a monotonic clock that reads days where the client's reads its own offsets, and the
+             *    one switch the step rule does not cover, because it is for client clocks only).
+             *    One second after the clock is good again the playout is back at the steady
+             *    delay and on pitch, and nothing on the way was a chirp (a restart moves the target by
+             *    speed x delay, 12 mm here). Without the restart: (0) holds one snapshot for 1000 s,
+             *    (1) sits at the 150 ms cap for 4 s, (2) holds the newest snapshot for 4 s.
+             *    (2) restarts each time the standing clock is late past the cap twice running, and
+             *    what the stamps drifted by since the last restart stays in the READING until the
+             *    window forgets it (4 s): rt_doppler_playout_lag counts from the earliest stamp the
+             *    window holds. It is on pitch and inside the cap. */
+            for (int mode = 0; mode < 5; ++mode) {
+                static const char* const what[5] = { "steps back 1000 s", "steps forward 1000 s", "stops for 1 s", "gives way to unstamped commits",
+                                                     "gives way to the engine's stamps" };
+                RtCore* c = dop_core(SWD, 1, 1.f, &h);
+                if (c) {
+                    DopSched k = { 0.25, 0 }; double tf, lag_a = 0, lag_z = 0, lag_m = 0, sq = 0, worst = 0, shift = 0.0; int nq = 0, finite = 1;
+                    uint32_t st = 0; float prev = 0.f;
+                    const double good = mode == 2 ? 2.5 : mode >= 3 ? 2.0 : 1.5;   /* when the clock is good again */
+                    for (int b = 0; b < 750; ++b) {                      /* 4 s */
+                        while (dop_frame_due(&k, dop_wall(b, 480u), 0, &tf)) {
+                            rt_source_set_pos(c, h, (float)(1.0 + 0.5 * tf), 1.2f, 0.f);
+                            if (tf >= 1.5 && shift == 0.0) shift = mode == 0 ? -1000.0 : mode == 1 ? 1000.0 : 0.0;
+                            double t = tf + shift;
+                            if (mode == 2 && tf >= 1.5) t = tf < 2.5 ? 1.5 : tf - 1.0;
+                            if (mode == 3 && tf >= 1.5 && tf < 2.0) rt_commit(c);
+                            else if (mode == 4 && tf >= 1.5 && tf < 2.0) rt_commit_stamped(c, 300000000000000ull + (uint64_t)llround(tf * 1e9));
+                            else rt_commit_client(c, ((uint64_t)1 << 62) + (uint64_t)(int64_t)llround(t * 1e9), 7u);
+                        }
+                        rt_render(c, bus, N, &ts);
+                        const float d = rt_doppler_delay(c, h);
+                        const double lag = rt_doppler_playout_lag(c, &st);
+                        if (!isfinite(d) || !isfinite(lag)) finite = 0;
+                        if (b == 270) lag_a = lag;                       /* 1.44 s: before */
+                        if (mode >= 3 && b == 350) lag_m = lag;          /* 1.87 s: on the other clock */
+                        const double sec = (double)(b + 1) * N / RATE;
+                        if (b > 0 && sec > 1.5 && sec < good + 1.0) { const double ce = fabs(dop_cents(d, prev, 0.5)); if (ce > worst) worst = ce; }
+                        if (sec >= good + 1.0 && sec < good + 1.5) { const double ce = dop_cents(d, prev, 0.5); sq += ce * ce; ++nq; lag_z = lag; }
+                        prev = d;
+                    }
+                    const double rms = sqrt(sq / (nq ? nq : 1));
+                    printf("doppler client clock, %s: playout %.1f ms before, %.1f ms a second after; pitch %.3f cents rms there, worst on the way %.2f cents\n",
+                           what[mode], lag_a / RATE * 1e3, lag_z / RATE * 1e3, rms, worst);
+                    CHECK(finite, "Doppler client clock: the delay and the playout stay finite");
+                    CHECK(lag_a > 0.017 * RATE && lag_a < 0.045 * RATE, "Doppler client clock: the steady delay before the event (the check has its premise)");
+                    CHECK(lag_z > 0.017 * RATE && lag_z < (mode == 2 ? 0.160 : 0.045) * RATE,
+                          mode == 2 ? "Doppler client clock: the playout is inside the cap a second after a stopped clock runs again"
+                                    : "Doppler client clock: the playout is back at the steady delay a second later");
+                    CHECK(rms < DOP_SNAP_RMS_CENTS, "Doppler client clock: and on pitch");
+                    CHECK(worst < 3.0, "Doppler client clock: nothing on the way was a chirp");
+                    if (mode >= 3) CHECK(lag_m > 0.017 * RATE && lag_m < 0.045 * RATE, "Doppler client clock: a change of clock restarts the playout (no stamp compares across it)");
+                    rt_destroy(c);
+                } else CHECK(0, "rt_create (Doppler client clock)");
+            }
+
+            /* 13. THE SAME CLOCK, STEPPING BY LESS THAN THE 150 ms CAP, STANDING STILL, AND A SLOW
+             *    FRAME. The 1000 s steps above are far outside anything the window holds; these are
+             *    inside it, and until 2026-12-08 the forward ones were not seen at all (100 ms: the
+             *    delay at the cap for 8 s). Same client, the event at 2 s, the window warm. What is
+             *    pinned is which events RESTART the playout (rt_doppler_restarts) and where the
+             *    delay is a second after:
+             *      forward 100, 140 ms          one restart, the steady delay
+             *      forward 20 ms                under the margin (half the delay, or an interval
+             *                                   and 2 ms): played through, the delay the step longer
+             *      a restart, then forward      THE WAIT: on the next commit the window holds no
+             *      100 ms                       interval yet and the step is played through (one
+             *                                   restart, the delay 100 ms longer); a frame after
+             *                                   that, or 0.3 s later, it is a second restart
+             *      forward 25, 60 ms behind     the delay holds the pull (61 ms), so the margin is
+             *      2048-frame pulls             31 ms: 25 is played through and 60 restarts, in
+             *                                   every phase of the pull now that one drain is
+             *                                   judged as a whole
+             *      back 20, 100 ms              no restart (the stamps clamp until the clock catches
+             *                                   up). The reading is the step longer for 4 s and the
+             *                                   delay is not: rt_doppler_playout_lag counts from the
+             *                                   earliest stamp the window holds, which is the old
+             *                                   clock's. test_commit_stamped fits the real one.
+             *      back 140 ms                  one restart: no room under the cap, and the delay
+             *                                   would be squeezed for 4 s
+             *      stands 50 ms, then true      no restart: it reads as a frame that took 50 ms,
+             *                                   and the delay is that much longer
+             *      stands 300 ms, then true     two restarts (late past the cap twice running,
+             *                                   then early by the whole cap when it is true again),
+             *                                   the steady delay
+             *      a frame takes 100 ms to      the stamp is the frame's START, so the commit is
+             *      reach its commit             100 ms late and the next stamp 100 ms on: one event.
+             *                                   No restart, and the delay is the one the ENGINE's
+             *                                   stamps (made at the commit) leave, within 5 ms.
+             *    And a TRUE clock never restarts, whatever the client does. A restart is a teleport
+             *    by speed x delay, so a rule that fires on a true clock is worse than the step it
+             *    was written for. The clients that each tripped a rule tried on the way
+             *    (test_doppler_fft --stamped is the full sweep, 0 in every cell). The last three came
+             *    with the second review, which removed the start-up wait with every test green,
+             *    because every client here committed its first frame exactly on time:
+             *      60 fps behind 2048-frame pulls from the first frame: the first drain holds three
+             *        frames, oldest first, so the window's first lateness is its LATEST (no wait
+             *        fired on the second commit)
+             *      5 commits a second: every interval is a gap, none is learned, and the margin
+             *        was half a short delay (one restart in 30 to 60 s). No interval, no rule now.
+             *      a 4 s pause: the window is empty when the commits resume, as after a restart
+             *        (a wait counted from the last restart alone did not cover it)
+             *      a slow first frame alone before a 4096-frame pull: one lateness in the window
+             *        and no interval, and the next pull holds six frames (a wait that counted
+             *        frames and milliseconds ended inside that pull)
+             *      a slow frame behind 4096-frame pulls: the commit is 140 ms and most of a pull
+             *        late, 218 ms, past the cap, once (a rule on "late by more than the cap" fired)
+             *      a frame 0.1% shorter than the pull: the lateness climbs 85 us a frame and then
+             *        falls a whole pull, 81 ms below the window's earliest (an early margin of
+             *        half the delay fired)
+             *      a frame 0.1% longer: it falls 85 us a frame and then rises a whole pull, and
+             *        stays (a rule on "late twice running, past half the cap" fired)
+             *      frames that reach their commit 12.5 ms in, for 2 s, then at once: early by
+             *        10.7 ms, less than a frame and more than half the 18 ms delay. The frame is 3
+             *        blocks and starts 2 ms into one, so the lateness is 14 ms and then 3.3 ms
+             *        exactly and the row does not turn on where a frame falls in a block.
+             *      commits 40 ms behind their frames for 2 s, then on time, and a device that
+             *        drops 43 ms of audio: every later lateness is lower, as after a step, and no
+             *        stamp jumped (judging one drain as a whole restarted both, so the rule asks
+             *        for a stamp interval longer than any in the window as well)
+             *      a slow frame, then a 100 ms dropout a second later: the jump is its own drain's
+             *      a clock that stands until the restart, then a 200 ms frame: "late twice
+             *        running" ends with the restart, and one late commit after it is a gap */
+            {
+                enum { E_FWD, E_BACK, E_STICK, E_BUSY, E_NONE, E_TRUE, E_JIT, E_SLOW1, E_MULTI, E_QUEUE, E_XRUN, E_HXRUN, E_SKIP, E_STOPH, E_PAUSE, E_FWD2, E_HITCH, E_HITCH_ENGINE };
+                #define DOP_Q (4096.0 / RATE)                     /* an 85 ms device pull */
+                static const struct { int ev; double v; const char* what; int rst_lo, rst_hi; double add_lo, add_hi; uint32_t dev; double period, t0; int blocks; double dt; } EV[] = {
+                    { E_FWD,   0.100, "steps forward 100 ms",   1, 1, -0.010, 0.010, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_FWD,   0.140, "steps forward 140 ms",   1, 1, -0.010, 0.010, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_FWD,   0.020, "steps forward 20 ms",    0, 0,  0.010, 0.030, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_BACK,  0.020, "steps back 20 ms",       0, 0,  0.005, 0.030, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_BACK,  0.100, "steps back 100 ms",      0, 0,  0.085, 0.110, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_BACK,  0.140, "steps back 140 ms",      1, 1, -0.010, 0.010, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_STICK, 0.050, "stands for 50 ms",       0, 0,  0.030, 0.060, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_STICK, 0.300, "stands for 300 ms",      2, 2, -0.010, 0.010, 480u, 1.0 / 60.0, 0.25, 940 },
+                    /* THE WAIT. A 200 ms step forward restarts the playout; a second step lands on a
+                     * window that holds one lateness and no interval. On the next commit the rule is
+                     * still waiting, so the step is played through and the delay grows by it. One
+                     * commit on the window holds an interval, and the step is a second restart. */
+                    { E_FWD2,  0.100, "restarts, then steps forward 100 ms on the next frame", 1, 1, 0.080, 0.120, 480u, 1.0 / 60.0, 0.25, 940, 0.020 },
+                    { E_FWD2,  0.100, "restarts, then steps forward 100 ms two frames later", 2, 2, -0.010, 0.010, 480u, 1.0 / 60.0, 0.25, 940, 0.040 },
+                    { E_FWD2,  0.100, "restarts, then steps forward 100 ms 0.3 s later",     2, 2, -0.010, 0.010, 480u, 1.0 / 60.0, 0.25, 940, 0.300 },
+                    { E_HITCH, 0.100, "is true; a frame takes 100 ms to reach its commit", 0, 0, 0.060, 0.125, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_HITCH_ENGINE, 0.100, "is the engine's; a frame takes 100 ms to reach its commit", 0, 0, 0.060, 0.125, 480u, 1.0 / 60.0, 0.25, 940 },
+                    /* true clocks: only the restart count is checked (add_lo = add_hi = 0) */
+                    { E_HITCH, 0.140, "is true; a frame takes 140 ms behind 4096-frame pulls", 0, 0, 0.0, 0.0, 4096u, 1.0 / 60.0, 0.25, 940 },
+                    { E_NONE,  0.0,   "is true; the frame is 0.1% shorter than the pull",      0, 0, 0.0, 0.0, 4096u, DOP_Q * 0.999, 3.0 * DOP_Q + 0.0051, 1900 },
+                    { E_NONE,  0.0,   "is true; the frame is 0.1% longer than the pull",       0, 0, 0.0, 0.0, 4096u, DOP_Q * 1.001, 4.0 * DOP_Q - 0.0051, 1900 },
+                    { E_BUSY,  0.0125, "is true; commits 12.5 ms into the frame, then at once", 0, 0, 0.0, 0.0, 0u,   3.0 * N / RATE, 48.0 * N / RATE + 0.002, 940 },
+                    /* the same client with a stamp jump as well: at 2 s it skips a frame (a stamp
+                     * interval of two frames) and commits at once from then on. Early by 10.7 ms with
+                     * a jump: only the margin's interval floor says this is not a step. */
+                    { E_SKIP,  0.0125, "is true; commits 12.5 ms into the frame, then skips a frame and commits at once", 0, 0, 0.0, 0.0, 0u,   3.0 * N / RATE, 48.0 * N / RATE + 0.002, 940 },
+                    /* the start: the first drain behind a deep pull holds three frames, the oldest
+                     * first, so the window's first lateness is its LATEST (no wait: restarts at once).
+                     * The start time puts all three ahead of one pull boundary (256 ms); at 0.25 s the
+                     * first frame landed alone and the row passed with the wait removed. */
+                    { E_TRUE,  0.0,   "is true; 60 fps behind 2048-frame pulls, from the first frame", 0, 0, 0.0, 0.0, 2048u, 1.0 / 60.0, 0.2147, 940 },
+                    /* and a commit that trails its frame by a varying 0 to v, from the first frame: the
+                     * window's first lateness is as likely its latest as its earliest. Until
+                     * 2026-12-08 every client here made its first commit exactly on time, and the
+                     * wait could be deleted with the suite green. */
+                    { E_JIT,   0.002, "is true; 60 fps behind 480-frame pulls, commits 0 to 2 ms late from the first frame", 0, 0, 0.0, 0.0, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_JIT,   0.005, "is true; 60 fps behind 2048-frame pulls, commits 0 to 5 ms late from the first frame", 0, 0, 0.0, 0.0, 2048u, 1.0 / 60.0, 0.2147, 940 },
+                    { E_JIT,   0.004, "is true; 90 fps behind 4096-frame pulls, commits 0 to 4 ms late from the first frame", 0, 0, 0.0, 0.0, 4096u, 1.0 / 90.0, 0.26, 940 },
+                    /* a slow FIRST frame that lands alone in its pull: the window's one lateness is 16 ms,
+                     * the next pull's six frames run from 85 ms down to 2, and nothing in the window
+                     * says yet how far apart frames are */
+                    { E_SLOW1, 0.016, "is true; the first frame takes 16 ms and lands alone before a 4096-frame pull", 0, 0, 0.0, 0.0, 4096u, 1.0 / 60.0, 0.2395, 940 },
+                    /* and the next pull holds a skipped frame as well: a stamp interval of two frames
+                     * in the drain that teaches the first interval. The window's largest interval is
+                     * taken when the drain starts (none yet), not as each commit teaches one. */
+                    { E_SLOW1, 0.016, "is true; the first frame takes 16 ms and lands alone before a 4096-frame pull, and the fifth is skipped", 0, 0, 0.0, 0.0, 4096u, 1.0 / 60.0, 0.2395, 940, 3.5 / 60.0 },
+                    /* four commits a frame, all with the frame's time: their stamp intervals are 0, so
+                     * the first frame teaches no interval however many commits it makes */
+                    { E_MULTI, 0.030, "is true; 10 fps, four commits a frame, 0 to 30 ms late from the first frame", 0, 0, 0.0, 0.0, 0u, 0.1, 0.25, 940 },
+                    /* AN EARLY ARRIVAL IS NOT A STEPPED CLOCK. Two true clocks whose lateness falls for
+                     * good, as a forward step's does: a queue between the frame and the commit that
+                     * clears (commits 40 ms behind their frames for 2 s, then on time), and a device
+                     * that drops 43 ms of audio (the frame count falls behind the wall clock). The
+                     * stamps never jumped, the snapshots are as true as before, and the playout is
+                     * only further behind than it needs to be: no restart. A dropout as long as the
+                     * cap is the one that restarts ("earlier by the whole cap" asks for no jump). */
+                    { E_QUEUE, 0.040, "is true; commits 40 ms behind their frames for 2 s, then on time", 0, 0, 0.0, 0.0, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_QUEUE, 0.040, "is true; commits 40 ms behind their frames behind 2048-frame pulls, then on time", 0, 0, 0.0, 0.0, 2048u, 1.0 / 60.0, 0.25, 940 },
+                    /* a frame 1 ms longer than every one before it is not a jump: the 2 ms of slack */
+                    { E_QUEUE, 0.040, "is true; commits 40 ms behind their frames, then one frame is 1 ms long and they are on time", 0, 0, 0.0, 0.0, 480u, 1.0 / 60.0, 0.25, 940, 0.001 },
+                    { E_XRUN,  0.043, "is true; the device drops 43 ms of audio",  0, 0, 0.0, 0.0, 480u, 1.0 / 60.0, 0.25, 940 },
+                    { E_XRUN,  0.200, "is true; the device drops 200 ms of audio", 1, 1, 0.0, 0.0, 480u, 1.0 / 60.0, 0.25, 940 },
+                    /* the jump is this DRAIN's: a slow frame a second earlier (a stamp interval of 77
+                     * ms) must not leave the rule armed for a dropout that comes later */
+                    { E_HXRUN, 0.100, "is true; a frame takes 60 ms, and a second later the device drops 100 ms of audio", 0, 0, 0.0, 0.0, 480u, 1.0 / 60.0, 0.25, 940 },
+                    /* "late twice running" ends with the restart it causes. The clock stands until the
+                     * playout restarts (the harness reads the count), then runs on from where it
+                     * stood, and the next frame takes 200 ms to reach its commit: one late commit
+                     * past the cap on a new timeline is a gap, not a second restart. */
+                    { E_STOPH, 0.200, "stands until the playout restarts, runs on behind, and the next frame takes 200 ms", 1, 1, 0.0, 0.0, 480u, 1.0 / 60.0, 0.25, 940 },
+                    /* slower than the cap: every interval is a gap and none is learned, so the margin
+                     * never arms */
+                    /* (a frame every 9727 samples, one short of 38 blocks: the lateness climbs a
+                     * sample a commit and falls a whole block once in 51 s, which is where the old
+                     * margin, half of a short delay, fired) */
+                    { E_TRUE,  0.0,   "is true; 4.93 commits a second for 60 s, beating against the block", 0, 0, 0.0, 0.0, 0u,   9727.0 / RATE, 0.25, 11300 },
+                    /* a pause as long as the window empties it: the first lateness back stands alone,
+                     * as after a restart. Two phases of the resume against the pull (two more that never
+                     * failed on any rule were dropped). */
+                    { E_PAUSE, 4.0,   "is true; stops committing for 4 s, then resumes (phase 1)", 0, 0, 0.0, 0.0, 512u, 1.0 / 60.0, 0.2500, 1500 },
+                    { E_PAUSE, 4.0,   "is true; stops committing for 4 s, then resumes (phase 3)", 0, 0, 0.0, 0.0, 512u, 1.0 / 60.0, 0.2581, 1500 },
+                    /* behind a deep pull the delay holds the pull (61 ms here), and the step the rule
+                     * plays through is half of it: a restart there costs speed x 61 ms. Only the
+                     * restart count is read (add_lo = add_hi = 0). */
+                    /* (this one starts 3.3 ms later, so the stepped frame is the newest of its pull,
+                     * 2 ms late: early by 23 ms, past an interval and 2 ms and under half the delay) */
+                    { E_FWD,   0.025, "steps forward 25 ms behind 2048-frame pulls (under half the delay)", 0, 0, 0.0, 0.0, 2048u, 1.0 / 60.0, 0.2533, 940 },
+                    { E_FWD,   0.045, "steps forward 45 ms behind 2048-frame pulls",                        1, 1, 0.0, 0.0, 2048u, 1.0 / 60.0, 0.25, 940 },
+                    { E_FWD,   0.060, "steps forward 60 ms behind 2048-frame pulls",                        1, 1, 0.0, 0.0, 2048u, 1.0 / 60.0, 0.25, 940 },
+                    { E_FWD,   0.040, "steps forward 40 ms behind 4096-frame pulls (under half the delay)", 0, 0, 0.0, 0.0, 4096u, 1.0 / 60.0, 0.25, 940 },
+                };
+                double hitch_lag[2] = { 0, 0 };
+                for (size_t i = 0; i < sizeof EV / sizeof EV[0]; ++i) {
+                    RtCore* c = dop_core(SWD, 1, 1.f, &h);
+                    if (!c) { CHECK(0, "rt_create (Doppler client clock, under the cap)"); continue; }
+                    const int ev = EV[i].ev; const double v = EV[i].v, T0 = 2.0, T = EV[i].period;
+                    const int truth = EV[i].add_lo == 0.0 && EV[i].add_hi == 0.0;
+                    const double good = ev == E_STICK ? T0 + v : T0;
+                    uint32_t jl = 2463534242u;                           /* E_JIT's own LCG: the row must not move with the suite */
+                    #define DOP_JIT() (jl = jl * 1664525u + 1013904223u, v * (double)(jl >> 8) / 16777216.0)
+                    double next = EV[i].t0, made = next + (ev == E_BUSY || ev == E_SKIP || ev == E_JIT || ev == E_MULTI || ev == E_SLOW1 || ev == E_QUEUE ? v : 0.0), shift = 0.0, lag_a = 0, lag_z = 0, sq = 0;
+                    int hitch = ev >= E_HITCH || ev == E_HXRUN ? 1 : 0, nq = 0, finite = 1, wraps = 0; double a_prev = -1.0, u_prev = -1.0, rel = -1.0;
+                    const double HT = ev == E_HXRUN ? 1.0 : T0, HV = ev == E_HXRUN ? 0.060 : v;   /* the slow frame: when, and how slow */
+                    uint32_t st = 0; float prev = 0.f;
+                    for (int b = 0; b < EV[i].blocks; ++b) {             /* 5 s, or 10 */
+                        /* E_XRUN: from T0 the wall clock is v ahead of the frames rendered */
+                        const double wall = dop_wall(b, EV[i].dev) + ((ev == E_XRUN || ev == E_HXRUN) && (double)b * N / RATE >= T0 ? v : 0.0);
+                        while (made <= wall) {
+                            const double tf = next;
+                            rt_source_set_pos(c, h, (float)(1.0 + 0.5 * tf), 1.2f, 0.f);
+                            if (tf >= T0 && shift == 0.0) shift = ev == E_FWD ? v : ev == E_BACK ? -v : 0.0;
+                            if (ev == E_FWD2) shift = tf >= T0 + EV[i].dt ? 0.2 + v : tf >= T0 ? 0.2 : 0.0;
+                            double t = tf + shift;
+                            if (ev == E_STICK && tf >= T0 && tf < T0 + v) t = T0;
+                            if (ev == E_STOPH && tf >= T0) t = rel < 0.0 ? T0 : T0 + T + (tf - rel);
+                            if (ev == E_HITCH_ENGINE) dop_commit(c, made);      /* the engine stamps when the commit is made */
+                            else for (int rep = ev == E_MULTI ? 4 : 1; rep > 0; --rep)
+                                rt_commit_client(c, ((uint64_t)1 << 62) + (uint64_t)(int64_t)llround(t * 1e9), 7u);
+                            /* the premise of the two beat rows: the lateness did fall, or rise, by most of a pull */
+                            if (ev == E_NONE && a_prev >= 0.0 && fabs((wall - tf) - u_prev) > 0.9 * DOP_Q) ++wraps;
+                            a_prev = wall; u_prev = wall - tf;
+                            next += T;
+                            if (ev == E_PAUSE && tf < T0 && next >= T0) next += v;       /* the client stops committing; its clock runs on */
+                            if (ev == E_SKIP && tf < T0 && next >= T0) next += T;        /* one frame is never drawn */
+                            if (ev == E_SLOW1 && EV[i].dt > 0.0 && tf < EV[i].t0 + EV[i].dt && next >= EV[i].t0 + EV[i].dt) next += T;
+                            if (ev == E_QUEUE && tf < T0 && next >= T0) next += EV[i].dt;   /* 0 in the plain rows */
+                            made = next + ((ev == E_BUSY || ev == E_SKIP || ev == E_QUEUE) && next < T0 ? v : ev == E_JIT || ev == E_MULTI ? DOP_JIT() : 0.0);
+                            if (hitch == 1 && next >= HT) { made = next + HV; hitch = 2; }
+                            else if (hitch == 2) { next += HV - T; made = next; hitch = 0; }
+                        }
+                        rt_render(c, bus, N, &ts);
+                        if (ev == E_STOPH && rel < 0.0 && rt_doppler_restarts(c) > 0u) { rel = next; made = next + HV; hitch = 2; }
+                        const float d = rt_doppler_delay(c, h);
+                        const double lag = rt_doppler_playout_lag(c, &st);
+                        if (!isfinite(d) || !isfinite(lag)) finite = 0;
+                        if (b == 365) lag_a = lag;                       /* 1.95 s: before */
+                        const double sec = (double)(b + 1) * N / RATE;
+                        if (sec >= good + 1.0 && sec < good + 1.5) { const double ce = dop_cents(d, prev, 0.5); sq += ce * ce; ++nq; lag_z = lag; }
+                        prev = d;
+                    }
+                    const double rms = sqrt(sq / (nq ? nq : 1));
+                    const int rst = (int)rt_doppler_restarts(c);
+                    printf("doppler client clock, %s: playout %.1f ms before, %.1f ms a second after; %d restart%s; pitch %.3f cents rms there\n",
+                           EV[i].what, lag_a / RATE * 1e3, lag_z / RATE * 1e3, rst, rst == 1 ? "" : "s", rms);
+                    CHECK(finite, "Doppler client clock, under the cap: the delay and the playout stay finite");
+                    if (rst < EV[i].rst_lo || rst > EV[i].rst_hi) { ++fails; printf("FAIL: Doppler client clock %s: %d restarts, expected %d to %d\n", EV[i].what, rst, EV[i].rst_lo, EV[i].rst_hi); }
+                    if (ev == E_NONE) CHECK(wraps >= 1, "Doppler client clock: the frame beat against the pull and the lateness wrapped (the check has its premise)");
+                    if (truth) { rt_destroy(c); continue; }
+                    CHECK(lag_a > 0.017 * RATE && lag_a < 0.045 * RATE, "Doppler client clock, under the cap: the steady delay before the event (the check has its premise)");
+                    if (lag_z < lag_a + EV[i].add_lo * RATE || lag_z > lag_a + EV[i].add_hi * RATE) {
+                        ++fails; printf("FAIL: Doppler client clock %s: the playout a second after is %.1f ms from where it was, expected %.0f to %.0f\n",
+                                        EV[i].what, (lag_z - lag_a) / RATE * 1e3, EV[i].add_lo * 1e3, EV[i].add_hi * 1e3);
+                    }
+                    CHECK(rms < DOP_SNAP_RMS_CENTS, "Doppler client clock, under the cap: on pitch a second after");
+                    if (ev >= E_HITCH) hitch_lag[ev - E_HITCH] = lag_z;
+                    rt_destroy(c);
+                }
+                CHECK(hitch_lag[0] > 0 && hitch_lag[0] < hitch_lag[1] + 0.005 * RATE,
+                      "Doppler client clock: a slow frame is counted once (the delay it leaves is the engine's stamps' delay, within 5 ms)");
+                #undef DOP_Q
+                #undef DOP_JIT
+            }
+
+            remove(SWD);
+        } else CHECK(0, "write 1k sine wav (Doppler snapshots)");
+    }
+
     /* engine-wide speed of sound (rt_set_speed_of_sound): every propagation delay derives from c.
      * The 3.43 m Doppler-delayed impulse that arrives at ~480 samples in air (343 m/s) arrives at
      * ~111 in water (1480 m/s) and ~960 at half air speed (slow-motion). */
@@ -2471,6 +3241,34 @@ int main(void) {
                   "direct: the indirect field sums into the direct field");
             rt_destroy(c3);
         }
+    }
+
+    /* An occlusion publish made straight after rt_source_create, before the audio thread has
+     * drained the create. CMD_SRC_CREATE used to clear the publish slot, so the level was lost
+     * until the caller changed it again, and every test that published before its first render
+     * (the zero-band one below among them) ran with no occlusion at all. Two cores, same source,
+     * one publishes 0.1: the levels must differ by about 20 dB. */
+    {
+        double en[2] = { 0, 0 };
+        for (int k = 0; k < 2; ++k) {
+            RtCore* co = rt_create(8, 4, RATE, CH);
+            CHECK(co != NULL, "rt_create (occlusion before the first block)");
+            if (!co) continue;
+            rt_set_limiter(co, 0);
+            uint32_t so = rt_load_sound(co, WAV, err, sizeof err);
+            uint32_t vo = rt_source_create(co);
+            if (k == 1) rt_set_occlusion(co, vo, 0.1f);      /* no render between create and publish */
+            rt_source_play(co, vo, so, true);
+            set_pos_spk(co, vo, 3);
+            rt_commit(co);
+            bwa_timestamp to = { 0, 0 };
+            for (int b = 0; b < 8; ++b) rt_render(co, bus, N, &to);
+            en[k] = total_energy();
+            rt_destroy(co);
+        }
+        /* total_energy sums magnitudes, so a level of 0.1 reads as a ratio of 0.1 */
+        CHECK(en[0] > 0.0 && en[1] > 0.05 * en[0] && en[1] < 0.2 * en[0],
+              "occlusion published before the create is drained still applies (-20 dB)");
     }
 
     /* occlusion EQ at band gain EXACTLY 0: legal at the ABI ([0,1]), and the EQ_SLEW glide reaches
@@ -3793,7 +4591,7 @@ int main(void) {
            "tracked-room-EQ, static-room-EQ bypass (tracker + prediction), decorrelation, parametric-bed, pose-pred, near-spread, hole-spread, source-size, "
            "loudness-comp, proximity, manual-directivity, multi-listener, pitch, bed-rotation+orientation, "
            "max-rE+split, extent, asset-meta+attenuation, ISM early-reflections+ground+polarity, "
-           "air+Doppler, speed-of-sound, reverb-send, dual-band, direct-binaural, direct-channel-route+binaural, onset-envelope+opt-out, "
+           "air+Doppler, Doppler-snapshots, Doppler-client-clock, speed-of-sound, reverb-send, dual-band, direct-binaural, direct-channel-route+binaural, onset-envelope+opt-out, "
            "imported-bed-decoder+two-band+mixed-order verified)\n");
     return 0;
 }

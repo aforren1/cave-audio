@@ -41,6 +41,7 @@
 #include "BwaRoom.h"
 #include "BwaStatics.h"
 #include "BwaTypes.h"
+#include <limits>
 #include "BwaEngine.generated.h"
 
 class ABwaEngine;
@@ -220,6 +221,18 @@ public:
 	/** A LINEAR peak amplitude in (0..1]. 0.891251 = -1 dBFS. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Output", meta = (ClampMin = "0.001", ClampMax = "1", EditCondition = "bLimiter"))
 	float LimiterCeiling = 0.891251f;
+
+	// ---- Doppler (live: read at every frame's commit) ---------------------------------------------
+
+	/** Off (the default): each frame's commit carries no time (bwa_commit) and the native engine
+	 *  times it itself. That clock cannot step, stand still or run at a scale. On: the commit
+	 *  carries the world's real time, UWorld::GetRealTimeSeconds (bwa_commit_stamped), so a Doppler
+	 *  source's pitch does not follow how long the tick took. Worth it for an offline render on
+	 *  the manual sink, or when the tick time varies by milliseconds and the device pulls are
+	 *  shallow. Not under a fixed time step, where no world clock is real time. A
+	 *  FBwaCluster::FrameTimeProvider stamps with its own clock whatever this says. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Doppler")
+	bool bStampFrameTime = false;
 
 	// ---- Panning (all live: edit in PIE, or set and call ApplyLiveSettings) ----------------------
 
@@ -494,6 +507,10 @@ public:
 	int32 GetStaticRebuilds() const { return StaticRebuilds; }
 	/** How many times the late-bound listener search has run. */
 	int32 GetListenerSearches() const { return ListenerSearches; }
+	/** The frame time the last commit carried, in seconds, or NaN when it carried none: the
+	 *  default (bStampFrameTime off and no FBwaCluster::FrameTimeProvider), before the first
+	 *  commit, or a provider that returned NaN. A diagnostic. */
+	double GetLastFrameTime() const { return LastFrameTime; }
 	/** The component the fed listener is bound to right now, or null (the player camera, or none). */
 	USceneComponent* GetBoundListener() const { return BoundListener.Get(); }
 	/** Follow this component as the listener, ahead of every other source. Null clears it. */
@@ -661,6 +678,8 @@ private:
 	TWeakObjectPtr<USceneComponent> ListenerOverride;
 	TWeakObjectPtr<USceneComponent> BoundListener;
 	int32 ListenerSearches = 0;
+	double FrameTimeSeconds() const;
+	double LastFrameTime = std::numeric_limits<double>::quiet_NaN();
 	double ListenerSearchNext = 0.0, ListenerSearchSince = -1.0;
 	bool bListenerSearchWarned = false;
 	bool bListenerOutside = false, bSpeakerBoxValid = false, bListenerArmed = false, bListenerSeen = false;

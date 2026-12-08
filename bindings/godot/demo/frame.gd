@@ -15,6 +15,14 @@ var _fail := 0
 var _frames := 0
 var _finished_at := -1  # frame the `finished` signal landed on, -1 = never
 
+# The frame-time check's state. This node runs BEFORE the engine in a frame, so what it reads at
+# frame k is the time frame k-1's commit carried.
+var _ft_prev := NAN        # the reading at the previous frame
+var _ft_step := 0.0        # the real step the previous frame should have added: delta / its scale
+var _ft_mark := NAN        # the built-in clock at the start of a real-time window
+var _ft_mark_usec := 0
+var _ft_builtin := NAN     # the last reading before a provider took over
+
 
 func _check(cond: bool, msg: String) -> void:
 	if not cond:
@@ -38,6 +46,8 @@ func _ready() -> void:
 
 	_test_seam()
 	_test_readbacks()
+	_check(not engine.stamp_frame_time, "stamp_frame_time should default to off")
+	_check(not engine.frame_time_provider.is_valid(), "frame_time_provider should default to empty")
 
 	emitter.finished.connect(func() -> void: _finished_at = _frames)
 	emitter.play_clip(Tone.write_ping("ping", 440.0, 0.30))
@@ -92,8 +102,92 @@ func _test_readbacks() -> void:
 		"speaker array sized %d, expected the channel count %d" % [engine.get_speakers().size(), n])
 
 
+# The time each frame's commit carries (BwaEngine.get_last_frame_time). Four things are pinned:
+# by DEFAULT there is none (the frame time is opt-in); with stamp_frame_time on, the built-in
+# clock adds exactly delta / time_scale per frame, including the frame in which a script changes
+# the scale; over a window it tracks REAL time at any scale, 0 included (checked against the tick
+# counter, so "forgot to divide" reads as half speed); and frame_time_provider replaces it, turns
+# it off with NAN, gives it back, and is an opt-in by itself while the switch is off.
+# NOT covered: WHICH commit was made. get_last_frame_time is BwaEngine's own record of the time
+# it computed, so an engine node that made the other bwa_commit would pass all of this. Nothing
+# public tells the two commits apart without rendered audio (only a Doppler source's pitch hears
+# the time), and no call was added for a test's sake. The call site is one branch in
+# BwaEngine::_process (bwa_engine_node.cpp).
+func _test_frame_time(delta: float) -> void:
+	var ft := engine.get_last_frame_time()
+	var scale := Engine.time_scale   # nothing has changed it yet this frame: the scale `delta` was made with
+	if _frames == 3:
+		# Two commits have run with nothing set. This node runs before the engine, so turning
+		# the switch on here makes frame 3's commit the first to carry a time.
+		_check(is_nan(ft), "by default a commit should carry no time (%f)" % ft)
+		engine.stamp_frame_time = true
+	if (_frames >= 4 and _frames <= 70) or (_frames >= 81 and _frames <= 90):
+		if _frames != 4 and _frames != 81:
+			_check(is_finite(ft), "frame %d: the commit carried no time (%f)" % [_frames, ft])
+			if _ft_step > 0.0:
+				_check(absf((ft - _ft_prev) - _ft_step) < 1e-9,
+					"frame %d: the frame clock moved %.6f s, the frame before was %.6f s of real time"
+						% [_frames, ft - _ft_prev, _ft_step])
+		_ft_prev = ft
+		# 0 = a frame at scale 0: its delta says nothing, so there is no exact step to hold it to
+		_ft_step = delta / scale if scale > 0.0 else 0.0
+
+	match _frames:
+		5, 26, 48:
+			_ft_mark = ft
+			_ft_mark_usec = Time.get_ticks_usec()
+		25, 46, 68:
+			# 20 frames at scale 1, then at 0.5, then at 0: each must read as the same real time
+			# the tick counter saw. The bounds are wide (a headless frame is short and the two
+			# readings sit at different places in it); half speed and a stopped clock are not close.
+			var clock := ft - _ft_mark
+			var real := float(Time.get_ticks_usec() - _ft_mark_usec) * 1e-6
+			_check(clock > 0.7 * real - 0.004 and clock < 1.4 * real + 0.004,
+				"frame %d: 20 frames at time_scale %.1f advanced the frame clock %.4f s in %.4f s of real time"
+					% [_frames, scale, clock, real])
+			# Changed HERE, ahead of the engine in this same frame: this frame's delta was still
+			# made with the old scale, and the exact-step check above holds the engine to that.
+			Engine.time_scale = 0.5 if _frames == 25 else (0.0 if _frames == 46 else 1.0)
+		72:
+			_ft_builtin = ft
+			engine.frame_time_provider = func() -> float: return 1234.5
+		74:
+			_check(ft == 1234.5, "a frame_time_provider's time did not reach the commit (%f)" % ft)
+			engine.frame_time_provider = func() -> float: return NAN
+		76:
+			_check(is_nan(ft), "a provider returning NAN should turn the frame time off (%f)" % ft)
+			engine.frame_time_provider = func() -> String: return "soon"   # warns once, by design
+		78:
+			_check(is_nan(ft), "a provider returning a non-number should read as no time (%f)" % ft)
+			engine.frame_time_provider = Callable()
+		80:
+			_check(is_finite(ft) and ft > _ft_builtin,
+				"an empty provider should give the built-in clock back, still running (%f after %f)"
+					% [ft, _ft_builtin])
+		83:
+			# The other order: changed AFTER the engine ran this frame (deferred calls flush after
+			# every _process), so the next delta is already made with the new scale while the
+			# engine last saw the old one. Only the tick counter can tell it which; the exact-step
+			# check at frame 85 is what holds it to the right answer.
+			Engine.set_deferred("time_scale", 0.25)
+		87:
+			Engine.time_scale = 1.0
+		91:
+			engine.stamp_frame_time = false
+		93:
+			_check(is_nan(ft), "stamp_frame_time off again should commit with no time (%f)" % ft)
+			engine.frame_time_provider = func() -> float: return 77.25
+		95:
+			_check(ft == 77.25,
+				"a frame_time_provider should be an opt-in by itself, switch off (%f)" % ft)
+			engine.frame_time_provider = Callable()
+		97:
+			_check(is_nan(ft), "provider cleared and the switch off: no time again (%f)" % ft)
+
+
 func _process(delta: float) -> void:
 	_frames += 1
+	_test_frame_time(delta)
 
 	# Orbit the emitter around the listener so the push path is doing real work.
 	var t := float(_frames) * delta

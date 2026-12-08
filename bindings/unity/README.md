@@ -249,8 +249,15 @@ The manual steps, which are what the item does:
    presets (`BwaSourceKind`: Default, Prop, Voice, Ambience, Ui). `loadAsync` decodes the clip on
    the engine's loader thread, for content that appears mid-session.
 3. `Engine` runs the **centralized per-frame push** in `LateUpdate`: all emitters, then the
-   listener, then one `bwa_commit`. The audio thread therefore never sees a half-moved frame, which
+   listener, then one commit. The audio thread therefore never sees a half-moved frame, which
    is what makes the moving-observer case correct. Do not push from individual emitters.
+   By default the commit carries no time (`bwa_commit`). Turn **Stamp Frame Time** on
+   (`stampFrameTime`) and it carries `Time.unscaledTimeAsDouble` (`bwa_commit_stamped`), so a
+   Doppler source's pitch does not follow where in the frame `LateUpdate` ran. To use another
+   clock, set the static `Engine.FrameTimeProvider`. Setting it is an opt-in by itself, whatever
+   the switch says. Return `double.NaN` from it to commit with no time. The clock must be real,
+   unscaled time. When the frame time is worth it and when to leave it off:
+   [docs/integration.md](../../docs/integration.md#the-frame-time).
 
 Components added from a script can be configured in the same frame: `AddComponent<Emitter>()`,
 then set `clip` and the rest, and the first play happens at `Start` with those values. See

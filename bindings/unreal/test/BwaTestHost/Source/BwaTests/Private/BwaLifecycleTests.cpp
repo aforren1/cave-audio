@@ -7,6 +7,7 @@
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
 #include "GameFramework/WorldSettings.h"
+#include <limits>
 #include "Camera/PlayerCameraManager.h"
 
 using namespace BwaTest;
@@ -586,5 +587,72 @@ bool FBwaMinimalOrbitTest::RunTest(const FString&)
 	TestTrue(TEXT("the lap ends"), W.RunUntil([&]() { return Orbit->IsDone(); }, 60));
 	TestTrue(TEXT("and the voice ends once the ring drains"), W.RunUntil([&]() { return Finished > 0; }, 400, 12));
 	TestEqual(TEXT("once"), Finished, 1);
+	return true;
+}
+
+// The frame time is OPT-IN: with nothing set, a commit carries none. A provider is an opt-in by
+// itself, whatever the switch says.
+// NOT covered, here or in the next test: WHICH commit was made. GetLastFrameTime is ABwaEngine's
+// own record of the time it computed, so an engine that made the other bwa_commit would pass all
+// of this. Nothing public tells the two commits apart without rendered audio (only a Doppler
+// source's pitch hears the time), and no call was added for a test's sake. The call site is one
+// branch in ABwaEngine's pump (BwaEngine.cpp).
+BWA_TEST(FBwaFrameTimeDefault, "Frame.CommitCarriesNoTimeByDefault")
+bool FBwaFrameTimeDefault::RunTest(const FString&)
+{
+	FWorld W;
+	ABwaEngine* E = W.SpawnEngine();
+	TestFalse(TEXT("the switch defaults to off"), E->bStampFrameTime);
+	TestTrue(TEXT("no provider by default"), !FBwaCluster::FrameTimeProvider);
+	W.Run(3);
+	TestTrue(TEXT("by default a commit carries no time"), FMath::IsNaN(E->GetLastFrameTime()));
+
+	FBwaCluster::FrameTimeProvider = [](UWorld*) { return 77.25; };
+	W.Run(1);
+	TestTrue(TEXT("a provider is an opt-in by itself, switch off"), E->GetLastFrameTime() == 77.25);
+	FBwaCluster::FrameTimeProvider = nullptr;
+	W.Run(1);
+	TestTrue(TEXT("provider cleared and the switch off: no time again"), FMath::IsNaN(E->GetLastFrameTime()));
+	return true;
+}
+
+// The time each frame's commit carries once bStampFrameTime is on (bwa_commit_stamped): the
+// world's REAL time, which this harness advances by FrameDt per Tick whatever the dilation, so it
+// is checked exactly.
+BWA_TEST(FBwaFrameTime, "Frame.CommitCarriesTheFrameTime")
+bool FBwaFrameTime::RunTest(const FString&)
+{
+	FWorld W;
+	ABwaEngine* E = W.SpawnEngine();
+	TestTrue(TEXT("no commit yet, no time"), FMath::IsNaN(E->GetLastFrameTime()));
+	E->bStampFrameTime = true;      // read at every commit, so it takes on the next frame
+	W.Run(2);
+	const double T0 = E->GetLastFrameTime();
+	TestTrue(TEXT("a commit carries the world's real time"), T0 == W.World->GetRealTimeSeconds());
+
+	// Half speed: the game clock slows, the frame time must not.
+	W.World->GetWorldSettings()->SetTimeDilation(0.5f);
+	const double Game0 = W.World->GetTimeSeconds();
+	W.Run(6);
+	const double Real = E->GetLastFrameTime() - T0, Game = W.World->GetTimeSeconds() - Game0;
+	TestTrue(TEXT("the harness really dilated the game clock"), FMath::IsNearlyEqual(Game, 3.0 * FrameDt, 1e-4));
+	TestTrue(TEXT("six frames are six frame steps of real time under a dilation of 0.5"), FMath::IsNearlyEqual(Real, 6.0 * FrameDt, 1e-4));
+	W.World->GetWorldSettings()->SetTimeDilation(1.f);
+
+	// The override: a clock of the project's, then off, then back to the built-in clock.
+	int32 Asked = 0;
+	FBwaCluster::FrameTimeProvider = [&](UWorld*) { ++Asked; return 1234.5; };
+	W.Run(2);
+	TestTrue(TEXT("the provider's time reaches the commit"), E->GetLastFrameTime() == 1234.5);
+	TestEqual(TEXT("asked once per frame"), Asked, 2);
+	FBwaCluster::FrameTimeProvider = [](UWorld*) { return std::numeric_limits<double>::quiet_NaN(); };
+	W.Run(1);
+	TestTrue(TEXT("NaN turns the frame time off"), FMath::IsNaN(E->GetLastFrameTime()));
+	FBwaCluster::FrameTimeProvider = nullptr;
+	W.Run(1);
+	TestTrue(TEXT("and the built-in clock comes back"), E->GetLastFrameTime() == W.World->GetRealTimeSeconds());
+	E->bStampFrameTime = false;
+	W.Run(1);
+	TestTrue(TEXT("the switch off again: no time"), FMath::IsNaN(E->GetLastFrameTime()));
 	return true;
 }

@@ -15,6 +15,8 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "denorm.h"         /* BWA_DENORM_FLOOR, bwa_snap (vec_snap below) */
+
 #if defined(_M_X64) || defined(_M_AMD64) || defined(__SSE__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
   #include <xmmintrin.h>
   #define BWA_VEC_SSE 1
@@ -360,6 +362,29 @@ static inline float vec_scale_clamp(float* x, const float* g, uint32_t n, float 
         if (a > m) m = a;
     }
     return m;
+}
+
+/* x[j] = 0 where |x[j]| < BWA_DENORM_FLOOR, in place: the whole-row form of bwa_snap (denorm.h has
+ * the why). A NaN is kept. This is what stops a filter tail that crossed the floor INSIDE a block
+ * from reaching the stages downstream of it as subnormals. */
+static inline void vec_snap(float* x, uint32_t n) {
+    uint32_t j = 0;
+#if defined(BWA_DENORM_NO_SOFT)
+    j = n;                                 /* the guard compiled out (denorm.h): leave the row alone */
+#elif defined(BWA_VEC_SSE)
+    const __m128 sign = _mm_set1_ps(-0.f), fl = _mm_set1_ps(BWA_DENORM_FLOOR);
+    for (; j + 4 <= n; j += 4) {
+        const __m128 v = _mm_loadu_ps(x + j);
+        _mm_storeu_ps(x + j, _mm_andnot_ps(_mm_cmplt_ps(_mm_andnot_ps(sign, v), fl), v));
+    }
+#elif defined(BWA_VEC_NEON)
+    const float32x4_t fl = vdupq_n_f32(BWA_DENORM_FLOOR);
+    for (; j + 4 <= n; j += 4) {
+        const float32x4_t v = vld1q_f32(x + j);
+        vst1q_f32(x + j, vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(v), vcltq_f32(vabsq_f32(v), fl))));
+    }
+#endif
+    for (; j < n; ++j) x[j] = bwa_snap(x[j]);
 }
 
 #endif /* BWA_DSP_VEC_H */

@@ -239,19 +239,38 @@ export class Engine {
   /**
    * One coherent frame: every commit-gated write inside lands together, at the exit.
    * @param {Function} body
+   * @param {number} [time] the frame's time in seconds (see `commit`). Every commit made inside
+   *   the frame carries it; with nested frames the outermost one's time is used.
    */
-  frame(body) {
+  frame(body, time) {
+    if (this._frameDepth === 0) this._frameTime = time;
     this._frameDepth++;
     try {
       return body();
     } finally {
       this._frameDepth--;
-      if (this._frameDepth === 0 && this._dirty && this._autocommit) this.commit();
+      if (this._frameDepth === 0) {
+        try {
+          if (this._dirty && this._autocommit) this.commit();
+        } finally {
+          this._frameTime = undefined;
+        }
+      }
     }
   }
 
-  commit() {
-    this.raw.commit(this.ptr);
+  /**
+   * `bwa_commit`, or with a time `bwa_commit_stamped`: the same commit, taking effect now, plus the
+   * time of the frame these positions belong to. It schedules nothing. Only the Doppler target
+   * reads it. Seconds on any real, unscaled clock of yours; pass it on every commit or on none.
+   * A time that is not a number is no time. With no time given, a commit inside a timed `frame`
+   * takes the frame's.
+   * @param {number} [time]
+   */
+  commit(time) {
+    if (time === undefined || time === null) time = this._frameTime;
+    if (typeof time === "number") this.raw.commit_stamped(this.ptr, time);
+    else this.raw.commit(this.ptr);
     this._dirty = false;
   }
 

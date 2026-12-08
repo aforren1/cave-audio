@@ -98,6 +98,74 @@ e.listener.setExtra(single([1 1.5 1; -1 1.5 -1]));
 tcheck('extra listeners auto-commit', ~e.pending);
 e.listener.setExtra([]);
 tcheck('clearing extra listeners auto-commits', ~e.pending);
+
+% ---- a commit with a time (bwa_commit_stamped) --------------------------------------------------
+% The time schedules nothing: whatever it says, the write lands at the next block. Which C call
+% ran cannot be read off a render here (only the Doppler target hears the time, and the C suite
+% measures that). lastStamp_ is the class's own record, a flag. The one thing that tells the two
+% gateways apart from outside is that only commit_stamped rejects a time that is not a scalar,
+% so that is the pin: a commit(t) that dropped its time and made the plain call would not throw.
+e.autocommit = false;
+s.setPos(2, 1.5, 0);
+e.commit(3600);                 % an hour ahead
+tcheck('a commit with a time is not pending', ~e.pending);
+tcheck('a commit with a time records its time', isequal(e.lastStamp_, 3600));
+threw = false; id = '';
+try
+    e.commit([1 2]);
+catch err
+    threw = true; id = err.identifier;
+end
+tcheck('a commit with a time is the commit_stamped call (it rejects a time that is not a scalar)', ...
+       threw && strcmp(id, 'bwa:usage'), id);
+ahead = settle(e, s, BLK);
+tcheck('a commit with a time an hour ahead lands now', sum(ahead(posx)) > sum(ahead(negx)));
+s.setPos(-2, 1.5, 0);
+e.commit(NaN);
+nanned = settle(e, s, BLK);
+tcheck('a commit with a time that is not finite still lands', sum(nanned(negx)) > sum(nanned(posx)));
+e.commit();
+tcheck('a commit with no time is the plain call', isempty(e.lastStamp_));
+
+e.autocommit = true;
+e.beginFrame(12.5);
+s.setPos(2, 1.5, 0);
+e.endFrame();
+tcheck('a timed frame block commits with its time', isequal(e.lastStamp_, 12.5) && ~e.pending);
+framed = settle(e, s, BLK);
+tcheck('a timed frame block lands its write', sum(framed(posx)) > sum(framed(negx)));
+s.setPos(-2, 1.5, 0);           % autocommitted, outside any block
+tcheck('the block''s time does not outlive the block', isempty(e.lastStamp_));
+e.beginFrame();
+s.setPos(2, 1.5, 0);
+e.endFrame();
+tcheck('an untimed frame block is a plain commit', isempty(e.lastStamp_));
+e.beginFrame(1.0);
+e.beginFrame(2.0);
+s.setPos(2, 1.5, 0);
+e.endFrame();
+e.endFrame();
+tcheck('nested frame blocks use the outermost time', isequal(e.lastStamp_, 1.0));
+timedFrameHelper(e, s, 44.0);
+tcheck('the cleanup-object frame takes a time', isequal(e.lastStamp_, 44.0) && ~e.pending);
+
+% the raw layer: one more argument than 'commit', and a double all the way down
+bwa_mex('source_set_pos', e.handle(), s.handle, 2, 1.5, 0);
+bwa_mex('commit_stamped', e.handle(), 100000.25);
+rawed = settle(e, s, BLK);
+tcheck('a raw stamped commit lands', sum(rawed(posx)) > sum(rawed(negx)));
+threw = false;
+try
+    bwa_mex('commit_stamped', e.handle());
+catch
+    threw = true;
+end
+tcheck('the raw stamped commit needs its time', threw);
+end
+
+function timedFrameHelper(e, s, t)
+c = e.frame(t); %#ok<NASGU>
+s.setPos(-2, 1.5, 0);
 end
 
 function frameHelper(e, s)

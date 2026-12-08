@@ -139,6 +139,9 @@ typedef struct {
         struct { float px, py, pz, qx, qy, qz, qw; }   lis;
         struct { uint8_t on; }                         refl;
         struct { uint8_t on; }                         dop;   /* per-voice Doppler enable */
+        struct { uint64_t stamp_ns; uint8_t clock; }   commit;/* when the client made this commit (rt_commit_stamped),
+                                                               * and which clock read it (RT_CLOCK_*);
+                                                               * 0 = no clock, the draining block stamps it */
         struct { uint8_t on; }                         air;   /* per-voice air absorption enable */
         struct { float amount, height; }               spread;/* per-voice source angular width 0..1; height
                                                                 * < 0 = isotropic, else the vertical extent
@@ -321,6 +324,24 @@ void    rt_group_stop(RtCore* c, uint32_t group);
 void    rt_stop_all(RtCore* c);
 uint32_t rt_active_voices(RtCore* c);                     /* control thread: last block's active voice count */
 uint64_t rt_stream_starves(RtCore* c);                    /* streamed voices that ran dry without ending */
+/* TESTS ONLY, not ABI. rt_render sets x86's flush-to-zero mode every block; `on = 0` makes it CLEAR
+ * the mode instead, so an x86 box runs the software denormal guard (dsp/denorm.h) the way wasm does.
+ * rt_denorm_state_count counts the voice filter states that are nonzero and below the guard's floor
+ * (control thread, between renders): 0 after any block is what the guard promises. */
+void     rt_set_hw_denormal_flush(RtCore* c, int on);
+/* PROBES AND TESTS ONLY, not ABI. rt_set_doppler_snapshots(c, 0) puts the Doppler target back on
+ * the committed staircase (the behavior before 2026-12-07): the A side of test_doppler_fft's
+ * comparison. Default 1. rt_doppler_playout_lag returns how far the Doppler playout runs behind the
+ * freshest commit timing, in frames, and how many times it ran out of snapshots (control thread,
+ * between renders). rt_doppler_restarts counts the times a CLIENT clock's own stamps restarted the
+ * playout (rt_commit_client: a step, a stop; a change of clock is not counted), as of the last
+ * rendered block. rt_doppler_delay reads a voice's smoothed read delay in samples (control
+ * thread, between renders; -1 for a stale handle). */
+void     rt_set_doppler_snapshots(RtCore* c, int on);
+double   rt_doppler_playout_lag(RtCore* c, uint32_t* starves);
+uint32_t rt_doppler_restarts(RtCore* c);
+float    rt_doppler_delay(RtCore* c, uint32_t h);
+uint32_t rt_denorm_state_count(const RtCore* c);
 void    rt_set_limiter(RtCore* c, int on);           /* output protection limiter (final stage; default ON); live */
 void    rt_set_limiter_ceiling(RtCore* c, float ceiling_linear);   /* limit/clamp ceiling, linear (default -1 dBFS); live */
 
@@ -515,6 +536,27 @@ bool rt_play_oneshot   (RtCore* c, uint32_t sound, float x, float y, float z, fl
                                                       * voice pool, or full command ring) */
 void rt_set_listener   (RtCore* c, const float p[3], const float q[4]);
 void rt_commit         (RtCore* c);                   /* enqueue CMD_COMMIT + drain events */
+/* The same commit, stamped with WHEN the client made it: nanoseconds on any monotonic clock that
+ * all of one core's stamps share, never 0. The Doppler target interpolates the committed positions
+ * against these stamps (rt.c, BWA_DOP_KNOTS), so it follows the client's own frame timing instead
+ * of the block boundaries the commits happen to drain at. rt_commit is rt_commit_stamped(c, 0): no
+ * clock, each commit takes the block that drains it, which is exact and deterministic for a caller
+ * who pumps the blocks himself (the manual sink, the tests). The engine stamps with
+ * os_monotonic_ns once a device or thread paces the render. */
+void rt_commit_stamped      (RtCore* c, uint64_t stamp_ns);
+/* The same again, stamped by the CLIENT's clock (bwa_commit_stamped): `stamp_ns` is the client's frame
+ * time, never 0, and `epoch` names the clock it was read on. Stamps compare only inside one epoch;
+ * a commit whose epoch differs from the last one's (the engine's own stamps and no stamp count as
+ * epochs too) restarts the Doppler playout clock, which renders as a gap. The engine bumps `epoch`
+ * when it re-bases the client's time. A client clock can also STEP inside one epoch (reset, sleep,
+ * a wrong time source), which the engine's own monotonic clock cannot. A stamp that only a
+ * stepped clock produces restarts the playout the same way: one earlier than everything the last
+ * 4 s hold by half the playout delay or an interval, whichever is more (in a drain where a
+ * stamp interval is longer than any the window holds), one earlier than the last stamp with no
+ * room left
+ * under the playout cap, or the second in a row that is late past the cap (rt.c dopc_commit has
+ * the rules, what each costs, and what a true clock must never trip). */
+void rt_commit_client  (RtCore* c, uint64_t stamp_ns, uint32_t epoch);
 
 /* ---- audio thread: drain the command ring, then mix one block into `bus` ---- */
 void rt_render(RtCore* c, float* bus, uint32_t nframes, const bwa_timestamp* ts);

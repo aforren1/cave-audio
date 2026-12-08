@@ -56,12 +56,42 @@ namespace BwAudio
         /// throws is logged once and read as null. Cleared on every entry into Play mode.</para></summary>
         public static Func<Transform> ListenerProvider;
 
+        /// <summary>A process-wide source for the FRAME TIME the Engine hands the native engine with
+        /// each frame's commit, in seconds. OPT-IN: by default (null here and
+        /// <see cref="stampFrameTime"/> off) every commit is a plain <c>bwa_commit</c> with no time.
+        /// Setting a provider is itself the opt-in: its time is used whatever
+        /// <see cref="stampFrameTime"/> says, and that switch only selects the built-in clock
+        /// (<c>Time.unscaledTimeAsDouble</c>) while no provider is set. Return <c>double.NaN</c> to
+        /// commit one frame with no time.
+        /// <para>What the time is for: a Doppler source's delay follows the committed positions, and
+        /// the engine has to know WHEN each set of positions was sampled. Without a time it uses the
+        /// moment LateUpdate reached the commit, which moves within the frame by however long the
+        /// scripts took (0.1 to 0.5 cents rms of pitch wobble, measured on the null sink). The time schedules
+        /// nothing: the commit still takes effect at once. It is off by default because a clock
+        /// that steps, pauses or runs scaled costs more than that (8 to 30 cents per step).</para>
+        /// <para>What a replacement clock must be: REAL time (one second per second of audio, so no
+        /// time scale and no pause) in which your motion is smooth. A constant offset is fine, so a
+        /// predicted display time works. <c>Time.timeAsDouble</c> is the wrong clock: with
+        /// <c>Time.timeScale</c> at 0.5 it would raise every moving source's Doppler shift, and a
+        /// paused game would read as a stalled clock.</para>
+        /// <para>Static for the reason <see cref="OwnsAudioPredicate"/> is. Called once per frame on
+        /// the node that owns audio. A provider that throws is read as NaN and logged once; assigning
+        /// a provider, the same one included, arms that log again. Cleared on every entry into Play
+        /// mode.</para></summary>
+        public static Func<double> FrameTimeProvider
+        {
+            get => s_frameTimeProvider;
+            set { s_frameTimeProvider = value; unchecked { s_frameTimeProviderGen++; } }
+        }
+        static Func<double> s_frameTimeProvider;
+        static int s_frameTimeProviderGen;      // counts assignments: which provider a logged exception was
+
         // With Domain Reload off, statics survive into the next Play session; a predicate captured
         // from the last one must not decide this one. Runs before BeforeSceneLoad, where it is set.
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         static void ResetOnPlay()
         {
-            OwnsAudioPredicate = null; ListenerProvider = null; ComponentWaitFrames = 0;
+            OwnsAudioPredicate = null; ListenerProvider = null; FrameTimeProvider = null; ComponentWaitFrames = 0;
             EditorCheck = DebugBuildCheck = PresentCheck = null;
             OutputLatencyCheck = null; ListenerSearchWarnS = ListenerSearchWarnDefaultS;
         }
@@ -236,6 +266,16 @@ namespace BwAudio
                  "(a photodiode against a loopback of the audio). 0 = unknown, treated as none. " +
                  "Negative counts as 0 and anything over 10 s as 10 s.")]
         [Min(0f)] public float displayLatencySeconds = 0f;
+
+        [Header("Doppler")]
+        [Tooltip("Off (the default): each frame's commit carries no time (bwa_commit) and the engine " +
+                 "stamps it itself when it arrives. On: the commit carries Time.unscaledTimeAsDouble for " +
+                 "its frame (bwa_commit_stamped), which takes the frame's script time out of a Doppler " +
+                 "source's pitch. Worth it for offline renders on the manual sink with large blocks, or " +
+                 "when LateUpdate runs a varying time into the frame. Not behind a deep device buffer. " +
+                 "Read every frame. A static Engine.FrameTimeProvider stamps with its own clock whatever " +
+                 "this says.")]
+        public bool stampFrameTime = false;
 
         [Header("Output")]
         [Tooltip("One ramped scalar over the whole mix, applied before the per-speaker trims (which stay " +
@@ -1940,6 +1980,35 @@ namespace BwAudio
             ApplyRoomOrigin();
         }
 
+        /// <summary>The frame time the last commit carried, in seconds, or NaN when it carried none:
+        /// the default (<see cref="stampFrameTime"/> off and no <see cref="FrameTimeProvider"/>),
+        /// before the first commit, or a provider that returned NaN or threw. A diagnostic.</summary>
+        public double LastFrameTime { get; private set; } = double.NaN;
+
+        // The assignment whose exception was logged. One line per provider and not one per frame: a
+        // broken provider throws 60 times a second, and a new one must not inherit the old one's silence.
+        int _frameTimeProviderThrewGen = -1;
+
+        // Unscaled, because the audio runs in real time: under Time.timeScale the objects still cross
+        // the room at their REAL speed, and that is the speed the Doppler shift must follow. It also
+        // skips Time.maximumDeltaTime, which caps the scaled clock after a hitch and would make the
+        // frame after one look like a jump in speed.
+        double FrameTime()
+        {
+            var provider = s_frameTimeProvider;
+            if (provider == null) return stampFrameTime ? Time.unscaledTimeAsDouble : double.NaN;
+            try { return provider(); }
+            catch (Exception ex)
+            {
+                if (_frameTimeProviderThrewGen != s_frameTimeProviderGen)
+                {
+                    _frameTimeProviderThrewGen = s_frameTimeProviderGen;
+                    Debug.LogException(ex, this);
+                }
+                return double.NaN;
+            }
+        }
+
         void LateUpdate()
         {
             ApplyRoomOrigin();   // before the Ready check: a failed engine still draws its gizmos in the right place
@@ -1965,7 +2034,13 @@ namespace BwAudio
                 CheckListenerPlacement(p, head);
             }
             PushExtraListeners();                                 // ...the other occupants (commit-gated too)...
-            Bwa.bwa_commit(_eng);                                    // ...then one atomic snapshot
+            // ...then one atomic snapshot. By default it carries no time and is a plain bwa_commit.
+            // Opted in (stampFrameTime, or a FrameTimeProvider), it carries the time Unity sampled at
+            // the top of the frame, not "now": LateUpdate runs a variable few ms into the frame, and
+            // that variation is what the time removes from a Doppler source's pitch.
+            LastFrameTime = FrameTime();
+            if (double.IsNaN(LastFrameTime)) Bwa.bwa_commit(_eng);
+            else                             Bwa.bwa_commit_stamped(_eng, LastFrameTime);
             // ...and only THEN the event drains. bwa_commit is what runs the pass that fills both rings,
             // so polling before it reads a frame-old picture and delays every callback by a frame for no
             // reason. Ended before looped is not load-bearing (the two rings are independent). The

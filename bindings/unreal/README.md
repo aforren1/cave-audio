@@ -252,7 +252,16 @@ The parts:
    properties of every selected source in one undo step. The presets are starting points, not
    measured values.
 3. The engine runs the **centralized per-frame push**: every source, then the listener, then one
-   `bwa_commit`. Components never push or commit by themselves.
+   commit. Components never push or commit by themselves. By default the commit carries no
+   time (`bwa_commit`). Turn **Stamp Frame Time** on (`bStampFrameTime`, in the **Doppler**
+   group) and it carries `UWorld::GetRealTimeSeconds` (`bwa_commit_stamped`), so a Doppler
+   source's pitch does not follow how long the tick took. To use another clock, set the static
+   `FBwaCluster::FrameTimeProvider`. Setting it is an opt-in by itself, whatever the switch
+   says. Return NaN from it to commit with no time. Under a fixed time step no world clock is
+   real time, so set a provider then or leave the frame time off. The clock rule, and when the
+   frame time is worth it, are in
+   [docs/integration.md](../../docs/integration.md#the-frame-time). This path has not been
+   compiled against Unreal yet.
 
 ### NatNet on a machine with several network adapters
 
@@ -856,7 +865,7 @@ are the last configuration built and can be Debug. The script:
 To check that the zip is complete, run the suite against the staged tree and not the repository:
 
 ```
-cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo> -DPROJECT_DIR=<scratch> -DMIN_TESTS=80 -DPLUGINS_FROM=<repo>/build/unreal/plugins -P bindings/unreal/test/run_unreal_tests.cmake
+cmake -DUNREAL_ROOT=<UE install> -DREPO=<repo> -DPROJECT_DIR=<scratch> -DMIN_TESTS=82 -DPLUGINS_FROM=<repo>/build/unreal/plugins -P bindings/unreal/test/run_unreal_tests.cmake
 ```
 
 CI packs the zip on every run and attaches it to the release on a tag. On a tag it also pushes the

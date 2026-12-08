@@ -211,6 +211,33 @@ always `bwa_commit`. Only position and pose are gated, so gain, spread, orientat
 land on the next audio block by themselves and get no commit. And commit is what fills the event
 rings, so `poll_ended()` and `poll_looped()` read a frame-old picture without one ahead of them.
 
+### A frame time, when a source has Doppler
+
+`Engine.commit(time)` and `Engine.frame(time)` take an optional time in seconds: your own time
+for the frame you are committing. The commit is then `bwa_commit_stamped`. It still lands at
+once. The time schedules nothing. It tells a Doppler source when the positions were sampled, so
+the pitch follows your motion and not the moment your loop reached the commit.
+
+```python
+while running:
+    t = win.flip()                      # PsychoPy: the flip's timestamp
+    with engine.frame(t):
+        source.set_pos(*trajectory(t))
+```
+
+Nothing is stamped for you. Leave the time out and the commit is plain `bwa_commit`.
+
+- Any real, unscaled clock works, from any zero. Use the same one on every commit.
+- Pass a time on every commit or on none. A timed commit and a plain one in the same frame is
+  worse than never passing a time: each switch restarts the Doppler target.
+- Inside a timed block every commit carries the block's time, the flush a play call makes
+  included. A nested block's time is ignored: the outermost block owns the frame.
+- On the manual sink, pass the frame's place in your own schedule. The render stays
+  deterministic, and frame times are no longer rounded to the block.
+- A time that is not finite is ignored, and so is any time before `start()`.
+
+[docs/integration.md](../../docs/integration.md#the-frame-time) has the clock rule.
+
 **The raw layer does none of this.** `bw_audio._bwa` is the C semantics exactly: no pending flag,
 no autocommit, no flush. Mixing the layers is fine, but a raw `_bwa.source_set_pos` stays pending
 until you commit.

@@ -4,6 +4,22 @@ All notable changes to `com.brainworks.bw_audio`.
 
 ## [Unreleased]
 
+### Added: an opt-in frame time on the commit
+
+- `Engine.stampFrameTime` (off by default). On, `Engine.LateUpdate` commits with
+  `bwa_commit_stamped`, passing `Time.unscaledTimeAsDouble`. A Doppler source's pitch then
+  follows the motion you animated and not the moment `LateUpdate` reached the commit (0.47 cents
+  rms down to 0.08 for a commit that runs 0 to 5 ms late, on a 7.8 m/s pass). Nothing else reads
+  the time, and the commit still lands at once. Off, the commit is `bwa_commit` as before.
+  Leave it off behind deep device buffers and with any clock that can step:
+  docs/integration.md, "The frame time".
+- `Engine.FrameTimeProvider` (static `Func<double>`) supplies a clock of your own, and setting
+  it is an opt-in by itself, whatever the switch says. Return `double.NaN` to commit with no
+  time. It must be real, unscaled time: `Time.timeAsDouble` is wrong under a time scale.
+  `Engine.LastFrameTime` reads back what the last commit carried, NaN for none. A provider that
+  throws is read as NaN and logged once per assignment, so a new provider gets its own log line.
+- `Bwa.bwa_commit_stamped` is the raw call.
+
 ### Changed: inspector text
 
 - Tooltips, help boxes and the Live status lines are reworded: shorter in places, and without

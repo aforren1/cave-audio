@@ -119,7 +119,9 @@ it is audio-thread-only (ramp state, filter histories), which is why it lives
   second `VoiceEq` for the bending-loss tilt (`path_eq`).
 - **propagation**: `air_on` / `air_a_cur` / `air_y1` (air-absorption
   low-pass), `dop_on` / `dop_init` / `dop_delay` / `dop_dtgt` / `dop_w`
-  (Doppler fractional-delay line), `spread` (source angular width).
+  (Doppler fractional-delay line), `dop_hist` / `dop_cold` (the voice's
+  committed position at each of the Doppler playout clock's snapshots),
+  `spread` (source angular width).
 - **pause / seek**: `paused`, `pause_g` (the ramped gate), `stopping`
   (fade-out for stop/steal; a stop landing on a non-oneshot voice posts
   `EVT_VOICE_DONE`, a steal posts `EVT_VOICE_ENDED`), `seek_pending` / `seek_pos`.

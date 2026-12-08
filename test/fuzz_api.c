@@ -110,6 +110,7 @@ typedef struct {
     uint32_t block;
     uint64_t dsp_prev;       /* monotonic-between-restarts shadow */
     uint64_t dropped_prev;   /* bwa_poll_ended running dropped total shadow */
+    uint32_t commit_n;       /* OP_COMMITs so far: picks bwa_commit or a bwa_commit_stamped time, with no RNG draw */
     uint64_t renders;
 
     bwa_sound snd_short, snd_long, snd_ambix, snd_stream;
@@ -596,9 +597,33 @@ static int do_op(Fz* z) {
         break;
     }
 
-    case OP_COMMIT:
-        bwa_commit(e);
+    case OP_COMMIT: {
+        /* Five commits in eight carry a client time (bwa_commit_stamped). The time comes off a COUNTER,
+         * not the RNG: a new draw would shift the stream and re-map every pinned seed. The table is
+         * a clock that mostly advances by a 60 Hz frame and now and then does what a broken one
+         * does: not finite, absurd but finite (the finite check is not a range check: 1e300 times
+         * 1e9 is no nanosecond count), back to zero, backward, standing still, and stepping by
+         * less than the Doppler playout's 150 ms cap, both ways (a new offset every 16 commits).
+         * Every one must leave the commit landing and the output finite, which the render and
+         * health checks watch.
+         * The stamped commits come in RUNS of 16, because a stamped commit after a plain one always
+         * finds an empty snapshot ring (the clock changed, so the playout restarted): strict
+         * alternation, which this was, never ran the interpolation, the window or the step rules
+         * on more than one stamp. Sixteen is the ring. Every fourth run alternates as before,
+         * which is the restart path. */
+        static const double bad[12] = { NAN, INFINITY, -INFINITY, 1.0e300, -1.0e300, 1.7e308, 5.0e-324, 0.0,
+                                        -1.0e9, 9.3e9, 1.0e18, -0.0 };
+        static const double step[8] = { 0.0, 0.020, -0.100, 0.140, 0.050, -0.140, 0.100, -0.020 };
+        const uint32_t k = z->commit_n++;
+        const uint32_t run = (k / 16u) % 4u;                  /* stamped, alternating, stamped, plain */
+        const double now = 4000.0 + (double)k / 60.0 + step[((k + 8u) / 16u) % 8u];
+        if (run == 3u || (run == 1u && k % 2u == 0u)) bwa_commit(e);
+        else if (k % 7u == 3u) bwa_commit_stamped(e, bad[(k / 7u) % 12u]);
+        else if (k % 11u == 5u) bwa_commit_stamped(e, 4000.0 - (double)k / 60.0);          /* running backward */
+        else if (k % 13u == 9u) bwa_commit_stamped(e, 4000.0);                              /* standing still */
+        else bwa_commit_stamped(e, now);
         break;
+    }
 
     case OP_SRC_CREATE: {
         if (z->nsrc >= FZ_MAX_SRC) break;
@@ -1457,6 +1482,8 @@ static int do_op(Fz* z) {
         bwa_destroy(NULL);
         bwa_stop(NULL);
         bwa_commit(NULL);
+        bwa_commit_stamped(NULL, 1.0);
+        bwa_commit_stamped(NULL, NAN);
         bwa_source_set_pos(NULL, 1, 0.f, 0.f, 0.f);
         bwa_set_listener_pose(NULL, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f);
         if (bwa_render_block(NULL, NULL, NULL) != NULL) FAIL("render_block(NULL) returned a buffer");

@@ -1,6 +1,8 @@
 /* hpeq.c — AutoEq ParametricEQ parser + the stereo biquad cascade. See hpeq.h. */
 #include "binaural/hpeq.h"
 #include "dsp/biquad.h"
+#include "dsp/denorm.h"   /* bwa_snap_n: the cascade's histories */
+#include "dsp/vec.h"      /* vec_snap: its output rows */
 #include "os/os.h"        /* os_fopen: UTF-8 paths on Windows */
 
 #include <stdio.h>
@@ -125,6 +127,10 @@ void hpeq_apply(const HpEqDesign* d, HpEqState* st, float* s, uint32_t n, float 
             p[i] = dry + mix * (v - dry);                    /* dry/wet: the ramped A/B + load swap */
             mix += step;
         }
+        /* denormal guard (dsp/denorm.h): a narrow correction peak rings on after the program stops */
+        bwa_snap_n(x1, (uint32_t)d->nsec); bwa_snap_n(x2, (uint32_t)d->nsec);
+        bwa_snap_n(y1, (uint32_t)d->nsec); bwa_snap_n(y2, (uint32_t)d->nsec);
+        vec_snap(p, n);                                      /* and the row: the sink convert multiplies it */
     }
     st->mix = mix_tgt;                                       /* land exactly (invariant 4) */
 }

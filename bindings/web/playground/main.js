@@ -325,7 +325,9 @@ function frame(now) {
   const q = app.ctx.headQuat;
   app.rig.src?.setPosition(sx, sy, sz);
   app.rig.engine?.listener.setPose(hx, hy, hz, q[0], q[1], q[2], q[3]);
-  app.rig.engine?.pushFrame();               /* ONE message, ONE commit: the frame is coherent */
+  /* ONE message, ONE commit: the frame is coherent. It carries no time: the frame time is opt-in
+   * (`engine.frameTime`) and this page leaves it off, so the engine times the commit itself. */
+  app.rig.engine?.pushFrame();
 
   app.world.setHead(app.ctx.headRoom, app.ctx.headQuat);
   app.world.setSource(app.ctx.sourceRoom);

@@ -1697,6 +1697,20 @@ CMD(set_extra_listeners)
 
 GEN_E_VOID(commit)
 
+/* The one double in the per-frame surface: a clock reading keeps its microseconds at any size,
+ * where get_f32 would round a GetSecs of 1e5 s to 8 ms. */
+CMD(commit_stamped)
+{
+    const char* cmd = "commit_stamped";
+    NOOUT
+    need(nrhs, 2, cmd);
+    {
+        E;
+        want_scalar(prhs[1], cmd);
+        bwa_commit_stamped(e, mxGetScalar(prhs[1]));
+    }
+}
+
 /* ------------------------------------------------------------------ constants (no C twin) */
 
 /* The ABI values this file COMPILED against, so the +bwa package reads them instead of repeating
@@ -1893,7 +1907,7 @@ static const bwa_cmd_entry g_cmds[] = {
     /* listener and tracking */
     ENT(set_listener_pose), ENT(get_listener_pose), ENT(tracker_connect),
     ENT(tracker_disconnect), ENT(tracker_status), ENT(set_pose_prediction),
-    ENT(set_extra_listeners), ENT(commit),
+    ENT(set_extra_listeners), ENT(commit), ENT(commit_stamped),
     /* the one subcommand with no C twin */
     ENT(constants)
 };

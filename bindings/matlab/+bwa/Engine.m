@@ -46,6 +46,8 @@ classdef Engine < handle
         started_ = false
         frameDepth_ = 0
         dirty_ = false
+        frameTime_ = []       % the outermost frame block's time, [] when it gave none
+        lastStamp_ = []       % the time the last commit carried, [] when it carried none (for tests)
     end
 
     properties (Dependent)
@@ -143,18 +145,46 @@ classdef Engine < handle
 
         % ---- the commit model -------------------------------------------------------------
 
-        function commit(obj)
+        function commit(obj, t)
             %COMMIT  Promote this frame's position and pose writes as one snapshot.
             %   Also drains the engine's event rings, so a loop that polls them wants one per
             %   iteration. Called for you under autocommit.
-            bwa_mex('commit', obj.check_());
+            %
+            %   e.commit(t) is bwa_commit_stamped: the same commit, taking effect now, plus the
+            %   time of the frame these positions belong to. It schedules nothing (playAt
+            %   schedules). Only the Doppler target reads it, to follow your motion and not the
+            %   moment each commit happened to be made. Seconds on any clock of yours, from any
+            %   zero, as long as it is real time: a Screen('Flip') time or a GetSecs is right.
+            %   Pass it on EVERY commit or on none. A commit with a time and one without are two
+            %   clocks to the engine, and each switch restarts the Doppler target. With no t, a
+            %   commit inside a timed frame block takes the block's time.
+            if nargin < 2 || isempty(t)
+                t = obj.frameTime_;
+            end
+            if isempty(t)
+                bwa_mex('commit', obj.check_());
+            else
+                bwa_mex('commit_stamped', obj.check_(), double(t));
+            end
+            obj.lastStamp_ = t;
             obj.dirty_ = false;
         end
 
-        function beginFrame(obj)
+        function beginFrame(obj, t)
             %BEGINFRAME  Start a frame block: defer commit-gated writes to endFrame.
             %   Nesting is allowed and commits once, at the outermost endFrame.
+            %
+            %   e.beginFrame(t) gives the block the time of its frame (see commit): every commit
+            %   made inside the block carries it. With nested blocks the outermost one's time is
+            %   used.
             obj.check_();
+            if obj.frameDepth_ == 0
+                if nargin < 2 || isempty(t)
+                    obj.frameTime_ = [];
+                else
+                    obj.frameTime_ = double(t);
+                end
+            end
             obj.frameDepth_ = obj.frameDepth_ + 1;
         end
 
@@ -163,12 +193,15 @@ classdef Engine < handle
             if obj.frameDepth_ > 0
                 obj.frameDepth_ = obj.frameDepth_ - 1;
             end
-            if obj.frameDepth_ == 0 && obj.dirty_ && obj.autocommit
-                obj.commit();
+            if obj.frameDepth_ == 0
+                if obj.dirty_ && obj.autocommit
+                    obj.commit();
+                end
+                obj.frameTime_ = [];
             end
         end
 
-        function c = frame(obj)
+        function c = frame(obj, t)
             %FRAME  A frame block as a cleanup object, for languages without a with statement.
             %
             %   c = e.frame();
@@ -179,7 +212,12 @@ classdef Engine < handle
             %   when an error leaves that function. A half-pending scene outliving an exception
             %   would render at mixed positions from then on, which is worse than the exception.
             %   beginFrame/endFrame is the explicit form of the same thing.
-            obj.beginFrame();
+            %
+            %   c = e.frame(t) gives the block the time of its frame (see commit).
+            if nargin < 2
+                t = [];
+            end
+            obj.beginFrame(t);
             c = onCleanup(@() obj.endFrame());
         end
 

@@ -14,15 +14,18 @@
 import { Engine, BwaError } from "./engine.js";
 import { makeRaw } from "./raw.js";
 import {
-  FLAG_POSE, OPS, SLAB_COUNT, SLAB_FLAGS, SLAB_HEADER, SLAB_POSE, SLAB_SEQ, SLAB_STRIDE,
+  FLAG_POSE, FLAG_TIME, OPS, SLAB_COUNT, SLAB_FLAGS, SLAB_HEADER, SLAB_POSE, SLAB_STRIDE, SLAB_TIME,
+  slabRead, PROTOCOL_VERSION, SLAB_ACK, checkProtocol,
 } from "./protocol.js";
 
 export class Host {
   constructor() {
     this.raw = null;
     this.engine = null;
-    this.u32 = null;
-    this.f32 = null;
+    this.u32 = null;                       /* the shared frame slab */
+    this.snapU32 = null;                   /* a private copy of one frame, in three views */
+    this.snapF32 = null;
+    this.snapF64 = null;
     this.lastSeq = -1;
     this.handles = new Map();     /* handle -> the idiomatic object, so `push` finds its source */
   }
@@ -31,6 +34,7 @@ export class Host {
    * @param {object} msg the INIT payload: { moduleFactory | wasmUrl, engine, slab, files }
    */
   async init(msg) {
+    if (msg.slab) checkProtocol(msg.protocol, "the page (client.js)");    /* before anything is built */
     const factory = msg.moduleFactory ?? (await import(/* @vite-ignore */ msg.wasmUrl)).default;
     const M = await factory(msg.moduleArgs ?? {});
     this.raw = makeRaw(M);
@@ -42,7 +46,12 @@ export class Host {
     this.engine = new Engine(this.raw, msg.engine ?? {});
     if (msg.slab) {
       this.u32 = new Uint32Array(msg.slab);
-      this.f32 = new Float32Array(msg.slab);
+      /* The frame is read from a private copy, never from the slab: the page may be writing the
+       * next one (protocol.js, SEQ IS A SEQLOCK). */
+      const snap = new ArrayBuffer(msg.slab.byteLength);
+      this.snapU32 = new Uint32Array(snap);
+      this.snapF32 = new Float32Array(snap);
+      this.snapF64 = new Float64Array(snap);
     }
     return this.info();
   }
@@ -59,19 +68,22 @@ export class Host {
       lastError: e.lastError,
       layoutError: e.layoutError,
       abi: this.raw.get_version(),
+      protocol: PROTOCOL_VERSION,
     };
   }
 
   /** One frame: the pose and every source position land together, under one commit. */
   applyFrame() {
-    const u32 = this.u32;
-    if (!u32) return;
-    const seq = Atomics.load(u32, SLAB_SEQ);
-    if (seq === this.lastSeq) return;      /* a burst collapses to its newest state */
+    if (!this.u32) return;
+    /* -1: a seq already applied (a burst collapses to its newest state), or the page was in
+     * mid-write on every try, and then the message that write ends with applies it. */
+    const seq = slabRead(this.u32, this.snapU32, this.lastSeq);
+    if (seq < 0) return;
     this.lastSeq = seq;
+    const u32 = this.snapU32;
     const flags = u32[SLAB_FLAGS];
     const n = u32[SLAB_COUNT];
-    const f32 = this.f32;
+    const f32 = this.snapF32;
     const e = this.engine;
     const raw = this.raw;
     const ptr = e.ptr;
@@ -86,7 +98,10 @@ export class Host {
         raw.source_set_pos(ptr, u32[o], f32[o + 1], f32[o + 2], f32[o + 3]);
       }
       e._dirty = true;
-    });
+    }, (flags & FLAG_TIME) ? this.snapF64[SLAB_TIME >> 1] : undefined);   /* the page's frame time, when it sent one */
+    /* Tell the page: a frame is a delta, and it keeps each entry in its frames until this says a
+     * seq at or after the entry's own was applied (protocol.js, ACK). */
+    Atomics.store(this.u32, SLAB_ACK, seq);
   }
 
   /**

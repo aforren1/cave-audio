@@ -354,7 +354,7 @@ static void eq_section8(ArraySim* s, uint32_t k0, uint32_t nl, uint32_t j, uint3
     for (uint32_t l = 0; l < nl; ++l) {
         float* sv = s->eq_st[k0 + l][j];
         if (s->eq_flat[k0 + l][j]) { sv[0] = sv[1] = sv[2] = sv[3] = 0.f; continue; }
-        for (int q = 0; q < 4; ++q) sv[q] = st[q][l];
+        for (int q = 0; q < 4; ++q) sv[q] = bwa_snap(st[q][l]);   /* denormal guard (dsp/denorm.h) */
     }
 }
 
@@ -405,6 +405,10 @@ const float* arraysim_apply(ArraySim* s, const float* bus, const float p[3], flo
         eq_run(s, n);
         BWA_ZONE_END(zeq);
     }
+    /* Denormal guard (dsp/denorm.h), on the copy and whether or not the EQ ran: what leaves here
+     * goes through a windowed-sinc tap per sample and then an FFT decode, and the bus it copied
+     * may itself carry a tail from the align stage (cave_both reads the array's device buffer). */
+    for (uint32_t k = 0; k < s->channels; ++k) vec_snap(s->scratch + (size_t)k * n, n);
     for (uint32_t k = 0; k < s->channels; ++k) {
         float* x = s->scratch + (size_t)k * n;
         float g = s->g_cur[k];                                     /* 2. distance gain, per-sample ramp */

@@ -109,6 +109,118 @@ they are not the same quantity. Setting either does nothing to the other.
 If you are writing an underwater scene, set the binding property. If your room is not at 20 C,
 pass `--temp` to `bwa_calibrate` once and the layout remembers it. Do not copy one into the other.
 
+## The frame time
+
+`bwa_commit_stamped` puts your frame's own time on a commit. Only Doppler reads it, and the
+commit still lands at once ([api.md](./api.md#stamp-the-commit-with-your-frame-time)).
+
+The frame time is opt-in. With nothing set, every binding commits with `bwa_commit`, and the
+engine times each commit itself, when the call is made. That clock cannot step, stand still or
+run at a scale. In real time on the null sink, which paces itself like a device, it reads 0.1
+to 0.2 cents rms on the test fly-by.
+
+Turn the frame time on when you have something to gain and a clean clock to gain it with:
+
+- **An offline render on `BWA_SINK_MANUAL`.** The engine has no clock there, so a commit's time
+  is the block that drains it: 0.69 cents rms at 256-frame blocks and 60 Hz frames, 1.94 at
+  1024-frame blocks and 30 Hz. With the frame's time those read 0.08 and 0.05. Larger blocks
+  gain more.
+- **A commit that runs a varying time after the frame it animated.** 0 to 5 ms of that is 0.47
+  cents rms with the engine's stamp and 0.08 with the frame's time. You need a real-time clock
+  that never steps.
+
+Leave it off here:
+
+- **Deep device pulls.** Any device that pulls 2048 frames or more at a time: a web page with
+  a deep output buffer, an Android device with a long burst. A restart costs 17 to 36 cents
+  there, where it costs 4.7 on 256-frame blocks. In a sweep of 1468 clients with true clocks,
+  8 behind 4096-frame pulls score worse over the whole pass with the frame's time than with
+  the engine's stamp: 0.67 to 0.82 cents rms against 0.45 to 0.66.
+- **30 Hz frames with a late commit.** In the same sweep, 6 clients at 30 Hz with commits up
+  to 5 ms late score worse too: 1.19 to 1.39 cents rms against 0.55 to 0.95.
+- **A host clock that steps, stops or is scaled.** One step costs 8 to 30 cents, and the frame
+  time saves about 0.4.
+- **Godot under a clamped or fixed step.** The built-in clock there is the summed frame delta.
+  It falls behind real time when a long frame makes Godot clamp the delta, and it is not real
+  time under Movie Maker or `--fixed-fps`.
+
+| Binding | Default | Turn it on | The built-in clock | A clock of your own |
+|---|---|---|---|---|
+| Unity | No time | `stampFrameTime` on the `Engine` component | `Time.unscaledTimeAsDouble` | `Engine.FrameTimeProvider`, a static `Func<double>` |
+| Godot | No time | `stamp_frame_time` on `BwaEngine` | `BwaEngine`'s running sum of the `_process` delta, with `Engine.time_scale` divided out | `BwaEngine.frame_time_provider`, a `Callable` |
+| Unreal | No time | `bStampFrameTime` on `ABwaEngine` | `UWorld::GetRealTimeSeconds` | `FBwaCluster::FrameTimeProvider`, a static `TFunction<double(UWorld*)>` |
+| Web | No time | `engine.frameTime = true` on the client | The `pushFrame(frameTimeMs)` argument: the `requestAnimationFrame` timestamp, or `XRFrame.predictedDisplayTime` in an immersive session. With no argument, `performance.now()`. | `engine.frameTime = (frameTimeMs) => seconds` |
+| Python | No time | Pass one: `engine.commit(time)`, `with engine.frame(time):` | None | You own it. |
+| MATLAB and Octave | No time | Pass one: `e.commit(t)`, `e.beginFrame(t)`, `e.frame(t)` | None | You own it. |
+
+The four engine bindings share one rule. A clock of your own is an opt-in by itself: its time
+is used whatever the switch says. The switch selects the built-in clock while no clock of yours
+is set. Return NaN from your clock to commit that frame with no time.
+
+"No time" is a plain `bwa_commit`. Each engine binding shows the time the last commit carried,
+NaN for none: `Engine.LastFrameTime`, `BwaEngine.get_last_frame_time()`,
+`ABwaEngine::GetLastFrameTime()`.
+
+A clock for the frame time has to pass two tests at once:
+
+1. **Your motion is smooth in it.** A script moves an object by velocity times the frame delta,
+   so the clock is the running sum of that delta.
+2. **It is real, unscaled time.** The audio plays one second per second whatever the game clock
+   does.
+
+Where the two disagree, the second wins. At a time scale of 0.5 an object crosses the room at
+half its authored speed. That real speed is what you hear, so the Doppler shift has to follow
+real time. A scaled clock would double the shift. A constant offset is fine, so a predicted
+display time works.
+
+A clock that fails them costs pitch, never a NaN or a lost commit. One step or stall costs 8 to
+30 cents on a 7.8 m/s pass. A clock at the wrong rate is no better than no time for as long as
+it lasts. [api.md](./api.md#stamp-the-commit-with-your-frame-time) has the table of every case
+with its measured cost, and
+[spatialization.md](./spatialization.md#your-frame-time-on-the-commit) has the rules behind
+it.
+
+What each built-in clock does, once you turn it on:
+
+- **Unity.** `Time.unscaledTimeAsDouble` is the time at the start of the frame, one value for
+  the whole frame. `Time.timeScale` does not change it. A long frame shows in full, where
+  `Time.maximumDeltaTime` caps the scaled clock. Unity's documentation does not say what the
+  unscaled clock does under `Time.captureFramerate` or while the editor is paused, and neither
+  was run here. A capture is not real time, so do not play it on a real-time device.
+- **Godot.** Godot has no readback for the time a frame began, and `BwaEngine` runs last in
+  the frame, so a tick read there carries the jitter the frame time exists to remove. The
+  `_process` delta is the step the scene just moved by, and delta smoothing has already snapped
+  it to the display's refresh. `BwaEngine` sums it with `Engine.time_scale` divided out, and it
+  works out which scale a delta was made with when a script changes the scale in mid-frame. At
+  a time scale of 0 the delta is 0, so the step comes from the tick counter. This clock stops
+  while the tree is paused (`BwaEngine` does not process), falls behind real time when a long
+  frame makes Godot clamp its delta, and is not real time under a fixed frame step (Movie
+  Maker, `--fixed-fps`). The first two are a clock that stops and then runs on behind. The
+  third is a clock at the wrong rate: set `frame_time_provider` there, or leave the frame time
+  off.
+- **Unreal.** `UWorld::GetRealTimeSeconds` is the sum of the frame deltas the world was ticked
+  with, before time dilation and before the delta clamp, and it keeps running through a pause.
+  Under a fixed time step (`-benchmark`, `-fixedtimestep`, Movie Render Queue) no world clock
+  is real time: set the provider, or leave the frame time off. This path is written against
+  the engine source from memory. It has not been compiled, and nDisplay's effect on the
+  primary node's world clock is unchecked.
+- **Web.** Every `requestAnimationFrame` callback in a frame gets one timestamp, the frame's.
+  Pass it to `pushFrame`, and it rides the frame slab as one `f64`. It has to come from the
+  page: the control Worker's clock reads when the message was handled, which adds the task
+  queue's jitter. In an immersive session pass `XRFrame.predictedDisplayTime`, the time the
+  frame will be shown and the time its poses are predicted for. That is a constant offset
+  ahead, which the rule allows. The example, playground and XR pages leave the frame time off.
+  The XR page runs on a deep output buffer, the first case in the list above.
+- **Python, MATLAB, Octave.** These bindings have no frame loop, so nothing is stamped for you.
+  In an experiment loop, pass the flip timestamp (`win.flip()` in PsychoPy, the `vbl` that
+  `Screen('Flip')` returns). It is one frame behind the positions you are committing, and a
+  constant offset is fine. In an offline render on the manual sink, pass the frame's place in
+  your own schedule.
+
+Motion that is not smooth in any frame clock stays rough. An object moved at a 60 Hz physics
+rate under a 144 Hz display sits still for two frames and then jumps. Turn on the host's
+physics interpolation, or move the emitter in the frame callback.
+
 ## Unity
 
 **Implemented as a UPM package: [`bindings/unity/`](../bindings/unity/) (`com.brainworks.bw_audio`).**
@@ -215,6 +327,7 @@ internal static class Bwa {
     [DllImport(DLL, CallingConvention=CC)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool bwa_play_oneshot(IntPtr e, uint snd, float x, float y, float z, float gain);
     [DllImport(DLL, CallingConvention=CC)] public static extern void bwa_set_listener_pose(IntPtr e, float px,float py,float pz, float qx,float qy,float qz,float qw);
     [DllImport(DLL, CallingConvention=CC)] public static extern void bwa_commit(IntPtr e);
+    [DllImport(DLL, CallingConvention=CC)] public static extern void bwa_commit_stamped(IntPtr e, double frameTimeSeconds);
 }
 ```
 
@@ -811,7 +924,9 @@ public sealed class Engine : MonoBehaviour {
             var p = Room.Pos(listener.position); var q = Room.Rot(listener.rotation);
             Bwa.bwa_set_listener_pose(_eng, p.x,p.y,p.z, q.x,q.y,q.z,q.w);
         }
-        Bwa.bwa_commit(_eng);                               // one atomic snapshot
+        // one atomic snapshot. With stampFrameTime on, the shipped Engine calls
+        // bwa_commit_stamped(_eng, Time.unscaledTimeAsDouble) here (see "The frame time")
+        Bwa.bwa_commit(_eng);
     }
     void OnDestroy() {
         if (_eng == IntPtr.Zero) return;
@@ -1195,7 +1310,8 @@ The seam is **simpler than Unity's, so do not carry Unity's advice over**:
 Godot has no `LateUpdate`, so the centralized per-frame push rides `process_priority`
 instead (the `BwaEngine` node defaults high, so it samples after gameplay). Coherence never
 depends on that ordering (one node pushes all sources, then the listener, then commits);
-only freshness does.
+only freshness does. The commit carries no time unless you turn `stamp_frame_time` on
+([The frame time](#the-frame-time)).
 
 One platform trap with no Unity analogue: the engine opens files by OS path, and in an
 exported build `res://` lives inside the `.pck` where no OS path exists. Ship layouts and
@@ -1398,7 +1514,8 @@ topology can open the AudioWorklet sink, because `new AudioContext()` needs a `W
 There is no host engine, so there is no coordinate seam: you pass room coordinates. The XR page
 converts the WebXR reference space itself (a 180 degree yaw, not a mirror). There IS a frame: the
 page stages the pose and every moved source in a `SharedArrayBuffer` slab, and `pushFrame()` sends
-one message that the control side applies as one commit.
+one message that the control side applies as one commit. The commit carries no time unless you
+set `engine.frameTime` ([The frame time](#the-frame-time)).
 
 `bwa_set_output_capture` is absent from both layers. Tap the output with `outputNode()` instead.
 

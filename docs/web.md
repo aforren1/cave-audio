@@ -156,7 +156,36 @@ structured clone per call on that path: a frame with a pose and 32 sources is 33
 landing on the Worker's task queue in its own turn, so one visual frame's writes reach the mixer
 spread across several audio blocks. That is the incoherence invariant 6 exists to prevent. Only
 sources that moved are written, and a sequence number makes a burst collapse to its newest state
-rather than replaying stale ones.
+rather than replaying stale ones. The same number is a seqlock, because the page can be writing
+the next frame while the Worker reads this one: it is odd while the page writes, and the Worker
+copies the frame out and keeps the copy only if the number was even and did not move. Otherwise
+it tries again, four times at most, and then leaves the frame to the message that follows the
+page's write. Without it a read could pair one frame's positions with the next frame's time.
+The check that the number did not move is an `Atomics.compareExchange`, not a load. The copied
+words are plain reads, and a plain load after them is not ordered against the writer on every
+CPU. On x86 it is, so no test on a desktop can show the difference.
+`tests/slab_seqlock.test.mjs` runs a writer on a second thread against it.
+
+A frame holds only what moved, so a frame the Worker never reads would lose a move for good.
+The Worker therefore writes back the number of the last frame it applied (`SLAB_ACK`). The
+page keeps the pose and each moved source in every frame it writes until a frame at or after
+that write is acknowledged. A skipped frame costs one frame of delay and no position.
+
+The two halves name their protocol. `PROTOCOL_VERSION` rides the `init` message and its reply,
+and each half refuses the other on a mismatch with an error that says so. A cached page next
+to a new Worker, or the reverse, would otherwise read the slab by the wrong layout.
+
+The slab can also carry **the frame's time**, one `f64` in the header (`SLAB_TIME`, valid when
+`FLAG_TIME` is set). The control side then commits with `bwa_commit_stamped`. It is off by
+default: `engine.frameTime` on the client is the one switch, and it starts `false`, which commits
+with plain `bwa_commit`. `true` stamps each frame with the `pushFrame(frameTimeMs)` argument, the
+`requestAnimationFrame` timestamp. A function supplies a clock of your own, and setting one is
+the opt-in. The time has to come from the page. The Worker's own clock would read when the
+message was handled, which is the frame's time plus the task queue's jitter.
+
+The three pages leave it off. A deep output buffer pulls audio in bursts. A Doppler restart
+costs 17 to 36 cents behind pulls of 2048 to 4096 frames, and a frame time gains about 0.3
+there at best ([integration.md](./integration.md#the-frame-time)).
 
 Everything that is not per frame is a promise. `invoke(name, ...args)` reaches any raw call
 with the engine pointer supplied, which is why the ergonomic surface stays small.
@@ -540,7 +569,10 @@ wasm32 phonon staged:
 the fake session cannot be bound to a framebuffer, and the page is deliberately built so the pose
 path does not care. Stereo rendering, the projection layer, a real runtime's controller poses and
 gamepad layout, reprojection, and every latency number are headset work. So is the question the
-page exists to ask, which is whether the image stays put when you turn your head.
+page exists to ask, which is whether the image stays put when you turn your head. The page's
+frame clock is in the same position: in an immersive session the scene advances by
+`XRFrame.predictedDisplayTime`, and headless Chrome only ever takes the fallback, the callback's
+own timestamp. The commit carries no frame time on this page.
 
 - **the output buffer as the fix for a slow render, measured.** The load section of
   `run-browser.mjs` calibrates a load on the manual sink (the page times `bwa_render_block` itself

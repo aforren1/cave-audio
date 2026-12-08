@@ -450,6 +450,12 @@ with the device's planar buffer (`cave` and `cave_both`) or with `scratch26`
    publish the (sample, host time) pair and the drift fit through the `clk_seq`
    seqlock for `bwa_get_clock`. On x86, flush denormals to zero (FTZ/DAZ): gain
    ramps toward 0 otherwise produce subnormals that stall the FP pipeline.
+   The engine sets that mode on x86 only, and WebAssembly has none. So every
+   recursive filter also carries a software guard (`src/dsp/denorm.h`): each
+   filter state is set to zero when it falls below 1e-20 at the end of its
+   block or chunk (the FDN does it for each sample), and each of those stages
+   flushes its output rows the same way. The guard is compiled on every
+   platform.
 2. **Drain commands** (the snapshot above). A block larger than
    `BWA_RT_MAX_BLOCK` then renders silence instead of overflowing the RT
    scratch buffers. Commands were already drained, so the ring never
@@ -650,10 +656,29 @@ silently gone, and nothing the caller could read to tell.
 Per-voice fractional-delay rings live in one contiguous `RtCore.dop_ring`
 allocation: one power-of-two slice per voice, sized at `rt_create` for
 `BWA_DOPPLER_MAX_DIST` (8 m) at the engine rate. The audio thread writes each
-sample and reads at a delay that glides toward `distance/c`. The glide *is* the
-pitch shift. The write index stays integer (masked ring) with the fraction as a
+sample and reads at a delay that follows `distance/c`. Its rate of change *is*
+the pitch shift. The write index stays integer (masked ring) with the fraction as a
 separate small float, so a long-lived voice never loses sample precision.
 Allocation happens at create time, so the audio thread only runs DSP.
+
+The target delay does not come from the active position. `bwa_commit` reads the
+monotonic clock on the control thread and `CMD_COMMIT` carries that stamp. On
+the drain, the audio thread files the commit as a snapshot: the stamp in
+`RtCore.dopc`, the listener beside it, each voice's position in its own
+`dop_hist` at the same index. The target is those snapshots interpolated at a
+playout time that advances with the audio thread's frame count. All of it is
+audio-thread state. The stamp is the only new thing that crosses the ring, and
+the two threads' clocks are never compared: stamps are used only against each
+other. `bwa_commit` on the manual sink, and before `bwa_start`, sends no stamp,
+and the commit's time is the block that drains it. `bwa_commit_stamped` sends
+the caller's frame time in place of the engine's stamp, with a clock id beside
+it. The audio thread treats each clock id as its own timeline and restarts the
+playout when the id changes, so the engine's clock and a client's are never
+compared either. A client's clock can also step inside one id. The audio
+thread finds that from the stamps alone, against its own frame count, and
+restarts the playout then too.
+[spatialization.md](./spatialization.md#doppler-follows-your-motion-not-your-frame-timing)
+has the design.
 
 ### Dual-band gains and the bed decode
 

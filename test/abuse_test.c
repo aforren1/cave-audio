@@ -253,6 +253,7 @@ static void null_engine_sweep(void) {
     bwa_set_output_capture(NULL, NULL, NULL);
     bwa_tracker_disconnect(NULL);
     bwa_commit(NULL);
+    bwa_commit_stamped(NULL, 0.0);
 
     /* engine-free pure calls: NULL/zero/degenerate arguments must answer 0/false, never crash */
     {

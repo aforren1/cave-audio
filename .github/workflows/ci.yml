@@ -21,7 +21,7 @@
 # binding that links it, and it waits for NOTHING: it starts with android, linux and macos rather
 # than after them, which is where most of this workflow's wall time used to go. It ends by handing
 # over a fixed-name `windows-pack-input`, the same way the other three jobs do. `package` is the
-# one that waits (`needs: [windows, android, linux, macos, wheels]`): it downloads the four pack
+# one that waits (`needs:` the four of them and the three wheels jobs): it downloads the four pack
 # inputs plus the release wheels, packs the Godot addon, the Unity package, the Unreal plugins and
 # the MATLAB toolbox, and on a tag creates the release. It compiles nothing, which for the Unreal
 # plugins means NOTHING IN THIS WORKFLOW COMPILES THEM: they ship as source and no runner has an
@@ -69,13 +69,13 @@
 #     mathworks/ci-configuration-examples. The Octave half is verified locally on Windows and
 #     Linux; the macOS one is not, like the rest of that job.
 #   - Python wheels: every desktop job builds one with `uv build --wheel` as its own fast gate,
-#     and a separate `wheels` job builds the NINE a RELEASE ships - cp310, cp311 and cp312-abi3
+#     and three separate wheels jobs build the NINE a RELEASE ships - cp310, cp311 and cp312-abi3
 #     on each of the three desktops, Linux inside a manylinux container, macOS as universal2 -
 #     with cibuildwheel. Three per platform and not one: nanobind's stable ABI starts at 3.12, so
 #     the cp312 wheel covers 3.12 and later while 3.10 and 3.11 each need their own. NO wheel
-#     builds an engine: the `wheels` job downloads each desktop job's engine SDK and hands
+#     builds an engine: each wheels job downloads its desktop job's engine SDK and hands
 #     cibuildwheel the path, so it compiles the nanobind extension and nothing else, and builds
-#     no phonon at all. That is why it `needs: [windows, linux, macos]`.
+#     no phonon at all. That is why each one `needs` its desktop job.
 #   - Configs: x64 only. RelWithDebInfo is the full build (tested + tools);
 #     Debug builds the engine + bwa_minimal for downstream debugging (smoke-run).
 #
@@ -454,12 +454,42 @@ jobs:
           mkdir -p godot-bin && unzip -q godot.zip -d godot-bin
           test -f "godot-bin/Godot_v${V}_win64.exe"
 
+      # What the cached godot-cpp tree was compiled WITH, for the key below. The key used to hold
+      # only the pinned commit and the OS. When the toolchain moved the restored tree was stale:
+      # the bindings were generated again and every file recompiled, on every run, and because
+      # the key still HIT, the rebuilt tree was never saved. On the linux job the Godot step took
+      # 1 minute on 2026-11-02 and 21 to 35 from 2026-11-09 on. The first cause was setup-python
+      # moving 3.15.1 to 3.15.2 (the interpreter's path is in the binding generator's command
+      # line, and CMake did NOT detect the compiler again); the image's new compiler came later.
+      # With the toolchain in the key, a change is one miss, one cold build and one fresh save.
+      # The image VERSION is in it on purpose: it costs a cold build per image release, and it
+      # covers what the three tool versions do not name.
+      - name: Toolchain fingerprint (godot-cpp cache key)
+        id: toolchain
+        shell: bash
+        run: |
+          # ImageOS and ImageVersion are the hosted runner's own variables. The CMake and Python
+          # versions are here as well because setup-python's '3.x' moves without the image, and
+          # so that a runner with neither variable still gets a key that follows its tools.
+          # No `head`: under pipefail a closed pipe can fail the step.
+          cm="$(cmake --version | sed -n '1s/[^0-9.]//gp')"
+          # A failed probe's stderr must stay out: bash's "command not found" starts with the
+          # script's own path, which is new on every run and would make every key a miss.
+          py="$( { python3 --version 2>/dev/null || python --version 2>/dev/null || echo none; } 2>&1 | tr -cd '0-9.' )"
+          # The host compiler, where one is on PATH (GNU on Linux, Apple clang on macOS). It covers
+          # a runner that does not pass the image variables to the step.
+          cc="$( { ${CXX:-c++} --version 2>/dev/null || true; } | sed -n '1s/[^0-9.]//gp' )"
+          id="${ImageOS:-noimage}-${ImageVersion:-noversion}-cmake${cm}-py${py}-cc${cc:-none}"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "godot-cpp cache fingerprint: $id"
+
       - name: Cache godot-cpp build
+        id: godot-cpp-cache
         uses: actions/cache@v6
         with:
           # Both trees: godot-cpp generates and compiles ~2100 binding files per flavour, which
-          # dwarfs our own nine. Keyed on the PINNED COMMIT, so bumping it invalidates cleanly;
-          # our sources rebuild incrementally on top.
+          # dwarfs our own nine. Keyed on the PINNED COMMIT and on the toolchain fingerprint, so
+          # bumping either invalidates cleanly; our sources rebuild incrementally on top.
           path: |
             build-godot-editor
             build-godot-template_release
@@ -467,7 +497,7 @@ jobs:
           # that still holds the old targets and cache variables. Bump this suffix, never reuse it.
           # -sdk2: godot-cpp comes from a tarball now, not a git clone, so an older tree holds a
           # git-based fetch subbuild.
-          key: godot-cpp-${{ env.GODOT_CPP_COMMIT }}-${{ runner.os }}-sdk2
+          key: godot-cpp-${{ env.GODOT_CPP_COMMIT }}-${{ runner.os }}-sdk2-${{ steps.toolchain.outputs.id }}
 
       - name: Test (Godot binding)
         shell: bash
@@ -481,8 +511,13 @@ jobs:
           cmake -S . -B build-godot-editor -A x64 \
                 -DBWA_ENGINE_SDK="$GITHUB_WORKSPACE/engine-sdk" \
                 -DBWA_BUILD_GODOT=ON -DGODOTCPP_TARGET=editor -DBWA_BUILD_TESTS=ON \
-                -DBWA_GODOT_EXE="$PWD/godot-bin/Godot_v${GODOT_VERSION}_win64.exe"
-          cmake --build build-godot-editor --config RelWithDebInfo --target bwa_gdextension test_godot_room
+                -DBWA_GODOT_EXE="$PWD/godot-bin/Godot_v${GODOT_VERSION}_win64.exe" \
+                2>&1 | tee godot-configure-editor.log
+          cmake --build build-godot-editor --config RelWithDebInfo --target bwa_gdextension test_godot_room 2>&1 | tee godot-build-editor.log
+          # A cache hit that still rebuilt godot-cpp is a stale tree (see the fingerprint step).
+          if [ "${{ steps.godot-cpp-cache.outputs.cache-hit }}" = true ] && { grep -q 'compiler identification' godot-configure-editor.log || grep -q 'Generating bindings' godot-build-editor.log; }; then
+            echo "::warning title=godot-cpp cache::The cache hit, but build-godot-editor rebuilt godot-cpp: CMake detected the compiler again, or the binding generator ran again. The cache key no longer describes the toolchain."
+          fi
           cmp engine-sdk/bin/bw_audio.dll bindings/godot/addons/bw_audio/bin/bw_audio.dll
           # --no-tests=error: an empty selection is a FAILURE, not a pass. Without it a broken
           # filter, a missing BWA_GODOT_EXE or a stale cache all look exactly like success.
@@ -498,8 +533,13 @@ jobs:
           # against the same engine SDK the editor flavour links.
           cmake -S . -B build-godot-template_release -A x64 \
                 -DBWA_ENGINE_SDK="$GITHUB_WORKSPACE/engine-sdk" \
-                -DBWA_BUILD_GODOT=ON -DGODOTCPP_TARGET=template_release -DBWA_BUILD_TESTS=ON
-          cmake --build build-godot-template_release --config RelWithDebInfo --target bwa_gdextension
+                -DBWA_BUILD_GODOT=ON -DGODOTCPP_TARGET=template_release -DBWA_BUILD_TESTS=ON \
+                2>&1 | tee godot-configure-template_release.log
+          cmake --build build-godot-template_release --config RelWithDebInfo --target bwa_gdextension 2>&1 | tee godot-build-template_release.log
+          # A cache hit that still rebuilt godot-cpp is a stale tree (see the fingerprint step).
+          if [ "${{ steps.godot-cpp-cache.outputs.cache-hit }}" = true ] && { grep -q 'compiler identification' godot-configure-template_release.log || grep -q 'Generating bindings' godot-build-template_release.log; }; then
+            echo "::warning title=godot-cpp cache::The cache hit, but build-godot-template_release rebuilt godot-cpp: CMake detected the compiler again, or the binding generator ran again. The cache key no longer describes the toolchain."
+          fi
           # The manifest names this exact file, and the addon ships the SDK's engine beside it.
           test -s bindings/godot/addons/bw_audio/bin/bw_audio_gd.windows.template_release.x86_64.dll
           cmp engine-sdk/bin/bw_audio.dll bindings/godot/addons/bw_audio/bin/bw_audio.dll
@@ -712,11 +752,11 @@ jobs:
   # MATLAB toolbox, and on a tag creates the release.
   # Splitting it out of the windows job is what lets the Windows engine build start at t=0.
   #
-  # The wheels job is in `needs` for the release: it builds the manylinux and universal2 wheels,
+  # The wheels jobs are in `needs` for the release: they build the manylinux and universal2 wheels,
   # and the release step attaches them beside the windows job's own.
   package:
     runs-on: windows-latest
-    needs: [windows, android, linux, macos, wheels]
+    needs: [windows, android, linux, macos, wheels-linux, wheels-macos, wheels-windows]
     permissions:
       contents: write     # the release step attaches the assets and the branch push writes refs
       actions: write      # deleting this run's handoff artifacts at the end
@@ -1506,13 +1546,32 @@ jobs:
             test -f build-android-$abi/libbw_audio.so
           done
 
+      # The same fingerprint the windows job computes, and for the same reason: see the comment
+      # on that step. Without it this cache restored a stale tree and saved no time.
+      - name: Toolchain fingerprint (godot-cpp cache key)
+        id: toolchain
+        shell: bash
+        run: |
+          cm="$(cmake --version | sed -n '1s/[^0-9.]//gp')"
+          # A failed probe's stderr must stay out: bash's "command not found" starts with the
+          # script's own path, which is new on every run and would make every key a miss.
+          py="$( { python3 --version 2>/dev/null || python --version 2>/dev/null || echo none; } 2>&1 | tr -cd '0-9.' )"
+          # The host compiler, where one is on PATH (GNU on Linux, Apple clang on macOS). It covers
+          # a runner that does not pass the image variables to the step.
+          cc="$( { ${CXX:-c++} --version 2>/dev/null || true; } | sed -n '1s/[^0-9.]//gp' )"
+          id="${ImageOS:-noimage}-${ImageVersion:-noversion}-cmake${cm}-py${py}-cc${cc:-none}"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "godot-cpp cache fingerprint: $id"
+
       - name: Cache godot-cpp build (android)
+        id: godot-cpp-cache
         uses: actions/cache@v6
         with:
           # Same reasoning as the Windows godot-cpp cache: ~2100 generated binding files dwarf our
           # nine sources. One flavour only here, because a headset runs no editor.
           path: build-android-godot
-          key: godot-cpp-android-${{ env.GODOT_CPP_COMMIT }}-arm64-tar1   # -tar1: the tarball fetch (see the Windows key)
+          # -tar1: the tarball fetch (see the Windows key).
+          key: godot-cpp-android-${{ env.GODOT_CPP_COMMIT }}-arm64-tar1-${{ steps.toolchain.outputs.id }}
 
       - name: Build the Godot GDExtension (arm64-v8a, template_release)
         shell: bash
@@ -1521,8 +1580,13 @@ jobs:
                 -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
                 -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_static \
                 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-                -DBWA_BUILD_GODOT=ON -DGODOTCPP_TARGET=template_release
-          cmake --build build-android-godot --target bwa_gdextension
+                -DBWA_BUILD_GODOT=ON -DGODOTCPP_TARGET=template_release \
+                2>&1 | tee godot-configure-android.log
+          cmake --build build-android-godot --target bwa_gdextension 2>&1 | tee godot-build-android.log
+          # A cache hit that still rebuilt godot-cpp is a stale tree (see the fingerprint step).
+          if [ "${{ steps.godot-cpp-cache.outputs.cache-hit }}" = true ] && { grep -q 'compiler identification' godot-configure-android.log || grep -q 'Generating bindings' godot-build-android.log; }; then
+            echo "::warning title=godot-cpp cache::The cache hit, but build-android-godot rebuilt godot-cpp: CMake detected the compiler again, or the binding generator ran again. The cache key no longer describes the toolchain."
+          fi
           # The manifest names this exact file (bindings/godot/addons/bw_audio/bw_audio.gdextension),
           # and the "lib" prefix is not cosmetic: an APK extracts only lib*.so from its lib/<abi>/.
           test -f bindings/godot/addons/bw_audio/bin/libbw_audio_gd.android.template_release.arm64.so
@@ -1840,7 +1904,25 @@ jobs:
       # Same shape as the android job's contribution: this job is the only place a Linux GDExtension
       # can be built, so it builds one and hands it over. Two flavours here, unlike Android's one,
       # because a Linux collaborator runs an EDITOR as well as exporting a game.
+      # The same fingerprint the windows job computes, and for the same reason: see the comment
+      # on that step. Without it this cache restored a stale tree and saved no time.
+      - name: Toolchain fingerprint (godot-cpp cache key)
+        id: toolchain
+        shell: bash
+        run: |
+          cm="$(cmake --version | sed -n '1s/[^0-9.]//gp')"
+          # A failed probe's stderr must stay out: bash's "command not found" starts with the
+          # script's own path, which is new on every run and would make every key a miss.
+          py="$( { python3 --version 2>/dev/null || python --version 2>/dev/null || echo none; } 2>&1 | tr -cd '0-9.' )"
+          # The host compiler, where one is on PATH (GNU on Linux, Apple clang on macOS). It covers
+          # a runner that does not pass the image variables to the step.
+          cc="$( { ${CXX:-c++} --version 2>/dev/null || true; } | sed -n '1s/[^0-9.]//gp' )"
+          id="${ImageOS:-noimage}-${ImageVersion:-noversion}-cmake${cm}-py${py}-cc${cc:-none}"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "godot-cpp cache fingerprint: $id"
+
       - name: Cache godot-cpp build (linux)
+        id: godot-cpp-cache
         uses: actions/cache@v6
         with:
           # Both trees, keyed on the pinned commit, exactly as the windows job does it: godot-cpp
@@ -1853,7 +1935,7 @@ jobs:
           # that still holds the old targets and cache variables. Bump this suffix, never reuse it.
           # -sdk2: godot-cpp comes from a tarball now, not a git clone, so an older tree holds a
           # git-based fetch subbuild.
-          key: godot-cpp-${{ env.GODOT_CPP_COMMIT }}-${{ runner.os }}-sdk2
+          key: godot-cpp-${{ env.GODOT_CPP_COMMIT }}-${{ runner.os }}-sdk2-${{ steps.toolchain.outputs.id }}
 
       - name: Build the Godot GDExtension (linux x86_64, both flavours)
         shell: bash
@@ -1868,8 +1950,16 @@ jobs:
           for t in editor template_release; do
             cmake -S . -B build-godot-$t -DCMAKE_BUILD_TYPE=RelWithDebInfo \
                   -DBWA_ENGINE_SDK="$GITHUB_WORKSPACE/engine-sdk" \
-                  -DBWA_BUILD_GODOT=ON -DGODOTCPP_TARGET=$t -DBWA_BUILD_TESTS=ON
-            cmake --build build-godot-$t --target bwa_gdextension
+                  -DBWA_BUILD_GODOT=ON -DGODOTCPP_TARGET=$t -DBWA_BUILD_TESTS=ON \
+                  2>&1 | tee godot-configure-$t.log
+            # --parallel WITH a count. Without the flag make runs one compiler at a time, which
+            # was 11 minutes per flavour on a cold tree; with the flag and no count it is `make -j`,
+            # which has no limit at all.
+            cmake --build build-godot-$t --target bwa_gdextension --parallel "$(nproc)" 2>&1 | tee godot-build-$t.log
+            # A cache hit that still rebuilt godot-cpp is a stale tree (see the fingerprint step).
+            if [ "${{ steps.godot-cpp-cache.outputs.cache-hit }}" = true ] && { grep -q 'compiler identification' godot-configure-$t.log || grep -q 'Generating bindings' godot-build-$t.log; }; then
+              echo "::warning title=godot-cpp cache::The cache hit, but build-godot-$t rebuilt godot-cpp: CMake detected the compiler again, or the binding generator ran again. The cache key no longer describes the toolchain."
+            fi
             ext=bindings/godot/addons/bw_audio/bin/libbw_audio_gd.linux.$t.x86_64.so
             # The manifest names this exact file. The "lib" prefix is CMake's own default off
             # Windows; the rest is godot-cpp's suffix property, so the two cannot drift.
@@ -2261,7 +2351,25 @@ jobs:
       # property, so CMake writes a plain lib*.dylib rather than a .framework bundle. The manifest
       # key carries no arch (Godot matches feature tags, and "universal" is not one); the FILE name
       # keeps godot-cpp's spelling. The failure mode is loud: the test -s and lipo checks below.
+      # The same fingerprint the windows job computes, and for the same reason: see the comment
+      # on that step. Without it this cache restored a stale tree and saved no time.
+      - name: Toolchain fingerprint (godot-cpp cache key)
+        id: toolchain
+        shell: bash
+        run: |
+          cm="$(cmake --version | sed -n '1s/[^0-9.]//gp')"
+          # A failed probe's stderr must stay out: bash's "command not found" starts with the
+          # script's own path, which is new on every run and would make every key a miss.
+          py="$( { python3 --version 2>/dev/null || python --version 2>/dev/null || echo none; } 2>&1 | tr -cd '0-9.' )"
+          # The host compiler, where one is on PATH (GNU on Linux, Apple clang on macOS). It covers
+          # a runner that does not pass the image variables to the step.
+          cc="$( { ${CXX:-c++} --version 2>/dev/null || true; } | sed -n '1s/[^0-9.]//gp' )"
+          id="${ImageOS:-noimage}-${ImageVersion:-noversion}-cmake${cm}-py${py}-cc${cc:-none}"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "godot-cpp cache fingerprint: $id"
+
       - name: Cache godot-cpp build (macos)
+        id: godot-cpp-cache
         uses: actions/cache@v6
         with:
           path: |
@@ -2271,7 +2379,7 @@ jobs:
           # that still holds the old targets and cache variables. Bump this suffix, never reuse it.
           # -sdk2: godot-cpp comes from a tarball now, not a git clone, so an older tree holds a
           # git-based fetch subbuild.
-          key: godot-cpp-${{ env.GODOT_CPP_COMMIT }}-${{ runner.os }}-sdk2
+          key: godot-cpp-${{ env.GODOT_CPP_COMMIT }}-${{ runner.os }}-sdk2-${{ steps.toolchain.outputs.id }}
 
       - name: Build the Godot GDExtension (macos universal, both flavours)
         shell: bash
@@ -2284,8 +2392,15 @@ jobs:
                   -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64" \
                   -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13 \
                   -DBWA_ENGINE_SDK="$GITHUB_WORKSPACE/engine-sdk" \
-                  -DBWA_BUILD_GODOT=ON -DGODOTCPP_TARGET=$t -DBWA_BUILD_TESTS=ON
-            cmake --build build-godot-$t --target bwa_gdextension
+                  -DBWA_BUILD_GODOT=ON -DGODOTCPP_TARGET=$t -DBWA_BUILD_TESTS=ON \
+                  2>&1 | tee godot-configure-$t.log
+            # --parallel WITH a count, as in the linux job: make is serial without the flag and
+            # unlimited with a bare one. A cold universal tree took 30 to 53 minutes serial.
+            cmake --build build-godot-$t --target bwa_gdextension --parallel "$(sysctl -n hw.ncpu)" 2>&1 | tee godot-build-$t.log
+            # A cache hit that still rebuilt godot-cpp is a stale tree (see the fingerprint step).
+            if [ "${{ steps.godot-cpp-cache.outputs.cache-hit }}" = true ] && { grep -q 'compiler identification' godot-configure-$t.log || grep -q 'Generating bindings' godot-build-$t.log; }; then
+              echo "::warning title=godot-cpp cache::The cache hit, but build-godot-$t rebuilt godot-cpp: CMake detected the compiler again, or the binding generator ran again. The cache key no longer describes the toolchain."
+            fi
             ext=bindings/godot/addons/bw_audio/bin/libbw_audio_gd.macos.$t.universal.dylib
             test -s "$ext"
             lipo -info "$ext" | grep -q x86_64
@@ -2472,32 +2587,36 @@ jobs:
   # binary are now one file. It also means no phonon is built or cached here any more - the engine
   # carries it statically, and the SDK carries the engine.
   #
-  # `needs` is the cost: this job used to run beside linux and macos and now runs after all three
-  # desktop jobs. What it gives back is a whole phonon build and a whole engine build per platform,
-  # and the wheel step that is left is minutes per interpreter.
+  # `needs` is the cost: each platform's wheels run after that platform's desktop job, which is
+  # where the engine SDK comes from. What it gives back is a whole phonon build and a whole engine
+  # build per platform, and the wheel step that is left is minutes per interpreter.
+  #
+  # THREE JOBS, ONE BODY. This was one matrix job that needed all three desktop jobs, because
+  # `needs` belongs to a job and not to a matrix leg: the linux wheels, which want only the linux
+  # SDK, waited for the slowest desktop job, and a red windows job skipped all nine wheels. Now
+  # wheels-linux needs linux, wheels-macos needs macos and wheels-windows needs windows. The env
+  # block and the steps are written once, on wheels-linux, and the other two alias them (YAML
+  # anchors; GitHub Actions takes anchors and aliases but not `<<` merge keys, which is why the
+  # short per-job keys are repeated). Each job keeps a one-entry matrix so that the shared steps
+  # can go on reading matrix.platform and the check names stay "wheels (linux)" and so on.
   #
   # macOS side: UNVERIFIED LOCALLY. A plain `uv build --wheel` has run on a Mac; cibuildwheel has
   # not, so the universal2 build, delocate's repair and the deployment target below came out of
   # cibuildwheel's documentation. The failure modes are all loud (the tag assertion, lipo, otool). The Windows
   # side IS verified locally: the same cibuildwheel version, the same config setting, three wheels.
-  wheels:
+  wheels-linux:
     name: wheels (${{ matrix.platform }})
-    needs: [windows, linux, macos]
+    needs: [linux]
     strategy:
-      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             platform: linux
-          - os: macos-latest
-            platform: macos
-          - os: windows-latest
-            platform: windows
     runs-on: ${{ matrix.os }}
     # Generous, but nothing here builds phonon or the engine any more: it is three extension
     # compiles per platform plus their test runs.
     timeout-minutes: 90
-    env:
+    env: &wheels_env
       # The image the wheel is built in, and it MUST be the linux job's BWA_MANYLINUX_IMAGE: that
       # job's engine is what this wheel carries, and a wheel whose extension is compiled in one
       # image against an engine from another is exactly the mismatch the manylinux tag promises is
@@ -2516,7 +2635,7 @@ jobs:
       # NOT named CIBW_*: cibuildwheel rejects environment variables with that prefix that it
       # does not recognize, which is a good rule and this is not one of its options.
       CIBUILDWHEEL_VERSION: "4.2.1"
-    steps:
+    steps: &wheels_steps
       - uses: actions/checkout@v7
         # no submodules, and no phonon either: nothing here compiles the engine
 
@@ -2717,3 +2836,31 @@ jobs:
           path: wheelhouse/*.whl
           retention-days: 30
           if-no-files-found: error
+
+  # The same body as wheels-linux, after the macos job. See the comment above wheels-linux.
+  wheels-macos:
+    name: wheels (${{ matrix.platform }})
+    needs: [macos]
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env: *wheels_env
+    steps: *wheels_steps
+
+  # The same body as wheels-linux, after the windows job.
+  wheels-windows:
+    name: wheels (${{ matrix.platform }})
+    needs: [windows]
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env: *wheels_env
+    steps: *wheels_steps

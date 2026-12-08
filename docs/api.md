@@ -289,7 +289,8 @@ cheaper, works in no-SDK builds). Details in [spatialization.md](./spatializatio
 - **`bwa_commit` defines frame coherence.** Position/pose updates land in *pending*
   fields; commit promotes them all to *active* as one snapshot, so the mixer never
   renders a moved listener against a not-yet-moved source. Once per frame, last
-  (see [Frame boundary](#frame-boundary)).
+  (see [Frame boundary](#frame-boundary)). `bwa_commit_stamped` is the same commit with your
+  frame's time attached, for Doppler.
 
 The full model (rings, snapshot, lifetimes) is [concurrency.md](./concurrency.md).
 
@@ -2039,11 +2040,134 @@ the audio thread through a seqlock). For visuals, logging, or bringing up the tr
 
 ```c
 void bwa_commit(bwa_engine* e);
+void bwa_commit_stamped(bwa_engine* e, double frame_time_seconds);
 ```
 
-Call once per frame after pushing all source and listener updates. It promotes this
+Call one of them once per frame after pushing all source and listener updates. It promotes this
 frame's position/pose to a coherent snapshot (so the audio thread never mixes a
 moved listener against a not-yet-moved source) and drains the event ring.
+
+### Stamp the commit with your frame time
+
+Most clients do not need this call. `bwa_commit` times each commit itself, and on a device
+that leaves 0.1 to 0.2 cents rms of pitch error on a fast fly-by. `bwa_commit_stamped` serves
+two cases:
+
+- **An offline render on `BWA_SINK_MANUAL` with Doppler sources.** The engine has no clock
+  there, so your frame times round to the block: up to 1.9 cents rms at 1024-frame blocks.
+  With your frame time it is 0.05.
+- **A commit that trails its frame by a varying few ms**, on a device. That costs about 0.5
+  cents rms, and your frame time removes 0.4 of it.
+
+Nobody has listened to either difference. No binding passes a time unless you turn it on.
+
+`bwa_commit_stamped` is `bwa_commit` plus one number: your own time for the frame you just
+animated. The commit takes effect now, exactly like `bwa_commit`. The time schedules nothing.
+To schedule, use `bwa_source_play_at` and `bwa_source_stop_at`, which count frames on the DSP
+clock.
+
+Only Doppler reads the time. A Doppler source's delay follows your committed positions against
+time, so the engine has to know when each commit's positions were sampled. `bwa_commit` uses the
+moment you called it. A render loop does not reach its commit at the same point of every frame,
+and that timing error comes out as pitch wobble. Pass the frame's own time and it is gone.
+
+Pitch error of a 1 kHz source passing at 7.8 m/s, in cents rms, 60 Hz frames unless noted:
+
+| Case | `bwa_commit` | `bwa_commit_stamped` |
+|---|---|---|
+| Real time on `BWA_SINK_NULL`, 256-frame blocks, commit on time | 0.09 to 0.18 | 0.08 |
+| Real time on `BWA_SINK_NULL`, 256-frame blocks, commit 0 to 5 ms late | 0.47 | 0.08 |
+| `BWA_SINK_MANUAL`, 256-frame blocks | 0.69 | 0.08 |
+| `BWA_SINK_MANUAL`, 512-frame blocks, 30 Hz frames | 1.50 | 0.07 |
+| `BWA_SINK_MANUAL`, 1024-frame blocks, 30 Hz frames | 1.94 | 0.05 |
+
+The manual sink gains the most. It has no clock, so `bwa_commit` there can only use the block
+that drains the commit. With a time the render is still deterministic, because the time is yours.
+The real-time rows ran on the null sink, which paces itself like a device. Nobody has measured a
+real device or listened.
+
+**When to pass one.** The gain is the table above: most on the manual sink with large blocks,
+and 0.4 cents on a device when your commit trails its frame by a varying few ms. The risk is
+the second table below: a clock that steps or stalls once costs 8 to 30 cents. So pass a time
+when your clock is clean real time, and call `bwa_commit` when you are not sure. Call
+`bwa_commit` behind deep device pulls too, 2048 frames or more at a time. A restart costs 17 to
+36 cents there.
+
+A true clock can lose too. In 14 of the 1468 clients in the sweep below, the frame time scores
+worse than the engine's stamp over the whole pass. Eight sit behind 4096-frame pulls: 0.67 to
+0.82 cents rms against 0.45 to 0.66. Six are 30 Hz clients whose commits run up to 5 ms late:
+1.19 to 1.39 against 0.55 to 0.95. The steady part of the pass is better in all 14.
+
+**The clock rule.** Pass real, unscaled time: one second per second of audio, from the same clock
+on every call. Seconds, as a double. Any clock and any zero work, because the engine uses only
+the differences between your times, and it counts from the first one so a large reading costs no
+precision.
+
+- Pass the clock your motion is smooth in. If your positions advance by velocity times `dt`, pass
+  the running sum of that `dt`, as long as it is real time.
+- A constant offset is fine, a future one included. An XR predicted display time works.
+- A game clock that pauses, or runs slow or fast, is not real time. Nothing breaks, but the
+  Doppler delay keeps running out of snapshots and restarting, and the result is no better than
+  passing no time. The table below has the numbers.
+
+**What a bad time does.** The commit always lands, and nothing produces a NaN. The pitch pays
+one of three ways:
+
+- **A restart.** The Doppler delay takes the committed position and follows again within a few
+  commits. A restart is a glide of speed times the playout delay: 4.7 cents in the case below,
+  17 behind 2048-frame device pulls and 36 behind 4096, where the delay is 61 and 104 ms.
+  A teleport is hundreds.
+- **A stall.** The Doppler delay waits for your clock, the way it waits for a slow frame.
+- **The committed positions**, block by block, for as long as the clock is wrong.
+
+Measured on the 7.8 m/s pass with 60 Hz frames, 256-frame blocks and a 24 ms playout delay.
+The last column is the worst pitch error on the way.
+
+| The time | What happens | Worst, cents |
+|---|---|---|
+| Not finite (NaN, infinity) | The time is ignored. The call is `bwa_commit`, which is another clock: two restarts. | 6.9 |
+| Steps forward by more than the margin | A restart. The margin is half the playout delay, or your longest recent commit interval plus 2 ms if that is more: about 20 ms here, 31 ms behind 2048-frame device pulls, 52 ms behind 4096. A restart costs speed times the playout delay, so it costs more behind a deep pull. A client that commits less often than every 150 ms has no margin: only a step of 150 ms or more restarts. | 4.7 here, 17 behind 2048-frame pulls, 36 behind 4096 |
+| Steps forward by less | Played through. The engine cannot tell it from a slow frame with a quick one after it. One stretch of the path plays slow, and the playout delay is the step longer for 4 s. Behind a deep pull a step up to one frame past the margin can play through as well: it depends on where the step lands in the pull. | 0.42 per ms: 8.4 at 20 ms here, 12.5 at 30 ms behind 2048-frame pulls, 17.4 at 45 ms behind 4096 |
+| Steps forward on the commit after a restart, on the second commit of a stream, or on the second commit after a pause of 4 s or more. Behind a deep device pull: anywhere in the rest of that pull and the next one. | Played through up to 150 ms. The engine has seen no commit interval yet to judge a step by. | 29 at 100 ms |
+| Steps backward | The time holds until your clock passes it again. The source follows the committed positions meanwhile. | 4.2 at 20 ms, 7.1 at 50 and 100 ms |
+| Steps backward by more than the 150 ms cap has room for: 150 ms less your commit interval and 2 ms, about 130 ms here | A restart. | 4.7 |
+| Stands still while you keep committing, then is true again | It reads as one frame that took that long. A stall, and the playout delay is longer by it for 4 s. | 6.1 for one repeated time, 19.6 at 50 ms, 30.4 at 100 ms |
+| Stands still for more than 150 ms | A restart each time two commits in a row are more than 150 ms late. | 7.1 |
+| Stops, then runs on behind by the time it lost | Up to about 130 ms here it is one stall and the delay is right afterward. Past 150 ms it is a restart. Between the two nothing fires and the cap leaves the delay too short for 4 s: 12.6 ms where 24 ms covers it. | 7.1, and 0.44 rms for 4 s between 130 and 150 ms |
+| Runs at the wrong rate (a scaled game clock) | A slow clock restarts again and again: 13 times in 20 s at 10% slow, 3 times a second at half speed. A fast clock pushes the playout delay to the 150 ms cap and holds it there. At 1% off, 0.1 to 0.2 rms. At 3% off, 0.4 rms slow and 1.3 fast. At 10% off or more, 0.6 to 1.1 rms. That is about what `bwa_commit` gives with no clock at all (0.69 rms on the manual sink), and worse than `bwa_commit` on a device. At 10 times the rate nearly every commit restarts: 2.3 rms. | For as long as it lasts: 0.5 to 2.5 at 1%, 0.9 to 4.9 at 3% (27 once at 3% fast, while the delay climbs), 1.1 to 4.3 at 10% to 2 times, 6.3 at 10 times |
+| Mixed with `bwa_commit` on one engine | Legal. Each switch is a restart. Both calls in every frame is a switch per call: 0.82 rms, worse than never passing a time. Pick one. | 5.1 per switch |
+
+A restart costs what a small teleport costs, so the rules that find a stepped clock are held
+to true clocks. The `doppler_stamped` ctest renders 194 clients with true clocks and requires
+zero restarts. `test_doppler_fft --stamped` is the same sweep at 1468 clients (hitching,
+jittered, busy, pausing for seconds, committing 5 times a second, behind deep device buffers,
+beating slowly against the block, late from the first frame). You run it by hand, and it read
+zero restarts on 2026-12-08. That is why a forward step shorter than the margin is played
+through and not restarted.
+
+Three true clocks do restart, and none of them is in that sweep:
+
+- A client whose frames reach their commit more than 150 ms late twice in a row. No playout
+  delay inside the cap serves that client anyway.
+- A device that drops 150 ms of audio or more. A shorter dropout is played through.
+- A client that runs behind its frames and catches up on a slow frame: 40 ms behind, then a
+  60 ms frame, then on time. It costs 22 cents, where the slow frame alone costs 21. A queue
+  that clears with no slow frame is played through, at 0.4 cents.
+
+A slow frame is not a bad clock, and it costs the same with either call. Up to about 130 ms
+here (150 ms less one commit interval) the playout delay grows to cover the frame, for 4 s.
+Past that no delay inside the cap covers it. The source jumps once (35 cents at 140 ms) and
+the delay stays where it was.
+
+**Before `bwa_start`** the time is ignored and the call is `bwa_commit`. Nothing has rendered,
+every commit made so far lands in the first block, and there is no audio time to hold yours
+against.
+
+**In the bindings.** No binding passes a time by default. Unity, Godot, Unreal and the web
+client each have one switch, off by default, that passes the host's frame time, and one place
+for a clock of your own. Python and MATLAB take an optional time on `commit` and `frame`.
+[integration.md](./integration.md#the-frame-time) has each switch, the clock behind it, and
+when to leave it off.
 
 ## Materials and scene geometry (control thread; static at load, dynamic per-frame)
 
@@ -2253,10 +2377,30 @@ needs no Steam Audio build**. All derive from the live source↔listener distanc
 block from the committed positions.
 
 - **Doppler** renders the source through its acoustic propagation delay (`distance / c`). A per-voice
-  fractional delay line glides toward that delay each block; the *glide rate is the pitch shift*
+  fractional delay line follows that delay; the *rate of change is the pitch shift*
   (approaching → up, receding → down), so no velocity input is needed: it falls out of motion. The
   delay (hence the effect) **saturates past ~8 m**, which bounds the ring; enabling adds the real
   propagation latency. Best for fast movers; subtle for slow ones in a small room.
+  The pitch follows your motion, not your frame timing. Each commit carries a time, and the
+  delay reads the committed positions a little in the past, interpolated between commits. So the
+  pitch trails the motion by about one commit interval plus one block (24 ms at 60 Hz on 256-frame
+  blocks), longer for a few seconds after a hitch, never more than 150 ms. Gains and panning do
+  not wait. Three things to know:
+  - Commit the listener and the sources together, once per frame. Commits less than 1 ms apart
+    count as one. A listener committed later than its sources moves on a different snapshot, and a
+    source that rides with it then wobbles.
+  - A play starts at rest. Move a pooled source and play it in the same frame, and the move is not
+    rendered as motion.
+  - A gap of more than 150 ms between commits is a jump. The delay glides to the new distance.
+
+  Where the time comes from: `bwa_commit` uses the moment you call it, and
+  `bwa_commit_stamped` takes your frame's own time, which removes the error of a commit that
+  runs early or late in its frame ([Frame boundary](#stamp-the-commit-with-your-frame-time)).
+  On `BWA_SINK_MANUAL` `bwa_commit` has no clock, so a commit's time is the block that drains
+  it: commit once per block there, accept your frame times rounded to the block, or pass the
+  time. An offline render is deterministic in all three cases.
+  The design and its measurements:
+  [spatialization.md](./spatialization.md#doppler-follows-your-motion-not-your-frame-timing).
 - **Air absorption** is a distance-driven one-pole **high-frequency low-pass** (far sources sound
   duller): cutoff falls ~650 Hz/m from 18 kHz near, down to a ~1.2 kHz floor. Subtle at a few meters,
   pronounced for sources placed at large *virtual* distances.

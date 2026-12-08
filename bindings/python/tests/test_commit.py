@@ -344,3 +344,95 @@ def test_the_raw_layer_does_not_touch_the_wrappers_pending_flag(manual_engine):
     s = e.create_push_source()
     bwa._bwa.source_set_pos(e.raw, s.handle, 1.0, 1.5, 0.0)
     assert not e.pending, "the flag tracks what the Pythonic layer wrote, not what the ABI holds"
+
+
+# ---------------------------------------------------------------------------- a commit with a time
+
+
+@pytest.fixture
+def stamped(monkeypatch):
+    """Every `bwa_commit_stamped` the layer makes, with the time it carried."""
+    seen = []
+    real = bwa._bwa.commit_stamped
+
+    def spy(engine, frame_time_seconds):
+        seen.append(frame_time_seconds)
+        real(engine, frame_time_seconds)
+
+    monkeypatch.setattr(bwa._bwa, "commit_stamped", spy)
+    return seen
+
+
+def test_a_commit_with_a_time_is_the_stamped_call_and_without_one_is_not(manual_engine, commits, stamped):
+    e = manual_engine
+    s = e.create_push_source()
+    e.autocommit = False
+    del commits[:]
+    s.set_pos(1.0, 1.5, 0.0)
+    e.commit(12.5)
+    assert stamped == [12.5] and commits == []
+    assert not e.pending
+    e.commit()
+    assert stamped == [12.5] and commits == [1], "no time must stay bwa_commit: nothing is stamped for you"
+
+
+def test_a_timed_frame_block_commits_once_with_its_time(manual_engine, commits, stamped):
+    e = manual_engine
+    s = e.create_push_source()
+    del commits[:]
+    with e.frame(time=3.25):
+        s.set_pos(1.0, 1.5, 0.0)
+        e.listener.set_pose(0.0, 1.5, 0.0)
+    assert stamped == [3.25] and commits == []
+    s.set_pos(2.0, 1.5, 0.0)        # autocommitted, outside any block
+    assert stamped == [3.25] and commits == [1], "the block's time must not outlive the block"
+    with e.frame():
+        s.set_pos(3.0, 1.5, 0.0)
+    assert stamped == [3.25] and commits == [1, 1], "an untimed block is a plain commit"
+
+
+def test_every_commit_inside_a_timed_frame_block_carries_its_time(manual_engine, commits, stamped, tmp_path):
+    """A play's flush and a bare commit() are the frame's commits too."""
+    e = manual_engine
+    snd = e.load_sound(write_wav(tmp_path / "steady.wav", tone(SR // 8, amp=0.5)))
+    src = e.create_source()
+    del commits[:]
+    with e.frame(time=7.0):
+        src.set_pos(*RIGHT)
+        src.play(snd)               # flushes the pending position first
+        src.set_pos(*LEFT)
+        e.commit()
+        src.set_pos(*RIGHT)
+    assert stamped == [7.0, 7.0, 7.0] and commits == []
+    snd.unload()
+
+
+def test_nested_frame_blocks_use_the_outermost_time(manual_engine, commits, stamped):
+    e = manual_engine
+    s = e.create_push_source()
+    del commits[:]
+    with e.frame(time=1.0):
+        with e.frame(time=2.0):
+            s.set_pos(1.0, 1.5, 0.0)
+        assert stamped == [], "an inner block must not commit"
+    assert stamped == [1.0] and commits == []
+
+
+def test_a_stamped_commit_lands_now_whatever_the_time_says(rig):
+    """It schedules nothing: an hour ahead and not-a-number both move the source at the next block."""
+    e = rig.e
+    e.autocommit = False
+    rig.src.set_pos(*LEFT)
+    rig.assert_right("a position landed with no commit")
+    e.commit(3600.0)
+    rig.assert_left("a commit with a time an hour ahead did not land now")
+    rig.src.set_pos(*RIGHT)
+    e.commit(float("nan"))
+    rig.assert_right("a commit with a time that is not finite did not land")
+
+
+def test_the_raw_layer_has_the_stamped_commit(rig):
+    e = rig.e
+    bwa._bwa.source_set_pos(e.raw, rig.src.handle, *LEFT)
+    bwa._bwa.commit_stamped(e.raw, 0.5)
+    rig.assert_left("a raw stamped commit did not land")

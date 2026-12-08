@@ -21,9 +21,11 @@
  */
 #pragma once
 
+#include <cmath>
 #include <vector>
 
 #include <godot_cpp/classes/node.hpp>
+#include <godot_cpp/variant/callable.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/node_path.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
@@ -272,6 +274,29 @@ public:
 	NodePath get_listener() const { return listener_path; }
 	void set_feed_listener(bool v) { feed_listener = v; }
 	bool get_feed_listener() const { return feed_listener; }
+
+	/* --- the frame's time (opt-in) ---
+	 * By default a frame's commit carries no time (bwa_commit), and the engine times it itself.
+	 * That is the safe choice: the engine's clock cannot step, stand still or run at a scale, and
+	 * a host clock that does any of those costs more pitch than a good one saves.
+	 * `stamp_frame_time` = true makes each commit carry a time (bwa_commit_stamped): WHEN the
+	 * transforms it commits were sampled, which is what keeps a Doppler source's pitch steady when
+	 * _process runs a few ms early or late in its frame. It schedules nothing. The time is this
+	 * node's own running sum of the _process delta with Engine.time_scale divided back out: the
+	 * clock the scene's motion is smooth in (a node moves by velocity x delta), in real seconds.
+	 * `frame_time_provider` is the other way in, and it is an opt-in BY ITSELF, whatever the
+	 * switch says: a Callable that returns seconds on a clock of yours (real, unscaled time), or
+	 * NAN for "commit with no time". An empty Callable (the default) hands the choice back to the
+	 * switch. Script-only: a Callable has no inspector editor. */
+	void set_stamp_frame_time(bool v) { stamp_frame_time = v; }
+	bool get_stamp_frame_time() const { return stamp_frame_time; }
+	void set_frame_time_provider(const Callable &c) {
+		frame_time_provider = c;
+		frame_time_provider_warned = false;
+	}
+	Callable get_frame_time_provider() const { return frame_time_provider; }
+	/* The time the last commit carried, seconds; NAN when it carried none. A diagnostic. */
+	double get_last_frame_time() const { return last_frame_time; }
 	void set_listener_pose(const Vector3 &pos, const Quaternion &rot);
 	/* The pose the engine is actually rendering with, back in Godot space. */
 	Transform3D get_listener_transform() const;
@@ -748,6 +773,15 @@ private:
 	void editor_watch_origin();
 	NodePath listener_path;
 	bool feed_listener = true; /* false => the core reads NatNet itself (cave/both) */
+
+	double frame_time(double delta);
+	bool stamp_frame_time = false;    /* the opt-in: off = every commit is the plain bwa_commit */
+	Callable frame_time_provider;
+	bool frame_time_provider_warned = false; /* a bad provider is reported once, not per frame */
+	double frame_clock_s = 0.0;       /* the built-in clock: summed unscaled _process delta */
+	uint64_t frame_clock_ticks = 0;   /* the last frame's tick reading: the real step's witness */
+	double frame_clock_scale = -1.0;  /* Engine.time_scale as the last frame left it; <0 = unread */
+	double last_frame_time = NAN;
 
 	float master_gain = 1.0f;
 	bool paused = false;

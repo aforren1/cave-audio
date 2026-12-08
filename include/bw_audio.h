@@ -2002,6 +2002,30 @@ BWA_API void bwa_set_extra_listeners(bwa_engine* e, const float* xyz, uint32_t c
  * decoded as the other kind), and the only per-frame call that sets bwa_last_error without having
  * rejected the call you just made - see bwa_last_error and bwa_sound_acquire_async. */
 BWA_API void bwa_commit(bwa_engine* e);
+/* bwa_commit plus the time of the frame whose positions it carries. It takes effect NOW, exactly
+ * like bwa_commit: the time schedules nothing. (Scheduling is bwa_source_play_at / _stop_at, in
+ * frames on the DSP clock. This is neither.) Only Doppler reads the time: the Doppler delay
+ * follows your committed positions against time, and bwa_commit can only use when the call was
+ * MADE (on the manual sink, the block that drains it), so a commit that runs a varying time after
+ * the frame it animated carries that as pitch.
+ * frame_time_seconds: seconds on ANY clock you pick, from any zero. Only differences between your
+ * own times are used, and they keep their precision at any reading a double holds. It must be
+ * real, unscaled time, the same clock on every call, and the clock your motion is smooth in. A
+ * constant offset is fine, future included (an XR predicted display time).
+ * The gain, in cents rms on a 7.8 m/s pass: a commit 0 to 5 ms late, 0.47 to 0.08. The manual
+ * sink at 256-frame blocks and 60 Hz frames, 0.69 to 0.08, and at 1024 and 30 Hz, 1.94 to 0.05.
+ * The risk: a clock that steps or stalls once costs 8 to 30 cents, and behind device pulls of
+ * 2048 frames or more a restart costs 17 to 36. So pass a time when your clock is clean real
+ * time and you have one of those gains, and call bwa_commit when you are not sure. No binding
+ * passes a time unless it is asked to.
+ * A bad time never loses the commit and never makes a NaN. Not finite: this call is a plain
+ * bwa_commit. A step, a stall or a wrong rate costs pitch: a RESTART of the Doppler target (a
+ * glide of speed x playout delay), a STALL, or the committed positions block by block. Mixing
+ * the two calls on one engine is legal, and each switch is a restart: pick one. Before bwa_start
+ * the time is ignored. docs/api.md, "Stamp the commit with your frame time", has every case with
+ * its measured cost.
+ * Per-frame-safe like bwa_commit, and everything said there holds here. */
+BWA_API void bwa_commit_stamped(bwa_engine* e, double frame_time_seconds);
 
 #ifdef __cplusplus
 }

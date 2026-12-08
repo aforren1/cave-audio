@@ -15,6 +15,7 @@
 #include "spatial/dirstage.h" /* the directivity comp's gain + shelf (shared with the monitor) */
 #include "core/bits.h"         /* bwa_pow2_ge */
 #include "dsp/vec.h"           /* vec_fir: the correction FIR */
+#include "dsp/denorm.h"        /* bwa_snap: the room-EQ histories */
 
 #include <math.h>
 #include <stdlib.h>
@@ -360,8 +361,15 @@ void align_process(Aligner* a, float* bus, uint32_t n) {
                     float y  = co[0]*in + co[1]*x1 + co[2]*x2 - co[3]*y1 - co[4]*y2;
                     x2 = x1; x1 = in; y2 = y1; y1 = y; x[i] = y;
                 }
-                a->rq_x1[k][s] = x1; a->rq_x2[k][s] = x2; a->rq_y1[k][s] = y1; a->rq_y2[k][s] = y2;
+                /* denormal guard (dsp/denorm.h): a modal cut rings for a long time after the bus
+                 * falls silent, and without a flush mode it would ring on through the subnormals */
+                a->rq_x1[k][s] = bwa_snap(x1); a->rq_x2[k][s] = bwa_snap(x2);
+                a->rq_y1[k][s] = bwa_snap(y1); a->rq_y2[k][s] = bwa_snap(y2);
             }
+            /* ... and the row itself: a 1 kHz cut crosses from the floor to the subnormals inside
+             * one block (46 samples at 512 frames), and the delay line, the limiter and the sink
+             * convert all run after this */
+            vec_snap(x, n);
         }
     }
     dirstage_process(&a->dir, bus, n);             /* tracked directivity comp (no-op at identity) */

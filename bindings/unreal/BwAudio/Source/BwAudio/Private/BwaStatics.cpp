@@ -38,6 +38,7 @@ static_assert((int)EBwaTrackerState::Disconnected == BWA_TRACKER_DISCONNECTED &&
 
 TFunction<bool()> FBwaCluster::OwnsAudioPredicate;
 TFunction<USceneComponent*(UWorld*)> FBwaCluster::ListenerProvider;
+TFunction<double(UWorld*)> FBwaCluster::FrameTimeProvider;
 static IBwaClusterProvider* GClusterProvider = nullptr;
 
 void FBwaCluster::SetProvider(IBwaClusterProvider* Provider) { GClusterProvider = Provider; }
@@ -65,6 +66,7 @@ void FBwaCluster::ResetOverrides()
 {
 	OwnsAudioPredicate = nullptr;
 	ListenerProvider = nullptr;
+	FrameTimeProvider = nullptr;
 }
 
 // ---- FBwaCommandLine ----------------------------------------------------------------------------

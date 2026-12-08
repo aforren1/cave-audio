@@ -17,6 +17,7 @@
 #include "spatial/epad.h"
 #include "spatial/ambisonics.h"
 #include "core/bits.h"          /* bwa_pow2_ge */
+#include "dsp/denorm.h"         /* bwa_snap: the tail must not circulate below the floor */
 
 #include <math.h>
 #include <stdatomic.h>     /* wet gain: control thread writes it live, the tap reads it (like steam_reflect) */
@@ -233,8 +234,15 @@ void fdn_tap(void* ud, float* bus, uint32_t n, const float* lp_, const float* lq
         float y[FDN_N], sum = 0.f;
         for (int l = 0; l < FDN_N; ++l) {                       /* delayed read -> 2-band decay filter */
             float x = f->ring[l][(w - f->len[l]) & f->rmask[l]];
-            f->lp[l] += f->xa * (x - f->lp[l]);
-            float yl = f->g_hf[l] * x + (f->g_lf[l] - f->g_hf[l]) * f->lp[l];
+            /* Denormal guard (dsp/denorm.h), PER SAMPLE here and nowhere else: the state is seconds
+             * of delay line, so there is no end-of-block pass that could clear it, and a tail that
+             * reaches the subnormals circulates there for seconds (or sticks) while every sample
+             * costs sixteen filters and channels x 16 render MACs. Snapping the filter output
+             * keeps the rings at zero or above the floor; the one-pole is snapped too because it
+             * keeps decaying after its input has gone to zero. */
+            const float lp = bwa_snap(f->lp[l] + f->xa * (x - f->lp[l]));
+            f->lp[l] = lp;
+            float yl = bwa_snap(f->g_hf[l] * x + (f->g_lf[l] - f->g_hf[l]) * lp);
             y[l] = yl;
             sum += yl;
         }

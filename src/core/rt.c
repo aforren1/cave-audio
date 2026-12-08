@@ -79,6 +79,43 @@ typedef char bwa_bed_sh_matches_ambi_ch[(BWA_BED_SH == BWA_AMBI_CH) ? 1 : -1];
 #define BWA_SOS_MAX        20000.0f
 #define BWA_DOPPLER_MAX_DIST 8.0f      /* propagation delay saturates past this (bounds the per-voice ring) */
 #define BWA_DOPPLER_TAU      0.032f    /* per-pole delay low-pass time (s); FFT-tuned, see mix_voice */
+/* THE DOPPLER TARGET IS TIMESTAMPED SNAPSHOTS, PLAYED BACK SLIGHTLY IN THE PAST (2026-12-07).
+ * A client commits positions once per video frame and this thread sees a commit at the next block
+ * boundary. Read straight off the active position, distance/c is a staircase whose step TIMES are
+ * the drain times: quantized to the block, bunched when the device pulls blocks in a burst, late
+ * after a hitch. The smoother turns every one of those into pitch wobble (a 7.8 m/s fly-by at 60 Hz:
+ * 0.8 cents rms on time, 3 with 2048-frame bursts, 5 with a 100 ms hitch; docs/spatialization.md).
+ * The cause was that this thread knew when it DRAINED a commit and not when the commit was MADE.
+ * So the engine stamps each commit on the control thread (CMD_COMMIT carries it), every commit is a
+ * snapshot (stamp, listener, every source), and the target is the snapshots interpolated at a
+ * playout time that runs a little behind the newest one. This is netcode's snapshot interpolation
+ * with a jitter buffer's adaptive delay, and RWTH's Virtual Acoustics renders Doppler the same way
+ * (motion keys, interpolated late). It never extrapolates: a predictor steps its output when it
+ * turns on, off or wrong, which is what the dead reckoning this replaced did.
+ *   THE CLOCKS NEVER MEET. Stamps are used only against each other (intervals), and the playout
+ *   time advances with this thread's own frame count. The offset between the two is steered from
+ *   what arrives (dopc_commit), so no host timestamp from the sink is read, and a sink with a
+ *   coarse or stepping clock (the AudioWorklet) costs nothing. An error in the playout RATE only
+ *   scales the Doppler shift: a 1% slew on a 40 cent shift is 0.4 cents.
+ *   NO STAMP (rt_commit: the manual sink, tests, anything that renders offline) means the stamp is
+ *   the block that drained it. That is exact for a caller who pumps the blocks himself, and it is
+ *   deterministic. A caller who steps 60 Hz frames over 256-frame blocks still has his frame times
+ *   quantized to the block there; rt_commit_stamped with his own frame time is the way out.
+ *   THE COST is the playout delay: the pitch of a pass trails the motion by about one commit
+ *   interval plus the worst recent lateness (24 ms for a 60 Hz client on 256-frame blocks), never
+ *   more than BWA_DOP_CAP_S. Gains and panning do not wait; only the Doppler target does. Nor do
+ *   the image-source delays (they read the active position), so with both on the direct
+ *   sound trails its own reflections by radial speed x delay / c: 0.55 ms at 7.8 m/s and 24 ms. */
+#define BWA_DOP_KNOTS       16u        /* snapshots kept (a power of two): BWA_DOP_CAP_S of a 100 Hz client */
+#define BWA_DOP_WIN          8u        /* the delay looks back over this many buckets ... */
+#define BWA_DOP_WIN_S        0.5       /* ... of this many seconds each */
+#define BWA_DOP_SAFETY_S     0.002     /* playout margin past the worst interval + lateness seen */
+#define BWA_DOP_CAP_S        0.150     /* the longest the playout runs behind; past it a gap is a jump */
+#define BWA_DOP_SLEW         0.01      /* the most the playout rate leaves 1 while the delay re-aims */
+#define BWA_DOP_SLEW_TC_S    0.25      /* time constant of that re-aim, inside the slew bound */
+#define BWA_DOP_COALESCE_S   0.001     /* commits closer than this are one frame's (one snapshot) */
+#define BWA_DOP_EARLY_FRAC   0.5       /* a CLIENT stamp this share of the delay earlier than the window's earliest: its clock stepped (dopc_commit, THE CLIENT'S CLOCK) */
+enum { RT_CLOCK_NONE = 0, RT_CLOCK_ENGINE = 1, RT_CLOCK_CLIENT = 2 };   /* CLIENT and up: one value per client epoch */
 #define BWA_AIR_FC_NEAR   18000.0f     /* air-absorption low-pass cutoff (Hz) at zero distance ... */
 #define BWA_AIR_FC_PER_M    650.0f     /* ... falling this many Hz per meter ... */
 #define BWA_AIR_FC_FLOOR   1200.0f     /* ... down to this floor */
@@ -216,6 +253,13 @@ typedef struct {
     float    air_a_cur, air_y1;
     float    dop_delay, dop_dtgt;            /* read delay + its smoothed target (2-pole, per-sample) */
     uint32_t dop_w;
+    /* Doppler snapshots (DopClock): this voice's committed position at each of the clock's knots,
+     * same indices. Kept for every active voice, Doppler on or not, so an enable in mid-flight
+     * starts on the motion. dop_cold: the next commit fills the whole history with one position
+     * (set by every play: a pooled source is moved and played in one frame, and that move is not
+     * a motion to render). */
+    float    dop_hist[BWA_DOP_KNOTS][3];
+    bool     dop_cold;
     /* spectral widening (spread mode 2, audio-thread-only): per-band pan gains replace the single-
      * path output stage while engaged. fs_on: 0 = off, 1 = active, 2 = retiring (every band aims at
      * the single-path target; the mixer hands back once they land). Engage seeds fs_g from gcur and
@@ -330,6 +374,27 @@ typedef struct {
     float mix;                                        /* matrix <-> parametric crossfade (live A/B) */
 } ParaBed;
 
+/* Every recursive filter state a voice owns, as (pointer, count) pairs: ONE list per mixer, used
+ * both by the denormal guard (dsp/denorm.h) and by the test probe that checks it
+ * (rt_denorm_state_count), so a state added to one cannot be missed by the other. A DF-I input
+ * history is listed with its output history: it only copies the input, but it is multiplied every
+ * sample all the same. The Doppler glides are here because a routed voice glides its delay to 0
+ * with a 32 ms pole, which sticks at a subnormal and then costs assists on every sample. */
+#define VOICE_IIR_MONO(X, v) \
+    X((v)->eq.x1, 3)      X((v)->eq.x2, 3)      X((v)->eq.y1, 3)      X((v)->eq.y2, 3) \
+    X((v)->path_eq.x1, 3) X((v)->path_eq.x2, 3) X((v)->path_eq.y1, 3) X((v)->path_eq.y2, 3) \
+    X((v)->ism_lp, ISM_IMAGES) X((v)->fs_lp, BWA_FS_XOVERS) \
+    X(&(v)->air_y1, 1) X(&(v)->ldc_lp, 1) X(&(v)->nf_lp, 1) X(&(v)->xover_lp, 1) \
+    X(&(v)->dop_dtgt, 1) X(&(v)->dop_delay, 1)
+#define VOICE_IIR_BED(X, v) \
+    X((v)->re_lp, BWA_AMBI_CH) X((v)->imp_lz1, BWA_AMBI_CH) X((v)->imp_lz2, BWA_AMBI_CH) X((v)->imp_ap, BWA_AMBI_CH)
+#define DENORM_SNAP(p, n) bwa_snap_n((p), (uint32_t)(n));
+static inline void voice_snap_states(Voice* v) { VOICE_IIR_MONO(DENORM_SNAP, v) }
+static inline void bed_snap_states(Voice* v, ParaBed* pb) {
+    VOICE_IIR_BED(DENORM_SNAP, v)
+    bwa_snap_n(&pb->lp[0][0], (uint32_t)(sizeof pb->lp / sizeof(float)));
+}
+
 typedef struct {
     SoundData data;
     uint16_t  gen;
@@ -358,6 +423,38 @@ typedef struct {
                                              * against there (it fits the struct's existing padding) */
     uint8_t  seek_set;                      /* whether `seek` carries one (0 is a legal target) */
 } HeldPlay;
+
+/* The Doppler playout clock (see BWA_DOP_KNOTS). Audio-thread-only.
+ * ks: the knots' stamps, in frames on the STAMP timeline (the control thread's clock scaled by the
+ * nominal rate, or this thread's frame count when commits carry no stamp). klis: the committed
+ * listener at each knot; each voice keeps its own positions at the same indices (Voice.dop_hist).
+ * tau: the playout time, on the stamp timeline. off: the frame count minus tau that the window
+ * asks for. w_*: per bucket, the largest interval and the range of (arrival - stamp); their
+ * sum bounds how far a snapshot's successor can trail it, which is the delay that never starves.
+ * a_prev: the frame count the last commit arrived at. iv: the window's largest interval as of the
+ * last commit. a_ref, ulo_ref, early_ref, iv_ref: the arrival the early-stamp rule last saw, and
+ * the window's earliest lateness, the margin and the window's largest interval BEFORE it (one
+ * drain is judged as a whole). jump_ref: a stamp in this drain came more than that interval after
+ * the one before it. late_run: the last commit was late
+ * past the cap. restarts: times a CLIENT clock's own stamps restarted the playout (tests read it).
+ * j0/f0, j1/f1: where this block's first and last sample sit in the knots; lis0/lis1: the
+ * listener there. */
+typedef struct {
+    double   ks[BWA_DOP_KNOTS];
+    float    klis[BWA_DOP_KNOTS][3];
+    uint32_t head, n;
+    uint64_t frames, base_ns;
+    double   s_prev, a_prev, tau, off, ulo, uhi, iv, a_ref, ulo_ref, early_ref, iv_ref;
+    double   w_iv[BWA_DOP_WIN], w_ulo[BWA_DOP_WIN], w_uhi[BWA_DOP_WIN], w_t0;
+    uint32_t w_cur, starves, restarts;
+    uint8_t  clock;                   /* RT_CLOCK_* of the knots: stamps of two clocks never compare */
+    bool     late_run, jump_ref;
+    bool     have_prev, have_tau, have_win, starved;
+    bool     tracked;                 /* the listener is the tracker's: set by its first good pose */
+    uint32_t j0, j1;
+    float    f0, f1;
+    float    lis0[3], lis1[3], lis_prev[3];
+} DopClock;
 
 struct RtCore {
     uint32_t voice_cap, channels, sample_rate;
@@ -547,6 +644,7 @@ struct RtCore {
      * LINKED across channels: one gain from the block's cross-channel peak, so engaging never shifts
      * the spatial image. ~1 ms attack / ~120 ms release one-poles + a hard safety clamp at the ceiling
      * (the attack is not lookahead, so brief overshoot clips — deterministic protection, not mastering). */
+    _Atomic int   hw_denorm_off;  /* tests only (rt_set_hw_denormal_flush): rt_render clears FTZ/DAZ */
     _Atomic int   lim_on;         /* default 1 */
     _Atomic float lim_ceiling;    /* linear (default -1 dBFS) */
     float lim_gain;               /* audio-thread envelope: current applied gain (starts at 1) */
@@ -745,6 +843,11 @@ struct RtCore {
      * Allocated once at create (control thread); the audio thread writes/reads its voice's slice. */
     float*   dop_ring;
     uint32_t dop_ringlen;
+    DopClock dopc;               /* the Doppler playout clock + the listener's snapshots (audio-thread-only) */
+    _Atomic int dop_stair;       /* PROBES ONLY (rt_set_doppler_snapshots): 1 = the old staircase target */
+    _Atomic uint64_t dop_lag_pub;/* readback for tests: the playout delay, frames (double bits) */
+    _Atomic uint32_t dop_starves;/* readback for tests: times the playout ran out of snapshots */
+    _Atomic uint32_t dop_restarts;/* readback for tests: times a client clock's stamps restarted the playout */
 
     /* direct-binaural render (BWA_PROFILE_BINAURAL): point voices SH-encode at their TRUE
      * listener-relative direction into this ambisonic accumulator (phonon monitor basis,
@@ -823,6 +926,13 @@ static uint32_t alloc_handle(RtCore* c) {
     if (g == 0) g = 1;                                        /* skip 0 (invalid handle) */
     c->gen[idx] = g;
     c->inuse[idx] = 1;
+    /* The generation is 16 bits, so after 65535 reuses of one slot a new handle repeats an old
+     * one, and an occlusion publish left for that old occupant would pass the audio thread's
+     * handle gate. Drop it here, on the thread that hands the handle out, before anything can
+     * publish for the new occupant. No live voice can hold this handle, so nothing audible
+     * depends on the slot. (CMD_SRC_CREATE must not clear it: see there.) */
+    if (atomic_load_explicit(&c->occ_handle[idx], memory_order_relaxed) == BWA_MK_H((uint16_t)idx, g))
+        atomic_store_explicit(&c->occ_handle[idx], 0u, memory_order_relaxed);
     c->priority[idx] = 128;                                   /* defined default for EVERY alloc (sources AND oneshots),
                                                               * so a recycled slot never leaks its prior priority */
     c->group[idx] = 0;                                        /* group 0, matching the memset CMD_SRC_CREATE gives the
@@ -1154,6 +1264,301 @@ static inline void eq_onset_coeffs(VoiceEq* e, const float co_tgt[3][5], float c
     for (int b = 0; b < 3; ++b) for (int k = 0; k < 5; ++k) { e->co[b][k] = co_tgt[b][k]; co_step[b][k] = 0.f; }
 }
 
+/* CMD_COMMIT's half of the Doppler playout clock: file this commit as a snapshot and re-aim the
+ * playout delay. Leaves dopc.head on the knot the caller writes the committed positions into.
+ *
+ * THE DELAY. Snapshot i can be played out once its successor is here, so the playout must trail
+ * the frame count by at least (arrival of i+1) - (stamp of i) = lateness of i+1 + the interval.
+ * The window keeps the largest interval and the largest lateness separately and adds them. Their
+ * measured sum (the two coinciding) was tried first and breathes: 256-frame blocks in a 480-frame
+ * device period line a late drain up with a long interval once every several seconds, each new
+ * record stalls the playout, and each expiry slews it back. The bound holds still.
+ * THE INTERVAL it keeps is the smaller of the two there are: between the stamps, and between the
+ * arrivals. The need above is also (arrival interval) + (lateness of i), so whichever interval is
+ * smaller still bounds it with the largest lateness. The stamp interval alone counted one event
+ * twice whenever the stamp is not the arrival's own clock (a client's frame time): a frame that
+ * took 100 ms to reach its commit arrives 100 ms late AND the next frame is stamped 100 ms on,
+ * and the delay went to 142 ms where 122 covers it. The smaller one does not breathe either: over
+ * any window the arrival intervals average the stamp intervals, so one pair is always as long.
+ * It learns from EVERY commit, with no fit test, so it has no wrong value to lock on: a client that
+ * hitches gets a longer delay for the life of the window and the next hitch plays through it.
+ *
+ * Commits closer than BWA_DOP_COALESCE_S share a snapshot (latest positions, first stamp): the
+ * Python and MATLAB layers commit on every write, and a source written before the listener in one
+ * frame would otherwise move one snapshot ahead of it. */
+static void dopc_commit(RtCore* c, uint64_t stamp_ns, uint8_t clock) {
+    DopClock* k = &c->dopc;
+    const double sr = (double)c->sample_rate;
+    const double a  = (double)k->frames;
+    const double cap = BWA_DOP_CAP_S * sr;
+    if (!stamp_ns) clock = RT_CLOCK_NONE;
+    if (k->n && clock != k->clock) k->n = 0;          /* the stamps changed clocks: nothing compares across */
+    /* THE CLIENT'S CLOCK (bwa_commit_stamped) can leave the frame count, which the engine's own
+     * monotonic clock cannot: a timer reset, a machine that slept, a game clock that paused while
+     * the commits went on, a page that changed time sources. The window cannot follow that, and
+     * the way out is a restart of the playout on this commit (a jump the smoother glides). A
+     * restart moves the target by speed x delay, a teleport whose size is the delay (4.7 cents at
+     * the fly-by's 7.8 m/s and 24 ms, 17 behind a 2048-frame pull's 61 ms, 36 behind a 4096's
+     * 104 ms), so no rule here may fire on a TRUE clock, however the client hitches, bunches its
+     * commits, pauses or beats against the device. `test_doppler_fft --stamped` renders those
+     * clients and requires a count of 0 (its quick form is the doppler_stamped ctest). Two rules
+     * that fired there were tried and removed: a SINGLE commit late past the cap (a 100 ms frame
+     * behind an 85 ms device pull is one), and two late commits running past HALF the cap or past
+     * `room` (a pull deeper than that, or a 10 fps client, produces them on every pull). What is
+     * left of them is below: early by the whole cap, and late past the whole cap twice running.
+     *   EARLY: a stamp earlier than every one in the window, by a margin. A slow frame is late,
+     *     and the frame after it is back where the window already was, so a stamp that early is
+     *     a clock that stepped forward. Unrestarted, the step is one segment of the path
+     *     stretched by the step, the source crawling across it (0.42 cents per ms at 7.8 m/s:
+     *     20 ms read 8.4, 100 ms 29), and the playout a step further behind for the life of the
+     *     window. The margin is the larger of two things. Half the playout delay: a restart
+     *     moves the target by speed x delay, and a step of half that costs about the same
+     *     (measured: 4.7 cents for the restart at 24 ms, 5.2 for a 12 ms step; behind a 2048
+     *     pull, 17 for the restart and 12.5 for a 30 ms step). And one interval plus the
+     *     safety, which is what a client CAN undercut its own window by with a true clock: a
+     *     frame that reaches its commit quickly after 4 s of frames that all worked until the
+     *     next one was due, or a frame rate that beats slowly against the block or the device's
+     *     pull, where the lateness climbs for minutes and wraps down by the smaller of the two
+     *     periods. Neither restarts by itself now that the rule asks for a stamp jump as well
+     *     (below), but either can fall in a drain that holds one: the quick frame comes after
+     *     a skipped one (rt_feature's E_SKIP row), and then this floor is all that says it is
+     *     not a step. So a forward step shorter than the margin is not told from that and is
+     *     played through (8.4 cents at 20 ms on 60 Hz frames). Behind a deep pull half the
+     *     delay is the larger term, and it is there for the price alone: no true clock in the
+     *     sweep needs it, and without it a 30 ms step behind a 4096-frame pull is a 38 cent
+     *     restart where playing it through is 12.
+     *     ONE DRAIN IS JUDGED AS A WHOLE. Behind a deep pull three frames' commits arrive in one
+     *     block, oldest first, and the oldest is the latest. Judged one by one against a window
+     *     each of them moves, a step was absorbed a frame at a time: the first commit after it
+     *     is early by less than the margin, drags the window's earliest down, and the next is
+     *     measured from there (60 fps behind 2048: a 60 ms step restarted in 7 of 12 phases of
+     *     the pull, now 12 of 12; 45 ms in 4, now 10). So the window's earliest and the margin
+     *     are taken when the arrival count changes and hold for every commit of that drain.
+     *     THE STAMPS MUST HAVE JUMPED. An early arrival is not a stepped clock. A client that
+     *     got quicker for good (a queue between the frame and the commit that clears: a busy
+     *     page's message queue), a device that dropped audio (the frame count falls behind the
+     *     wall clock) and a clock that stepped forward all show the same thing in the lateness:
+     *     it falls by D and stays. They differ in what playing through costs. After a step the
+     *     stamps disagree with the positions (one segment stretched by D, 0.42 cents per ms).
+     *     After the other two the stamps are as true as ever, the playout is merely D further
+     *     behind than it needs to be for 4 s, and a restart there is a glide the client did
+     *     nothing to earn (a 40 ms queue clearing: 0.4 cents played through, 11 restarted). The
+     *     one thing that tells them apart is WHICH interval was odd: a step is a stamp interval
+     *     longer than every interval in the window, by the step. So the rule fires only in a
+     *     drain where a stamp came more than the window's largest interval (and the safety)
+     *     after the one before it. A slow frame also does that, but the frame after a slow one
+     *     is back where the window already was, not earlier than all of it. The true clock
+     *     that still shows both signs is a queue that clears ON a slow frame (40 ms behind, a
+     *     60 ms frame, then on time): it restarts, at 22 cents where the slow frame alone is 21.
+     *     THE WAIT is the same condition: with no interval in the window nothing says what a
+     *     jump is, so there is no rule. After a restart the window holds ONE lateness, as
+     *     likely the latest as the earliest (behind a deep pull it IS the latest: the oldest
+     *     commit of the drain), and no interval. An interval is the smaller of the stamp
+     *     interval and the arrival interval, so it takes a second commit to learn one, and
+     *     behind a deep pull a second DRAIN (inside one drain the arrival interval is 0). It is
+     *     taken with the rest when the drain starts, so the drain that teaches the first
+     *     interval is not judged by it. That covers a restart, the start of a stream, the
+     *     second commit after a pause as long as the window (the first is still held against
+     *     the window from before the pause, and then stands in it alone) and a client slower
+     *     than the cap, which never learns an interval (each of its is a gap) and so keeps only
+     *     "earlier by the whole cap". A frame counter and a timer did this job first (16 commits and 1 s, then
+     *     4 frames and 50 ms with a re-arm on a gap and a fallback interval): each part could
+     *     be deleted with every test green, some because another part covered for it. A step
+     *     that lands inside the wait is played through whatever its size up to the cap (29
+     *     cents at 100 ms). Earlier by the whole cap needs no jump and does not wait: it is
+     *     what is left for a clock an hour ahead when nothing else can be judged, and it is
+     *     also what a device dropout of 150 ms or more trips.
+     *   BACK, WITH NO ROOM: a stamp earlier than the LAST one, which no true clock produces,
+     *     whose lateness leaves the delay no room under the cap. With room the step is played
+     *     through: the stamps clamp to the last good one until the clock catches up (the
+     *     committed positions for that long, 4 to 7 cents) and the window learns the new
+     *     lateness. Without it the cap would hold the playout short of its own delay until the
+     *     window forgot the old clock (a 140 ms step back read 0.4 cents rms for 4 s, the
+     *     staircase's figure).
+     *   LATE PAST THE CAP, TWICE RUNNING: a clock that stopped while the commits went on, or
+     *     runs behind since it did. Once is a frame that took that long to reach its commit.
+     * A GAP IS NOT LEARNED. A commit later than everything in the window by more than the cap
+     * less one interval is a frame the delay cannot cover inside the cap, like an interval past
+     * the cap: it is rendered as a jump (dopc_block) and its lateness is not learned, or one
+     * long stall would hold the delay at the cap for 4 s. It is measured from the window's
+     * LATEST, not its earliest, so that a deep pull's own spread is not counted as the stall
+     * (measured from the earliest, a 100 ms frame behind a 4096-frame pull was a gap with the
+     * frame's time and a learned interval with the engine's stamp, and the frame's time lost by
+     * 0.2 to 1.3 cents rms in those cells). With the frame's time a 140 ms frame is 140 ms late
+     * and one interval on, 157 ms of need: a gap, as it is for bwa_commit, whose interval is
+     * 157 ms.
+     * What none of the rules sees is a clock that stands still for less than the cap and is then
+     * true again. Its commits look like one frame that took that long, and it costs what that
+     * frame costs (dopc's own hitch figure: 20 cents at 50 ms, 30 at 100, the delay longer by the
+     * stall for 4 s). Telling it apart needs "the stamp stood still while commits arrived",
+     * which a client that commits twice in a slow frame also does.
+     * The other blind spot is a clock that stops for between `room` and the cap and then runs
+     * on that far behind. No stamp is earlier than the last, so BACK does not fire, and no
+     * commit is late past the cap, so the delay sits short at the cap for 4 s (a 140 ms stop:
+     * 12.6 ms and 0.44 cents rms, the squeeze BACK exists to prevent; test_commit_stamped pins
+     * it from both sides). "Late past room, twice running" would catch it and is the second
+     * removed rule above.
+     * The engine's own stamps never get here: what it learns from a long stall is a longer
+     * delay, on purpose. */
+    bool gap = false;                                  /* this commit's lateness is a GAP: not learned */
+    if (k->n && clock >= RT_CLOCK_CLIENT && k->have_prev) {
+        const double sc = (double)(int64_t)(stamp_ns - k->base_ns) * 1e-9 * sr;
+        const double u = a - sc;
+        const double safety = BWA_DOP_SAFETY_S * sr;
+        if (a != k->a_ref) {       /* a new drain: all of it is judged against the window as it stood before it */
+            k->a_ref = a; k->ulo_ref = k->ulo;
+            k->early_ref = BWA_DOP_EARLY_FRAC * (k->off - k->ulo);
+            if (k->early_ref < k->iv + safety) k->early_ref = k->iv + safety;
+            k->iv_ref = k->iv; k->jump_ref = false;
+        }
+        if (k->iv_ref > 0.0 && sc - k->s_prev > k->iv_ref + safety) k->jump_ref = true;   /* THE STAMPS MUST HAVE JUMPED */
+        const bool back = sc < k->s_prev - BWA_DOP_COALESCE_S * sr;
+        const bool far  = u > k->ulo + cap;
+        double room = cap - k->iv - safety;
+        if (room < 0.0) room = 0.0;
+        if (u < k->ulo_ref - cap || (k->jump_ref && u < k->ulo_ref - k->early_ref) || (back && u > k->ulo + room) || (far && k->late_run)) {
+            k->n = 0; k->restarts++;
+        } else { k->late_run = far; gap = u - k->uhi + k->iv > cap; }
+    }
+    if (!k->n) {
+        k->clock = clock; k->base_ns = stamp_ns; k->have_prev = k->have_tau = k->have_win = false;
+        /* The drain's references are in the old timeline's scale, so they are taken again. No test
+         * can tell this from leaving them: stale, they sit below every new lateness by the age of
+         * the old timeline, and all that differs is whether a second step of the whole cap inside
+         * the same pull restarts now or one pull later. late_run does matter (rt_feature: one late
+         * commit after a late-twice restart is a gap, not a second restart). */
+        k->a_ref = -1.0; k->late_run = false;
+    }
+    double s = clock != RT_CLOCK_NONE ? (double)(int64_t)(stamp_ns - k->base_ns) * 1e-9 * sr : a;
+
+    const double wlen = BWA_DOP_WIN_S * sr;
+    if (!k->have_win) {
+        for (uint32_t i = 0; i < BWA_DOP_WIN; ++i) { k->w_iv[i] = 0.0; k->w_ulo[i] = DBL_MAX; k->w_uhi[i] = -DBL_MAX; }
+        k->w_t0 = a; k->w_cur = 0; k->have_win = true;
+    }
+    for (uint32_t adv = 0; a >= k->w_t0 + wlen && adv < BWA_DOP_WIN; ++adv) {
+        k->w_t0 += wlen; k->w_cur = (k->w_cur + 1u) % BWA_DOP_WIN;
+        k->w_iv[k->w_cur] = 0.0; k->w_ulo[k->w_cur] = DBL_MAX; k->w_uhi[k->w_cur] = -DBL_MAX;
+    }
+    if (a >= k->w_t0 + wlen) k->w_t0 = a;              /* a silence longer than the window emptied it */
+    if (k->have_prev) {
+        if (s < k->s_prev) s = k->s_prev;             /* a clock that stepped back (a worklet's can) */
+        /* An interval past the cap is a GAP (a stall, a paused client), not a cadence: no delay
+         * inside the cap covers it, so it is rendered as a jump (dopc_block) and not learned.
+         * Learned, a one-second stall held the pitch 150 ms behind the motion for the next 4 s. */
+        double d = s - k->s_prev;
+        if (a - k->a_prev < d) d = a - k->a_prev;     /* the smaller of the two intervals (THE INTERVAL, above) */
+        if (d <= cap && d > k->w_iv[k->w_cur]) k->w_iv[k->w_cur] = d;
+    }
+    const double u = a - s;
+    if (gap) {                                         /* unless the window holds nothing else to stand on */
+        gap = false;
+        for (uint32_t i = 0; i < BWA_DOP_WIN; ++i) if (k->w_uhi[i] > -DBL_MAX) gap = true;
+    }
+    if (!gap) {
+        if (u < k->w_ulo[k->w_cur]) k->w_ulo[k->w_cur] = u;
+        if (u > k->w_uhi[k->w_cur]) k->w_uhi[k->w_cur] = u;
+    }
+    k->s_prev = s; k->a_prev = a; k->have_prev = true;
+    double iv = 0.0, ulo = DBL_MAX, uhi = -DBL_MAX;
+    for (uint32_t i = 0; i < BWA_DOP_WIN; ++i) {
+        if (k->w_iv[i]  > iv)  iv  = k->w_iv[i];
+        if (k->w_ulo[i] < ulo) ulo = k->w_ulo[i];
+        if (k->w_uhi[i] > uhi) uhi = k->w_uhi[i];
+    }
+    k->off = uhi + iv + BWA_DOP_SAFETY_S * sr;
+    if (k->off > ulo + cap) k->off = ulo + cap;
+    k->ulo = ulo; k->uhi = uhi; k->iv = iv;
+
+    const uint32_t M = BWA_DOP_KNOTS - 1u;
+    if (!k->n) { k->head = 0; k->n = 1; k->ks[0] = s; return; }   /* knots past n are never read */
+    if (s - k->ks[k->head] < BWA_DOP_COALESCE_S * sr) return;
+    /* Keep the ring as long as the delay. A client with more than BWA_DOP_KNOTS commits per playout
+     * delay (240 Hz once a hitch has grown the delay) fills the ring with knots the playout has
+     * not reached, and the rule below then stretches ONE segment over the rest: a 90 ms chord
+     * once per delay, which cuts every turn in the path (found in review; a straight line at
+     * constant speed hides it, because positions are what is interpolated). So while the newest
+     * segment is shorter than an even share of the delay, and the playout is not on it, the
+     * newest knot moves to this commit. Every knot is still a true (stamp, position) pair; there
+     * are fewer of them. The delay to cover is the larger of the one asked for and the one the
+     * playout is really at (it comes down from a forgotten hitch over seconds). */
+    const double span = (s - k->tau > k->off) ? s - k->tau : k->off;
+    if (k->n > 1u && k->have_tau && k->ks[(k->head - 1u) & M] > k->tau &&
+        k->ks[k->head] - k->ks[(k->head - 1u) & M] < span / (double)(BWA_DOP_KNOTS - 3u)) { k->ks[k->head] = s; return; }
+    /* Full, and the playout has not reached the second-oldest knot: the oldest still starts the
+     * segment being played. Move the newest knot instead, which drops one corner of a path the
+     * playout is not on yet. */
+    if (k->n == BWA_DOP_KNOTS && k->have_tau && k->ks[(k->head + 2u) & M] > k->tau) { k->ks[k->head] = s; return; }
+    k->head = (k->head + 1u) & M;
+    if (k->n < BWA_DOP_KNOTS) k->n++;
+    k->ks[k->head] = s;
+}
+
+/* where playout time t sits in the knots: knot j and the fraction of the way to knot j + 1 */
+static void dopc_locate(const DopClock* k, double t, uint32_t* j, float* f) {
+    const uint32_t M = BWA_DOP_KNOTS - 1u;
+    uint32_t i = k->head;
+    for (uint32_t q = 1; q < k->n && k->ks[i] > t; ++q) i = (i - 1u) & M;
+    *j = i; *f = 0.f;
+    if (i == k->head || k->ks[i] > t) return;         /* at or past the newest, or older than all: hold it */
+    const double span = k->ks[(i + 1u) & M] - k->ks[i];
+    if (span > 0.0) *f = (float)((t - k->ks[i]) / span);
+}
+
+/* The Doppler playout clock, once per block after the drain: advance tau across this block and
+ * find the block's two ends in the knots.
+ * tau moves with THIS thread's frames, at rate 1 while it sits where the window asks, and inside
+ * 1 +/- BWA_DOP_SLEW while it re-aims, because a change of rate is a change of pitch (scaled by the
+ * shift) and a step is a chirp. Two hard limits. It never passes the newest snapshot: there the
+ * source holds, which is the committed position, exactly what the staircase rendered; the next
+ * commit finds the delay grown by the stall and nothing steps. And it is never more than
+ * BWA_DOP_CAP_S behind: past that a gap between commits is a jump to render like any teleport
+ * (the smoother glides it), not seconds of motion to replay late. The jump goes straight to the
+ * delay the window asks for, which the gap did not change.
+ * `tracked`: the listener is the tracker's (it moves per block on its own, outside any commit), so
+ * it ramps from the last block's pose to this one instead of reading the snapshots. */
+static void dopc_block(RtCore* c, uint32_t n, bool tracked) {
+    DopClock* k = &c->dopc;
+    const double sr = (double)c->sample_rate;
+    const double a  = (double)k->frames;
+    k->frames += n;
+    k->j0 = k->j1 = k->head; k->f0 = k->f1 = 0.f;
+    if (k->n) {
+        const double newest = k->ks[k->head];
+        const double want = a - k->off;
+        double t0 = k->have_tau ? k->tau : want;
+        k->have_tau = true;
+        if (t0 < a - (k->ulo + BWA_DOP_CAP_S * sr)) t0 = want;     /* a gap: jump to where the window asks */
+        if (t0 > newest) t0 = newest;
+        double adj = (want - t0) * ((double)n / (BWA_DOP_SLEW_TC_S * sr));
+        const double lim = BWA_DOP_SLEW * (double)n;
+        if (adj > lim) adj = lim; else if (adj < -lim) adj = -lim;
+        double t1 = t0 + (double)n + adj;
+        const bool starved = t1 > newest;
+        if (starved) { t1 = newest; if (!k->starved && t0 < newest) k->starves++; }
+        k->starved = starved;
+        k->tau = t1;
+        dopc_locate(k, t0, &k->j0, &k->f0);
+        dopc_locate(k, t1, &k->j1, &k->f1);
+        const double lag = a + (double)n - k->ulo - t1;
+        uint64_t lb; memcpy(&lb, &lag, sizeof lb);
+        atomic_store_explicit(&c->dop_lag_pub, lb, memory_order_relaxed);
+        atomic_store_explicit(&c->dop_starves, k->starves, memory_order_relaxed);
+        atomic_store_explicit(&c->dop_restarts, k->restarts, memory_order_relaxed);
+    }
+    if (tracked || !k->n) {
+        memcpy(k->lis0, tracked ? k->lis_prev : c->lis.p_active, sizeof k->lis0);
+        memcpy(k->lis1, c->lis.p_active, sizeof k->lis1);
+    } else {
+        const uint32_t M = BWA_DOP_KNOTS - 1u;
+        for (int q = 0; q < 3; ++q) {
+            k->lis0[q] = k->klis[k->j0][q] + (k->klis[(k->j0 + 1u) & M][q] - k->klis[k->j0][q]) * k->f0;
+            k->lis1[q] = k->klis[k->j1][q] + (k->klis[(k->j1 + 1u) & M][q] - k->klis[k->j1][q]) * k->f1;
+        }
+    }
+    memcpy(k->lis_prev, c->lis.p_active, sizeof k->lis_prev);
+}
+
 /* (re)start a voice's Doppler delay line clean: clear its ring slice + snap the delay next block, so a
  * fresh enable or a replay doesn't bleed the previous tail through the line. Audio thread (bounded). */
 static void dop_line_reset(RtCore* c, Voice* v, uint16_t idx) {
@@ -1240,13 +1645,11 @@ static void drain_commands(RtCore* c) {
             v->path_eq.g_cur[0] = v->path_eq.g_cur[1] = v->path_eq.g_cur[2] = 1.f;  /* flat pathing EQ */
             for (int b = 0; b < 3; ++b) v->path_eq.co[b][0] = 1.f;
             memset(&c->para[idx], 0, sizeof c->para[idx]);   /* fresh parametric-bed state for the slot */
-            /* drop any publish the sim left for the prior occupant of this slot (the stores are
-             * atomic, so a concurrent sim publish for the old handle can't tear; either way the new
-             * gen won't match it). */
-            atomic_store_explicit(&c->occ_handle[idx], 0u,   memory_order_relaxed);
-            atomic_store_explicit(&c->occ_val[idx],    1.f,  memory_order_relaxed);
-            atomic_store_explicit(&c->occ_eq[idx], eq_pack((float[3]){1.f,1.f,1.f}), memory_order_relaxed);
-            atomic_store_explicit(&c->occ_dir[idx],    1.f,  memory_order_relaxed);
+            /* The occlusion publish slot is NOT cleared here. It is gated on the whole handle, so
+             * a publish for the prior occupant is already inert. Clearing it dropped the publish a
+             * caller made for THIS handle between rt_source_create and this drain: manual
+             * occlusion set on a new source's first frame was lost until the next change.
+             * alloc_handle handles the one stale case the gate cannot see (generation wrap). */
             atomic_store_explicit(&c->dir_pub[idx],    0u,   memory_order_relaxed);
         } break;
         case CMD_SRC_DESTROY: { Voice* v = voice_for(c, cmd->handle);
@@ -1385,6 +1788,9 @@ static void drain_commands(RtCore* c) {
                            * playing a mid-steal handle could always reach this; rt_sound_publish
                            * made the engine able to do it to itself, at a decode's timing. */
                           if (v->stopping != 2) v->stopping = 0;
+                          v->dop_cold = true;                   /* this play starts where its commit puts the source
+                                                                 * (a block boundary between the play and its commit
+                                                                 * starts it on the old position, as it always did) */
                           if (v->dop_on) dop_line_reset(c, v, BWA_H_IDX(cmd->handle)); } } break;
         case CMD_STOP: { Voice* v = voice_for(c, cmd->handle);
             /* Fade the gate to 0 over one block, then finalize (playing=false) in pause_gate — a
@@ -1531,6 +1937,8 @@ static void drain_commands(RtCore* c) {
             memcpy(c->lis.q_pending, &cmd->u.lis.qx, sizeof(float) * 4);
             break;
         case CMD_COMMIT: {
+            dopc_commit(c, cmd->u.commit.stamp_ns, cmd->u.commit.clock);    /* picks the Doppler snapshot this commit writes */
+            const uint32_t dk = c->dopc.head;
             bool lis_moved = memcmp(c->lis.p_active, c->lis.p_pending, sizeof c->lis.p_active) != 0 ||
                              c->lis.nex_active != c->lis.nex_pending ||
                              memcmp(c->lis.ex_active, c->lis.ex_pending, sizeof c->lis.ex_active) != 0;
@@ -1545,6 +1953,7 @@ static void drain_commands(RtCore* c) {
             memcpy(c->lis.q_active, c->lis.q_pending, sizeof c->lis.q_active);
             memcpy(c->lis.ex_active, c->lis.ex_pending, sizeof c->lis.ex_active);
             c->lis.nex_active = c->lis.nex_pending;
+            memcpy(c->dopc.klis[dk], c->lis.p_active, sizeof c->dopc.klis[dk]);
             for (uint32_t i = 0; i < c->voice_cap; ++i) {
                 Voice* v = &c->voices[i];
                 if (!v->active) continue;
@@ -1553,6 +1962,10 @@ static void drain_commands(RtCore* c) {
                     v->dirty = true;
                 }
                 if (lis_moved) v->dirty = true;                /* gains are listener-relative */
+                if (v->dop_cold) {
+                    for (uint32_t q = 0; q < BWA_DOP_KNOTS; ++q) memcpy(v->dop_hist[q], v->pos_active, sizeof v->dop_hist[q]);
+                    v->dop_cold = false;
+                } else memcpy(v->dop_hist[dk], v->pos_active, sizeof v->dop_hist[dk]);
             }
         } break;
         case CMD_SOUND_RETIRE: {
@@ -2516,26 +2929,65 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
     if (first) v->nf_g_cur = nf_tgt;                             /* onset: the shelf at target (1 = off) */
     const int use_nf = v->nf_on || v->nf_g_cur > 1.f + 1e-4f;      /* keep ramping a just-disabled voice flat */
     if (use_nf) nf_step = (nf_tgt - v->nf_g_cur) / (float)nr;
-    float dop_ds = 0.f, dop_k = 0.f, *dring = NULL; uint32_t dmask = 0;
+    float dop_ds0 = 0.f, dop_dstep = 0.f, dop_k = 0.f, *dring = NULL; uint32_t dmask = 0;
     if (v->dop_on && c->dop_ring) {
-        dop_ds = (dch ? 0.f : dist) / sos * (float)c->sample_rate;      /* raw propagation delay (samples;
-                                                                         * routed: glide the line out to 0
-                                                                         * rather than dropping it, which
-                                                                         * would step the waveform) */
-        float maxd = (float)(c->dop_ringlen - 2);          /* keep both interpolation taps in-ring */
-        if (dop_ds > maxd) dop_ds = maxd;
-        if (v->dop_init) { v->dop_delay = dop_ds; v->dop_dtgt = dop_ds; v->dop_init = false; }  /* snap: no enable glitch */
-        /* The read delay is low-passed toward distance/c PER SAMPLE with a 2-pole filter (target then
-         * delay, BWA_DOPPLER_TAU each). Position is committed per video frame (~60 Hz) but we render many
-         * samples per frame, so the raw target is a staircase; its fundamental (the commit rate) would
-         * FM-modulate the carrier into audible sidebands (worse at HF). The cutoff (~5 Hz, BWA_DOPPLER_TAU
-         * = 32 ms) was set with test_doppler_fft: it keeps the commit-rate sidebands below ~ -45 dB at
-         * 1 kHz / -38 dB at 4 kHz. Low-passing the delay preserves the ramp's SLOPE, so steady-motion
-         * pitch is exact; it only offsets the delay value by ~v*group_delay (sub-millisecond), and
-         * rounds pitch transitions over the group delay (natural). A plain velocity tracker is worse
-         * here (it overshoots each staircase step). */
+        const float maxd = (float)(c->dop_ringlen - 2);    /* keep both interpolation taps in-ring */
+        /* The target is the propagation delay at this block's two ends on the playout clock
+         * (DopClock: the committed snapshots, interpolated a little in the past), ramped between
+         * them, so it is piecewise linear in time and its slope is the travel between two commits
+         * over the time the CLIENT took between them. A committed listener and the source are
+         * read at the same playout time: a source that moves with the listener keeps its distance
+         * exactly. A TRACKED listener is read now and the source one playout delay ago, so a
+         * source attached to the head picks up head acceleration x delay / c (3 m/s2: 0.4 cents
+         * at 24 ms).
+         * A routed voice glides the line out to 0 rather than dropping it, which would step the
+         * waveform. */
+        float ds0 = 0.f, ds1 = 0.f;
+        if (dch) { /* 0 */ }
+        else if (atomic_load_explicit(&c->dop_stair, memory_order_relaxed)) ds0 = ds1 = dist / sos * (float)c->sample_rate;
+        else {
+            const DopClock* k = &c->dopc;
+            const uint32_t M = BWA_DOP_KNOTS - 1u;
+            if (v->dop_init && v->dop_cold)                /* played ahead of its commit: no history yet */
+                for (uint32_t q = 0; q < BWA_DOP_KNOTS; ++q) memcpy(v->dop_hist[q], v->pos_active, sizeof v->dop_hist[q]);
+            const float (*h)[3] = v->dop_hist;
+            float d0[3], d1[3];
+            for (int q = 0; q < 3; ++q) {
+                d0[q] = k->lis0[q] - (h[k->j0][q] + (h[(k->j0 + 1u) & M][q] - h[k->j0][q]) * k->f0);
+                d1[q] = k->lis1[q] - (h[k->j1][q] + (h[(k->j1 + 1u) & M][q] - h[k->j1][q]) * k->f1);
+            }
+            /* spelled as `dist` is above: a scene where nothing moves renders the same bits it
+             * did when this read the active position */
+            ds0 = sqrtf(d0[0]*d0[0] + d0[1]*d0[1] + d0[2]*d0[2]) / sos * (float)c->sample_rate;
+            ds1 = sqrtf(d1[0]*d1[0] + d1[1]*d1[1] + d1[2]*d1[2]) / sos * (float)c->sample_rate;
+        }
+        if (ds0 > maxd) ds0 = maxd;
+        if (ds1 > maxd) ds1 = maxd;
+        dop_dstep = (ds1 - ds0) / (float)n;                /* per sample */
+        dop_ds0 = ds0;
+        const float dop_ds = ds0 + dop_dstep * (float)start;   /* at the first RENDERED sample (a scheduled start) */
+        /* The read delay is low-passed toward that target PER SAMPLE with a 2-pole filter (target
+         * then delay, BWA_DOPPLER_TAU each, about 5 Hz). The target has corners where the velocity
+         * changes at a snapshot, and a step when a teleport or a long gap lands; the filter rounds
+         * both, and it is what keeps a few ms of noise in the stamps (a client that commits a
+         * varying time after the frame it animated) under half a cent. The cutoff was set with
+         * test_doppler_fft on the old staircase and kept.
+         * Low-passing the delay preserves the ramp's SLOPE, so steady-motion pitch is exact; it only
+         * offsets the delay value by v * group delay (sub-millisecond). */
         dop_k = 1.f / (BWA_DOPPLER_TAU * (float)c->sample_rate);
         if (dop_k > 0.5f) dop_k = 0.5f;
+        if (v->dop_init) {
+            /* Start the filter where a line that had always been running would be: behind the
+             * ramp by slope / k per pole. An enable in mid-flight is then on pitch from its first
+             * sample instead of gliding there. A slope past 100 m/s is a jump in progress, not a
+             * motion, and starts on the target. */
+            const float lead = fabsf(dop_dstep) < 0.3f ? dop_dstep / dop_k : 0.f;
+            v->dop_dtgt  = dop_ds - lead;
+            v->dop_delay = dop_ds - 2.f * lead;
+            if (v->dop_dtgt  < 0.f) v->dop_dtgt  = 0.f; else if (v->dop_dtgt  > maxd) v->dop_dtgt  = maxd;
+            if (v->dop_delay < 0.f) v->dop_delay = 0.f; else if (v->dop_delay > maxd) v->dop_delay = maxd;
+            v->dop_init = false;
+        }
         dring = c->dop_ring + (size_t)idx * c->dop_ringlen; dmask = c->dop_ringlen - 1;
     }
 
@@ -2783,7 +3235,12 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
                 float older = dring[(v->dop_w - di - 1) & dmask];   /* di+1 samples ago */
                 s = newer * (1.f - df) + older * df;
                 v->dop_w++;
-                v->dop_dtgt  += (dop_ds      - v->dop_dtgt)  * dop_k;   /* 2-pole, per sample: smooth the target ... */
+                /* 2-pole, per sample: smooth the target, which ramps across the block. The ramp is the
+                 * closed form, not a running add: a step of 0.009 samples added to a delay of 500
+                 * rounds the same way 256 times, 0.004 samples by the block's end, and the reset at
+                 * the next block is a sawtooth in the target (0.03 cents measured). A still source
+                 * has a step of 0, and + 0 is exact either way. */
+                v->dop_dtgt  += (dop_ds0 + dop_dstep * (float)i - v->dop_dtgt) * dop_k;
                 v->dop_delay += (v->dop_dtgt - v->dop_delay) * dop_k;   /* ... then the read delay -> continuous rate */
             }
             if (!streaming && !ended) {
@@ -2826,6 +3283,17 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
             } else r_sig[j] = s;
             if (pv_slot) { pv_slot[i] = pv_g * s; pv_g += pv_step; }   /* the point share (own slot: =, not +=) */
         }
+        /* Denormal guard (dsp/denorm.h). The rows first: a tail can cross from the floor to the
+         * subnormals inside one chunk (it does on the occlusion EQ, test_denormal section 1), and
+         * these rows feed the SH field, the HRTF convolutions and every tap. Then the states, so
+         * no tail outlives the chunk below the floor. */
+        if (fs) { for (int b = 0; b < BWA_FS_BANDS; ++b) vec_snap(r_fs + (size_t)b * BWA_MIX_CHUNK, cn); }
+        else    { vec_snap(r_sig, cn); if (use_dual) vec_snap(r_dl, cn); }
+        if (use_dc)  vec_snap(r_sd, cn);
+        if (path_on) vec_snap(r_sp, cn);
+        if (ism_on)  for (int m = 0; m < ism_n; ++m) vec_snap(r_ism + (size_t)m * BWA_MIX_CHUNK, cn);
+        if (pv_slot) vec_snap(pv_slot + c0, cn);
+        voice_snap_states(v);
         /* channel pass: every ramp is anchored at the block's own start (k0), see vec.h */
         const uint32_t k0 = c0 - start;
         float* const b0 = bus + c0;
@@ -3182,6 +3650,11 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
                 rem += rem_step;
                 resm += sm_step;
             }
+            if (use_re || imp2) {                      /* denormal guard: only these two put a filter in the rows */
+                for (int k = 0; k < nch; ++k) vec_snap(scr + (size_t)k * BWA_MIX_CHUNK, cn);
+                if (imp2) for (int k = 0; k < nch; ++k) vec_snap(scl + (size_t)k * BWA_MIX_CHUNK, cn);
+                bed_snap_states(v, pb);
+            }
             if (direct) {                              /* SH->SH: the (rotated) field, basis-converted */
                 for (int k = 0; k < nch; ++k)
                     ramp_mac(c->ambi_direct + (size_t)k * n + c0, scr + (size_t)k * BWA_MIX_CHUNK, cn, 0,
@@ -3321,6 +3794,10 @@ static void mix_bed(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n, u
             rem += rem_step;
             resm += sm_step;
         }
+        /* Denormal guard, states only: this loop is sample-major into the shared buses, so there is
+         * no private row to flush, and a bed that falls silent can put part of ONE block below the
+         * floor before the states are cleared here. */
+        bed_snap_states(v, pb);
         /* land the ramps exactly + fold this block's analysis into the smoothed field */
         pb->mix = pm_tgt;
         for (int b = 0; b < BWA_PARA_BANDS; ++b) {
@@ -3689,9 +4166,18 @@ void rt_render(RtCore* c, float* bus, uint32_t nframes, const bwa_timestamp* ts)
     }
 #if defined(BWA_X86_DENORMAL_FLUSH)
     /* Flush denormals to zero on the audio thread: gain ramps toward 0 (e.g. a voice
-     * moving off a channel) otherwise produce subnormals that stall the FP pipeline. */
-    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
-    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+     * moving off a channel) otherwise produce subnormals that stall the FP pipeline.
+     * The engine sets this mode on x86 only: ARM has one too (FPCR.FZ) and nothing here sets it,
+     * and wasm has none. So the filters also carry the software guard in dsp/denorm.h, and
+     * rt_set_hw_denormal_flush(c, 0) turns the mode OFF here so an x86 test can run that guard
+     * the way a browser does. */
+    if (atomic_load_explicit(&c->hw_denorm_off, memory_order_relaxed)) {
+        _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_OFF);
+        _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_OFF);
+    } else {
+        _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+        _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+    }
 #endif
     BWA_ZONE_BEGIN(zr, "rt_render");
     drain_commands(c);
@@ -3768,10 +4254,15 @@ void rt_render(RtCore* c, float* bus, uint32_t nframes, const bwa_timestamp* ts)
                 moved = memcmp(c->lis.q_active, tq, sizeof tq) != 0;
             memcpy(c->lis.p_active, tp, sizeof tp);
             memcpy(c->lis.q_active, tq, sizeof tq);
+            c->dopc.tracked = true;
             if (moved) for (uint32_t i = 0; i < c->voice_cap; ++i) c->voices[i].dirty = true;
         }
         pose_done: ;
-    }
+    } else c->dopc.tracked = false;
+    /* A tracker that is attached and has never published (Motive not streaming, a wrong body id)
+     * leaves the listener the committed one, and that one is in the snapshots. A latch, not this
+     * block's read: one lost seqlock race under a live tracker must not hand the listener back. */
+    dopc_block(c, nframes, c->dopc.tracked);
 
     memset(bus, 0, sizeof(float) * (size_t)nframes * c->channels);
     /* Acquire-load the taps once (paired with the release stores in rt_set_*_tap): a non-NULL tap
@@ -3937,6 +4428,7 @@ void rt_render(RtCore* c, float* bus, uint32_t nframes, const bwa_timestamp* ts)
                               memory_order_release);
     }
     if (aux) {   /* reflection bed: convolve the aux send + sum onto the bus BEFORE align (so it gets trim+delay too) */
+        vec_snap(aux, nframes);   /* the send taps each voice mid-chain, ahead of its row flush (dsp/denorm.h) */
         BWA_ZONE_BEGIN(zt, "reflect tap");
         bus_tap(c->bus_tap_ud, bus, nframes, c->lis.p_active, c->lis.q_active, aux);
         BWA_ZONE_END(zt);
@@ -4952,11 +5444,19 @@ void rt_set_listener(RtCore* c, const float p[3], const float q[4]) {
     cmd_push(&c->cmds, &cmd);
 }
 
-void rt_commit(RtCore* c) {
+static void commit_push(RtCore* c, uint64_t stamp_ns, uint8_t clock) {
     Cmd cmd = { .type = CMD_COMMIT };
+    cmd.u.commit.stamp_ns = stamp_ns;
+    cmd.u.commit.clock = clock;
     cmd_push(&c->cmds, &cmd);
     drain_events(c);                    /* consume VOICE_ENDED / SOUND_RETIRED acks */
 }
+void rt_commit_stamped(RtCore* c, uint64_t stamp_ns) { commit_push(c, stamp_ns, stamp_ns ? RT_CLOCK_ENGINE : RT_CLOCK_NONE); }
+void rt_commit_client(RtCore* c, uint64_t stamp_ns, uint32_t epoch) {
+    /* the epoch folds into the byte's remaining values: neighbors differ, which is all a restart needs */
+    commit_push(c, stamp_ns, (uint8_t)(RT_CLOCK_CLIENT + epoch % (256u - RT_CLOCK_CLIENT)));
+}
+void rt_commit(RtCore* c) { rt_commit_stamped(c, 0); }
 
 /* ---- assets (control thread; file I/O + alloc) ---- */
 
@@ -5356,6 +5856,9 @@ RtCore* rt_create(uint32_t req_voice_cap, uint32_t sound_cap, uint32_t sample_ra
     atomic_store_explicit(&c->lim_on, 1, memory_order_relaxed);
     atomic_store_explicit(&c->lim_ceiling, 0.891251f, memory_order_relaxed);   /* 10^(-1/20) */
     c->lim_gain  = 1.0f;
+#if defined(BWA_DENORM_NO_HW)
+    atomic_store_explicit(&c->hw_denorm_off, 1, memory_order_relaxed);   /* a measuring build (dsp/denorm.h) */
+#endif
     c->lim_att_a = 1.0f - expf(-1.0f / (0.001f * (float)sample_rate));
     c->lim_rel_a = 1.0f - expf(-1.0f / (0.120f * (float)sample_rate));
     /* PLACEHOLDER geometry: the default grid whatever `channels` is. Every real caller (engine.c,
@@ -5398,6 +5901,7 @@ bool rt_set_layout(RtCore* c, const Layout* L) {
      * pushed after start overwrite this every frame; a pose-less client hears from the center) */
     memcpy(c->lis.p_active,  c->layout.ref, sizeof c->lis.p_active);
     memcpy(c->lis.p_pending, c->layout.ref, sizeof c->lis.p_pending);   /* readback: see rt_create */
+    c->dopc.n = 0;                               /* the Doppler snapshots hold the old listening point */
     build_bed_decode(c);                         /* re-derive the bed decode for the new geometry */
     c->rq_state = 0;                             /* new aligner starts flat: re-send the room-EQ targets */
     /* ... and its static room_eq engaged, judged against the point the cuts were measured at */
@@ -5748,6 +6252,55 @@ void rt_set_extra_listeners(RtCore* c, const float* xyz, uint32_t n) {
     }
     cmd.u.exlis.n = (uint8_t)(xyz ? n : 0);
     cmd_push(&c->cmds, &cmd);
+}
+
+void rt_set_doppler_snapshots(RtCore* c, int on) {
+    if (c) atomic_store_explicit(&c->dop_stair, on ? 0 : 1, memory_order_relaxed);
+}
+double rt_doppler_playout_lag(RtCore* c, uint32_t* starves) {
+    if (!c) return 0.0;
+    if (starves) *starves = atomic_load_explicit(&c->dop_starves, memory_order_relaxed);
+    const uint64_t lb = atomic_load_explicit(&c->dop_lag_pub, memory_order_relaxed);
+    double lag; memcpy(&lag, &lb, sizeof lag);
+    return lag;
+}
+uint32_t rt_doppler_restarts(RtCore* c) {
+    return c ? atomic_load_explicit(&c->dop_restarts, memory_order_relaxed) : 0u;
+}
+float rt_doppler_delay(RtCore* c, uint32_t h) {
+    const uint16_t i = BWA_H_IDX(h);
+    return (c && i < c->voice_cap && c->voices[i].gen == BWA_H_GEN(h)) ? c->voices[i].dop_delay : -1.f;
+}
+void rt_set_hw_denormal_flush(RtCore* c, int on) {
+    if (c) atomic_store_explicit(&c->hw_denorm_off, on ? 0 : 1, memory_order_relaxed);
+}
+
+/* Reads the bits, not the value: a compare would answer differently under DAZ. */
+static uint32_t denorm_low_count(const float* x, uint32_t n) {
+    uint32_t fl, low = 0;
+    const float f = BWA_DENORM_FLOOR;
+    memcpy(&fl, &f, sizeof fl);
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t u;
+        memcpy(&u, &x[i], sizeof u);
+        u &= 0x7FFFFFFFu;
+        if (u != 0 && u < fl) ++low;
+    }
+    return low;
+}
+
+uint32_t rt_denorm_state_count(const RtCore* c) {
+    uint32_t low = 0;
+    if (!c) return 0;
+#define DENORM_COUNT(p, n) low += denorm_low_count((p), (uint32_t)(n));
+    for (uint32_t i = 0; i < c->voice_cap; ++i) {
+        const Voice* v = &c->voices[i];
+        VOICE_IIR_MONO(DENORM_COUNT, v)
+        VOICE_IIR_BED(DENORM_COUNT, v)
+        if (c->para) low += denorm_low_count(&c->para[i].lp[0][0], (uint32_t)(sizeof c->para[i].lp / sizeof(float)));
+    }
+#undef DENORM_COUNT
+    return low;
 }
 
 void rt_set_limiter(RtCore* c, int on) {

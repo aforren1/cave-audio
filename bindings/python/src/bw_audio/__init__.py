@@ -960,6 +960,7 @@ class Engine:
         self._started = False
         self._autocommit = bool(autocommit)
         self._frame_depth = 0
+        self._frame_time = None     # the outermost frame block's time, if it gave one
         self._dirty = False
         raw = _bwa.create(desc)
         if raw is None:
@@ -1016,10 +1017,10 @@ class Engine:
         the first block at the old position. A block with no pending write commits nothing.
         """
         if self._dirty and self._autocommit:
-            self.commit()
+            self.commit()               # inside a timed frame block this carries the block's time
 
     @contextlib.contextmanager
-    def frame(self):
+    def frame(self, time: Optional[float] = None):
         """Group this frame's writes into ONE commit, taken at the block's exit.
 
         This is the coherence path. Inside the block a position or pose write only marks state
@@ -1044,15 +1045,27 @@ class Engine:
 
         A play call inside the block flushes first (see ``Source.play``), and an explicit
         ``commit()`` inside it lands at once and leaves nothing for the exit.
+
+        ``time`` is the time of the frame these writes belong to, for the Doppler target: see
+        ``commit``. Every commit made inside the block carries it (the exit's, a play's flush, a
+        bare ``commit()``). With nested blocks the outermost one's time is used. Nothing is stamped
+        for you: pass your own frame time, which in PsychoPy is the flip time the frame is drawn
+        for.
         """
         self._check_thread()
+        if self._frame_depth == 0:
+            self._frame_time = None if time is None else float(time)
         self._frame_depth += 1
         try:
             yield self
         finally:
             self._frame_depth -= 1
-            if self._frame_depth == 0 and self._dirty and self._autocommit:
-                self.commit()
+            if self._frame_depth == 0:
+                try:
+                    if self._dirty and self._autocommit:
+                        self.commit()
+                finally:
+                    self._frame_time = None
 
     # ---- lifecycle
     def start(self) -> None:
@@ -1283,7 +1296,7 @@ class Engine:
         return _bwa.play_oneshot(self._raw, int(sound), float(x), float(y), float(z), float(gain))
 
     # ---- events and frame boundary
-    def commit(self) -> None:
+    def commit(self, time: Optional[float] = None) -> None:
         """Promote this frame's positions and pose as one snapshot, and drain the event ring.
 
         ``bwa_commit`` itself, and always available. You rarely need it: ``autocommit`` calls it
@@ -1292,9 +1305,23 @@ class Engine:
 
         It also runs the pass that FILLS the event rings, so ``poll_ended()`` and ``poll_looped()``
         read a frame-old picture without a commit ahead of them.
+
+        ``time`` makes it ``bwa_commit_stamped``: the same commit, taking effect now, plus the time
+        of the frame these positions belong to. It schedules nothing (``play_at`` schedules). Only
+        the Doppler target reads it, to follow your motion and not the moment each commit happened
+        to be made. Seconds on any clock of yours, from any zero, as long as it is real, unscaled
+        time and you pass it on EVERY commit: a commit with a time and one without are two clocks
+        to the engine, and each switch restarts the Doppler target. It matters most on the manual
+        sink, where a commit has no clock at all and takes the block that renders it. With no
+        ``time`` given, a commit inside a timed ``frame(time)`` block takes the block's time.
         """
         self._check_thread()
-        _bwa.commit(self._raw)
+        if time is None:
+            time = self._frame_time
+        if time is None:
+            _bwa.commit(self._raw)
+        else:
+            _bwa.commit_stamped(self._raw, float(time))
         self._dirty = False
 
     def poll_ended(self, cap: int = 64):

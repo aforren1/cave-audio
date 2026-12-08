@@ -189,6 +189,33 @@ position, play it" never renders the first block at the old position.
 Use a frame block whenever several writes must land as one snapshot. Two sources that move together
 have to be rendered as having moved together.
 
+### A frame time, when a source has Doppler
+
+`e.commit(t)`, `e.beginFrame(t)` and `e.frame(t)` take an optional time in seconds: your own time
+for the frame you are committing. The commit is then `bwa_commit_stamped`. It still lands at once.
+The time schedules nothing. It tells a Doppler source when the positions were sampled, so the
+pitch follows your motion and not the moment your loop reached the commit.
+
+```matlab
+vbl = Screen('Flip', win);         % Psychtoolbox: the flip's timestamp
+c = e.frame(vbl);
+src.setPos(trajectory(vbl));
+clear c
+```
+
+Nothing is stamped for you. Leave the time out and the commit is plain `bwa_commit`.
+
+- Any real, unscaled clock works, from any zero. Use the same one on every commit.
+- Pass a time on every commit or on none. A timed commit and a plain one in the same frame is
+  worse than never passing a time: each switch restarts the Doppler target.
+- Inside a timed block every commit carries the block's time, the flush a play call makes
+  included. A nested block's time is ignored: the outermost block owns the frame.
+- On the manual sink, pass the frame's place in your own schedule. The render stays deterministic.
+- A time that is not finite is ignored, and so is any time before `start`.
+- The raw layer has it as `bwa_mex('commit_stamped', h, t)`.
+
+[docs/integration.md](../../docs/integration.md#the-frame-time) has the clock rule.
+
 ## Threading
 
 Every `bwa_*` call must come from ONE control thread. Here that is satisfied by construction: a MEX

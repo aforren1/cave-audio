@@ -29,7 +29,7 @@ async function energyRatio(profile) {
   const proto = await loadSrc("protocol.js");
   const slab = new SharedArrayBuffer(proto.slabBytes(8));
   const host = new Host();
-  await host.init({ moduleFactory: async () => M, engine: { profile, sink: SINK_MANUAL, blockSize: 256 }, slab });
+  await host.init({ moduleFactory: async () => M, engine: { profile, sink: SINK_MANUAL, blockSize: 256 }, slab, protocol: proto.PROTOCOL_VERSION });
   host.handle("start", {});
   const e = host.engine;
   const src = e.createPushSource();

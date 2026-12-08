@@ -110,6 +110,36 @@ standard prompt). If you only ever profile on the **same machine**, configure wi
 skips the broadcast, which avoids the firewall prompt. Leave both off if the Tracy GUI runs on a
 different box on the LAN.
 
+### Denormals
+
+A filter that decays into subnormal numbers costs a microcode assist on every operation. x86 hides
+this, because `rt_render` sets flush-to-zero. WebAssembly has no such mode, so the engine also
+carries a software guard (`src/dsp/denorm.h`). Two rows of the bench exist to show that cost: `1v
+binaural, click gaps` and `8v air+ISM, click gaps`. They play a click train with exact silence
+between the clicks. On a normal build the two rows are flat.
+
+To see what a browser pays, build a tree with one or both of these compile definitions. They are
+for measurements only. Do not ship a build that has them.
+
+- `BWA_DENORM_NO_HW`: the x86 build does not set flush-to-zero. This is how wasm runs.
+- `BWA_DENORM_NO_SOFT`: the software guard is compiled out.
+
+```
+cmake -S . -B build-nodn -A x64 -DBWA_BUILD_BENCH=ON -DCMAKE_C_FLAGS="/DBWA_DENORM_NO_HW /DBWA_DENORM_NO_SOFT"
+```
+
+Measured on an i7-1360P (2026-12-07, minimum of four interleaved runs, microseconds for each
+256-frame block):
+
+| row | build | mean | median | p99 |
+|---|---|---|---|---|
+| `1v binaural, click gaps` | no flush, no guard | 278 | 230 | 1775 |
+| | no flush, guard | 122 | 120 | 150 |
+| | normal | 125 | 123 | 144 |
+| `8v air+ISM, click gaps` | no flush, no guard | 1041 | 918 | 2713 |
+| | no flush, guard | 159 | 153 | 258 |
+| | normal | 162 | 156 | 191 |
+
 ## Text summaries (headless CSV, no GUI)
 
 The Tracy CLI tools (in the [release](https://github.com/wolfpld/tracy/releases), or built from
