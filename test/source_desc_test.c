@@ -62,6 +62,7 @@ static int desc_eq(const bwa_source_desc* a, const bwa_source_desc* b) {
            a->directivity_weight == b->directivity_weight &&
            a->directivity_power  == b->directivity_power  &&
            a->doppler            == b->doppler            &&
+           a->glide              == b->glide              &&
            a->air_absorption     == b->air_absorption     &&
            a->loudness_comp      == b->loudness_comp      &&
            a->proximity          == b->proximity          &&
@@ -100,6 +101,9 @@ int main(void) {
         CHECK(a.gain > 0.f && a.pitch > 0.f,
               "preset %d must not configure silence or a zero rate", (int)KINDS[k]);
         for (int i = 0; i < 4; ++i) CHECK(a.reserved[i] == 0, "preset %d must zero reserved", (int)KINDS[k]);
+        /* glide changes WHEN a committed position is heard, so no preset may turn it on; the
+         * garbage fill above is what makes this more than "the memset left it" */
+        CHECK(!a.glide, "preset %d must leave glide off", (int)KINDS[k]);
     }
     /* an unknown kind resolves to the default rather than filling garbage */
     { bwa_source_desc def, odd;
@@ -264,7 +268,7 @@ int main(void) {
     { bwa_source_desc loud, back, def;
       bwa_source_preset(BWA_SRC_DEFAULT, &def);
       bwa_source_preset(BWA_SRC_AMBIENCE, &loud);
-      loud.gain = 0.125f; loud.priority = 7; loud.pathing = true;
+      loud.gain = 0.125f; loud.priority = 7; loud.pathing = true; loud.glide = true;
 
       bwa_source s = bwa_source_create(e);
       CHECK(bwa_source_get_desc(e, s, &back), "get_desc on a fresh source");
@@ -313,6 +317,8 @@ int main(void) {
       bwa_source_set_spread(e, s, 0.5f);
       bwa_source_set_size(e, s, 1.5f);
       bwa_source_set_doppler(e, s, true);
+      CHECK(bwa_source_get_desc(e, s, &back) && !back.glide, "a fresh source must read back with glide off");
+      bwa_source_set_glide(e, s, true);
       bwa_source_set_air_absorption(e, s, true);
       bwa_source_set_loudness_comp(e, s, true);
       bwa_source_set_proximity(e, s, true);
@@ -328,6 +334,7 @@ int main(void) {
       CHECK(back.doppler && back.air_absorption && back.loudness_comp && back.proximity &&
             back.reverb && back.reverb_distance && back.reverb_send == 0.25f,
             "including every per-source effect toggle");
+      CHECK(back.glide, "bwa_source_set_glide(true) must read back in the desc");
       CHECK(back.atten_ref_dist == 2.f && back.atten_rolloff == 1.5f && back.atten_min_gain == 0.1f,
             "and the attenuation override");
       CHECK(back.directivity_weight == 0.5f && back.directivity_power == 2.f,
@@ -336,6 +343,15 @@ int main(void) {
       { bwa_source_desc again;
         CHECK(bwa_source_get_desc(e, s, &again), "get_desc after the round-trip");
         CHECK(desc_eq(&again, &back), "setters -> get_desc -> apply must be a no-op"); }
+      bwa_source_set_glide(e, s, false);
+      CHECK(bwa_source_get_desc(e, s, &back) && !back.glide,
+            "bwa_source_set_glide(false) must read back in the desc");
+      /* and the struct's side of the same state: apply with the field set, read it back */
+      back.glide = true;
+      CHECK(bwa_source_apply(e, s, &back), "apply with glide set");
+      { bwa_source_desc again;
+        CHECK(bwa_source_get_desc(e, s, &again) && again.glide, "an applied glide must read back");
+        CHECK(desc_eq(&again, &back), "and the rest of the desc with it"); }
 
       /* the extent/spread pair is one field pair on both sides: an extent sets the height, a
        * scalar spread resets it to isotropic (last call wins) */

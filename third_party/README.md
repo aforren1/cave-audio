@@ -118,7 +118,7 @@ conversion fix the v4.8.1 binaries lack. Two reasons the source is the right ven
 
 There are **local patches** in `third_party/patches/`, and they land on two different trees.
 
-Two are on the submodule and every platform applies them. The first: phonon 4.8.1's
+Six are on the submodule and every platform applies them. The first: phonon 4.8.1's
 complex `ArrayMath::multiplyAccumulate` reads its accumulator with an *aligned* SSE load on the path
 it takes when the accumulator is *misaligned* — which it always is for the odd ambisonic channels
 (the per-channel FFT stride is `8 mod 16` bytes), so any multichannel reflection effect access-violates
@@ -140,6 +140,30 @@ converts). The patch is one line and is inert where the NEON header is not compi
 change as upstream pull request
 [ValveSoftware/steam-audio#591](https://github.com/ValveSoftware/steam-audio/pull/591) (issue #590),
 which was open and unmerged on 2026-11-12. Drop the patch when the pin includes that merge.
+
+The other four fix the per-voice HRTF (`IPL_HRTFINTERPOLATION_BILINEAR`, the direct binaural
+render) for a source that MOVES. None of them is reported upstream yet. Each patch file has the
+measurements.
+
+- `phonon-hrtf-interpolation.patch`. phonon interpolated the unwrapped phase of neighboring HRTFs,
+  and two neighbors unwrapped onto different turns averaged to half a turn off: in antiphase with
+  both. The patch takes each HRIR's own delay out at load, interpolates the delay-free spectra and
+  the delay apart, and puts the delay back. The ambisonic paths keep the old interpolation and stay
+  bit-identical to stock.
+- `phonon-binaural-crossfade.patch`. The binaural effect gave each frame one filter and blended
+  frames over a quarter frame only, so a filter that moves every block stepped at the block rate.
+  The patch crossfades the old and the new filter across the whole frame.
+- `phonon-sofa-azimuth-seam.patch`. A SOFA lookup just right of straight ahead took the neighbor
+  across the median plane and rendered mirrored.
+- `phonon-hrtf-elevation-wrap.patch`. The built-in set has no data in an 84-degree wedge under the
+  head, and phonon clamped a direction there to one end, flipping ends straight down. The patch
+  blends the two ends by angle. It needs the interpolation patch: on its own it tears the phase
+  mid-gap.
+
+A level test cannot see what any of the four fix. `test_steam_decode` sections 6c to 6f measure
+phase, the interaural time difference and sidebands, on the built-in set and on a synthetic SOFA
+set (`test/hrtf/synth.sofa`, written by `test/hrtf/gen_fixture.py`). An archive built without the
+four fails those sections, so rebuild your staged phonon after you pull them.
 
 The other lands on a **downloaded dependency** rather than on phonon, and it is the only one that
 does: `deps-flatbuffers-tablekeycomparator.patch`. flatbuffers 1.12 defines a private
@@ -167,6 +191,11 @@ git submodule update --init third_party/steam-audio-source   # fetch the pinned 
 # 0. Apply our local fixes (see third_party/patches/). REQUIRED for directional reflections.
 git -C third_party/steam-audio-source apply ../patches/phonon-multiplyaccumulate-align.patch
 git -C third_party/steam-audio-source apply ../patches/phonon-neon-round.patch   # ITD on ARM and wasm
+# The per-voice HRTF of a moving source. The wrap patch needs the interpolation patch.
+git -C third_party/steam-audio-source apply ../patches/phonon-hrtf-interpolation.patch
+git -C third_party/steam-audio-source apply ../patches/phonon-binaural-crossfade.patch
+git -C third_party/steam-audio-source apply ../patches/phonon-sofa-azimuth-seam.patch
+git -C third_party/steam-audio-source apply ../patches/phonon-hrtf-elevation-wrap.patch
 
 # 0.5. CMake >= 4 only: the pinned deps (flatbuffers 1.12, zlib, ...) declare pre-3.5
 #      cmake_minimum_required, which CMake 4 refuses. This env var is the escape hatch.
@@ -407,3 +436,10 @@ CI the same way Windows is, by the same composite action. Traps found so far.
   stage runs `test_steam_decode` under node and it reports `steam_decode_test OK`. What is NOT
   green yet is the rest of the with-SDK suite, for a reason on the engine side rather than here:
   [../docs/web.md](../docs/web.md) says which.
+
+  That September archive is stale. It predates `phonon-neon-round.patch`, so a module built against
+  it renders the per-voice HRTF with an interaural time difference of 0, and it predates the four
+  HRTF patches. If `lib/wasm32/` in your checkout is dated before 2026-11-12, rebuild it with this
+  script before you trust a binaural result from a wasm build. A rebuild on 2026-12-09 (emsdk
+  6.0.10, all six submodule patches) measured, for a source 85 degrees to the side, an interaural
+  delay of 0.65 ms (left) and 0.68 ms (right) under node, the same as the x64 build.

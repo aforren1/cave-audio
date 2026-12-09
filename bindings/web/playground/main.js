@@ -112,7 +112,11 @@ async function selectScene(id) {
   }
 
   app.scene = next;
+  /* The new scene puts the source somewhere else: a jump, not a glide (Rig.jumpSource). Sent
+   * in this turn, before enter() sets the new position, so no frame comes between. */
+  const jumped = app.rig.jumpSource();
   await next.enter(app.ctx);
+  await jumped;
   el("sceneBlurb").textContent = next.blurb;
   el("scenePick").value = id;
   drawControls();

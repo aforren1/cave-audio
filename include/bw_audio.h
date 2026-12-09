@@ -493,7 +493,9 @@ BWA_API void     bwa_source_set_priority(bwa_engine* e, bwa_source s, int priori
 /* ROOM space, right-handed, meters. Each axis must be finite and within +/-1e6 m; outside that the
  * call is a silent no-op and the previous position stands (the same bound guards every position the
  * ABI takes - docs/api.md, "Coordinates have a range, not just a finiteness rule").
- * Commit-gated: takes effect at the next bwa_commit. */
+ * Commit-gated: takes effect at the next bwa_commit.
+ * The source is there from the next block on and stands still between commits. For a source
+ * that moves every frame, bwa_source_set_glide places it along its commits instead. */
 BWA_API void     bwa_source_set_pos(bwa_engine* e, bwa_source s, float x, float y, float z);
 BWA_API void     bwa_source_set_gain(bwa_engine* e, bwa_source s, float linear);
 /* Timed gain fade: glide the source's gain to `gain` over `seconds` (engine-side, so no per-frame
@@ -1129,6 +1131,22 @@ BWA_API float    bwa_source_get_directivity(bwa_engine* e, bwa_source s);
  * down when receding. The delay (hence the effect) saturates past ~8 m. Enabling it adds the real
  * propagation latency. Best for fast movers; subtle for slow ones in a small room. */
 BWA_API void     bwa_source_set_doppler(bwa_engine* e, bwa_source s, bool on);
+/* Glide: treat this source's committed positions as samples of a continuous MOTION. Off (the
+ * default), a committed position is where the source IS: it reaches the gains on the next block,
+ * and between commits the source stands still, so a moving source is a staircase at your commit
+ * rate (sidebands at that rate on anything tonal). On, the audio thread places the source every
+ * block on the path through its commits, a placement delay behind the newest (one commit
+ * interval plus your usual lateness plus 2 ms: 24 ms at 60 Hz on 256-frame blocks; longer for
+ * about half a second after one slow frame; at most 150 ms). The listener is never delayed:
+ * every source is solved against the live one, so leave glide off for a source that rides the
+ * listener or the camera (it would trail by listener speed x that delay). It pays off only
+ * when the position changes on EVERY commit: interpolate a physics transform that steps at its
+ * own rate. A commit that moves a glide source faster than 100 m/s lands at once, as a jump;
+ * anything slower is a path, however far. To jump on purpose, turn glide off and on again in
+ * the frame of the move. A play starts on the committed position, as turning glide on does,
+ * except a retrigger of a source that is heard, which stays on its path. Per-frame-safe, next block.
+ * docs/api.md, "Glide". */
+BWA_API void     bwa_source_set_glide(bwa_engine* e, bwa_source s, bool on);
 /* Air absorption: a distance-driven high-frequency low-pass (far sources sound duller). Subtle at a
  * few meters, pronounced for sources placed at large virtual distances. */
 BWA_API void     bwa_source_set_air_absorption(bwa_engine* e, bwa_source s, bool on);
@@ -1202,8 +1220,8 @@ BWA_API void     bwa_source_set_size(bwa_engine* e, bwa_source s, float radius_m
  * the level. Push data is a feed. Everything else above is here.
  *
  * Per-frame-safe and non-blocking like the setters it wraps, and it is ONE command on the ring for
- * the fifteen knobs the audio thread owns (bwa_play_oneshot documents dropping when the ring is
- * momentarily full, so a fifteen-command spawn is real pressure). Priority, occlusion, pathing
+ * the sixteen knobs the audio thread owns (bwa_play_oneshot documents dropping when the ring is
+ * momentarily full, so a sixteen-command spawn is real pressure). Priority, occlusion, pathing
  * registration and directivity are not ring traffic at all; they land on the control thread or in
  * the sim. */
 typedef enum { BWA_SRC_DEFAULT  = 0,  /* the engine's own per-source defaults, field for field */
@@ -1248,6 +1266,9 @@ typedef struct {
     bool     reverb;             /* bwa_source_set_reverb */
     bool     reverb_distance;    /* bwa_source_set_reverb_distance */
     bool     pathing;            /* bwa_source_set_pathing */
+    bool     glide;              /* bwa_source_set_glide. Off in every preset. It sits in what was
+                                  * padding ahead of `reserved`, so the struct's size and every
+                                  * other offset are what they were. */
     uint32_t reserved[4];    /* zero; reserved so the struct can grow without an ABI break */
 } bwa_source_desc;
 
@@ -2004,10 +2025,11 @@ BWA_API void bwa_set_extra_listeners(bwa_engine* e, const float* xyz, uint32_t c
 BWA_API void bwa_commit(bwa_engine* e);
 /* bwa_commit plus the time of the frame whose positions it carries. It takes effect NOW, exactly
  * like bwa_commit: the time schedules nothing. (Scheduling is bwa_source_play_at / _stop_at, in
- * frames on the DSP clock. This is neither.) Only Doppler reads the time: the Doppler delay
- * follows your committed positions against time, and bwa_commit can only use when the call was
- * MADE (on the manual sink, the block that drains it), so a commit that runs a varying time after
- * the frame it animated carries that as pitch.
+ * frames on the DSP clock. This is neither.) Two things read the time, the Doppler delay and
+ * the placement of glide sources (bwa_source_set_glide): both follow your committed positions
+ * against time, and bwa_commit can only use when the call was MADE (on the manual sink, the block
+ * that drains it), so a commit that runs a varying time after the frame it animated carries that
+ * as pitch on a Doppler source and as a rougher path on a glide source.
  * frame_time_seconds: seconds on ANY clock you pick, from any zero. Only differences between your
  * own times are used, and they keep their precision at any reading a double holds. It must be
  * real, unscaled time, the same clock on every call, and the clock your motion is smooth in. A

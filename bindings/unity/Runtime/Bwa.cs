@@ -236,6 +236,9 @@ namespace BwAudio
         [MarshalAs(UnmanagedType.I1)] public bool reverb;
         [MarshalAs(UnmanagedType.I1)] public bool reverbDistance;
         [MarshalAs(UnmanagedType.I1)] public bool pathing;
+        // Offset 65, in what was padding ahead of the reserved words: the size stays 84 and r0 stays
+        // at 68. A bool without I1 here would marshal as 4 bytes and move both.
+        [MarshalAs(UnmanagedType.I1)] public bool glide;
         public uint r0, r1, r2, r3;     // matches reserved[4]; keep zero
     }
 
@@ -518,6 +521,10 @@ namespace BwAudio
         // ---- propagation effects (no SDK needed; opt-in per source, default off) ----
         [DllImport(DLL, CallingConvention = CC)] public static extern void  bwa_source_set_doppler(IntPtr e, uint s, [MarshalAs(UnmanagedType.I1)] bool on);
         [DllImport(DLL, CallingConvention = CC)] public static extern void  bwa_source_set_air_absorption(IntPtr e, uint s, [MarshalAs(UnmanagedType.I1)] bool on);
+        // Glide: place a moving source along its commits, a placement delay late (one commit interval
+        // plus 2 ms), where off (the default) it lands on the next block and stands still between
+        // commits. A commit that moves it faster than 100 m/s still lands at once. Per-frame-safe.
+        [DllImport(DLL, CallingConvention = CC)] public static extern void  bwa_source_set_glide(IntPtr e, uint s, [MarshalAs(UnmanagedType.I1)] bool on);
         // Equal-loudness distance compensation: an LF shelf tracking the panner's attenuation ("far, not
         // tinny"). A perceptual stylization, not physics — leave off for strict realism.
         [DllImport(DLL, CallingConvention = CC)] public static extern void  bwa_source_set_loudness_comp(IntPtr e, uint s, [MarshalAs(UnmanagedType.I1)] bool on);

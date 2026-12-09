@@ -1316,6 +1316,8 @@ if(BWA_BUILD_TESTS)
     # HRTF decode (production monitor): the 26->stereo Steam Audio decode runs + preserves laterality.
     bwa_add_steam_test(test_steam_decode steam_decode
       test/steam_decode_test.c src/binaural/steam_decode.c)
+    # The synthetic SOFA set section 6f loads through phonon's SOFA path (test/hrtf/gen_fixture.py).
+    target_compile_definitions(test_steam_decode PRIVATE BWA_TEST_SOFA="${CMAKE_SOURCE_DIR}/test/hrtf/synth.sofa")
   endif()
 
   # ---- Unity binding: the PlayMode suite, under ctest (opt-in) ----
@@ -1352,7 +1354,7 @@ if(BWA_BUILD_TESTS)
       COMMAND ${CMAKE_COMMAND} -DUNITY_EXE=${BWA_UNITY_EXE}
               -DREPO=${CMAKE_SOURCE_DIR}
               -DPROJECT_DIR=${BWA_UNITY_TEST_PROJECT}
-              -DMIN_TESTS=102
+              -DMIN_TESTS=106
               -P ${CMAKE_SOURCE_DIR}/bindings/unity/test~/run_unity_tests.cmake)
     # The first run resolves packages and imports the project from scratch; later runs reuse its
     # Library cache. RUN_SERIAL because the editor takes an exclusive lock on that project.
@@ -1410,6 +1412,22 @@ if(BWA_BUILD_TESTS)
   target_link_libraries(test_doppler_fft PRIVATE bwa_core)
   add_test(NAME doppler_stamped COMMAND test_doppler_fft --stamped quick)
   set_tests_properties(doppler_stamped PROPERTIES TIMEOUT 900)
+
+  # ---- a moving source is spatialized between commits (rt.c, Voice.pos_play): the fly-by's
+  # modulation sidebands with the snapshots on against the committed staircase, the solve position
+  # on a path that turns, one position for the gains and the Doppler target, still scenes
+  # bit-identical, a play that starts at rest. The checks run on the bare core (bwa_core). The
+  # dll is linked TOO, for --table and --static, which go through the public ABI so the same
+  # executable beside an older bw_audio.dll prints that build's numbers. ----
+  add_executable(test_flyby_mod test/flyby_mod_test.c)
+  target_link_libraries(test_flyby_mod PRIVATE bw_audio bwa_core)
+  # the one check that needs an array with a HOLE (the hole floor) loads the playgrounds' dome
+  target_compile_definitions(test_flyby_mod PRIVATE BWA_DOME_LAYOUT="${CMAKE_SOURCE_DIR}/examples/dome_24.json")
+  add_test(NAME flyby_mod COMMAND test_flyby_mod)
+  if(MSVC)   # pose.h (the tracked-listener case) carries stdatomic.h
+    set_source_files_properties(test/flyby_mod_test.c PROPERTIES COMPILE_OPTIONS /experimental:c11atomics)
+  endif()
+  bwa_copy_runtime_dll(test_flyby_mod)
 
   # Optional: AddressSanitizer build of the sound test (M3 unload-safety / UAF check).
   # AddressSanitizer over the tests most likely to catch a lifetime bug: the sound retire handshake

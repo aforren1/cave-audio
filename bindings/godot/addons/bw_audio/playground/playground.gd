@@ -217,12 +217,18 @@ func _build_rig(mode: int) -> void:
 	source.name = "Source"
 	source.autoplay = false
 	source.gain = SRC_GAIN
+	# Every scene moves the source once per video frame (an orbit, the flyby, a drag). Glide
+	# places it along those commits: without it the gains step at the frame rate, which a tone
+	# turns into sidebands. A scene change puts it somewhere else, and switch_scene turns
+	# glide off and on again so that lands at once, whatever the distance.
+	source.glide = true
 	rig.add_child(source)
 
 	refl = BwaEmitter.new()
 	refl.name = "Refl"
 	refl.autoplay = false
 	refl.gain = 0.0
+	refl.glide = true   # it follows the source's image, and the source glides
 	rig.add_child(refl)
 
 	bed = BwaBed.new()
@@ -301,6 +307,14 @@ func switch_scene(idx: int) -> void:
 	source_yaw = 0.0
 	source.gain = SRC_GAIN
 	highlight_spk = -1
+	# The new scene puts the source somewhere else, and that is not a path to render. The
+	# 100 m/s jump line sees it only past 1.7 m in a 60 Hz frame, so make it a jump on purpose:
+	# glide off and on again. The engine turns glide on cold, and the commit BwaEngine makes at
+	# the end of this frame (it runs last) fills the history with the new scene's position.
+	source.glide = false
+	source.glide = true
+	refl.glide = false
+	refl.glide = true
 
 	cur_scene = idx
 	scenes[idx].enter()

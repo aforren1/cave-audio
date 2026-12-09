@@ -1,0 +1,374 @@
+# phonon: interpolate HRTFs without unwrapped phase
+#
+# Steam Audio 4.8.1 (ValveSoftware/steam-audio), not reported upstream as of 2026-12-09.
+# Apply to the third_party/steam-audio-source submodule before building phonon (build-phonon.sh
+# does it on every platform).
+#
+# THE BUG
+# HRTFDatabase::interpolateHRIRs (IPL_HRTFINTERPOLATION_BILINEAR, what steam_decode.c's per-voice
+# convolution asks for) interpolates the log magnitude and the UNWRAPPED phase of up to 8 measured
+# HRTFs. Each HRIR is unwrapped on its own, from DC, on a grid exactly as long as the HRIR
+# (decomposeToMagnitudePhase, unwrapPhase). Two neighbors that come out on different turns average
+# to half a turn off: where both say +30 degrees, the point halfway between them says -150. Two
+# things put neighbors on different turns:
+#   - A late onset. An HRIR that starts near the middle of its window has a phase step per bin
+#     close to pi, so the unwrap is decided by rounding. SADIE II D1 (256 samples at 48 kHz, onsets
+#     at 90 to 140): wrong at 131 of 360 neighbor pairs (two ears, the 180 one-degree steps of the
+#     front half of the horizontal ring), from 500 Hz up.
+#   - A deep notch. The built-in set (CIPIC subject 124) has it above about 8 kHz on 2464 of 44489
+#     bins that test/steam_decode_test.c section 6c can judge.
+#
+# WHAT IT BREAKS
+# A direction between two such measurements renders in antiphase with both, with a level dip beside
+# it where the phase tears between bins. A moving source gets a full turn of phase per grid cell at
+# the affected frequencies, which a tone carries as sidebands. Measured on phonon alone (a 1 kHz
+# tone passing 0.8 m ahead at 7.8 m/s, one direction per 256-frame block at 48 kHz, power more than
+# 29 Hz from the carrier at the closest approach, worse ear, over 16 phases of the pass against the
+# blocks): SADIE D1 reads -30.0 to +0.3 dBc, median -8.6. A static sweep of the same set steps
+# 20.6 dB and 999 us per degree at 1 kHz. Level-difference tests cannot see it, and neither can an
+# impulse on one measured direction.
+#
+# THE FIX
+# At load, store each HRTF with its own delay removed (removeDelays), next to the delay. Interpolate
+# the log magnitude as before, take the phase from the complex sum of the neighbors' delay-free
+# spectra, interpolate the delay as a number, and put it back as a rotation per bin. Delay-free
+# neighbors have no turns to disagree about. The delay is the first time the HRIR, low-passed at
+# 4.5 kHz, reaches 30% of its largest sample: it only has to agree between neighbors, and this one
+# does on both sets (0 wrong bins of 39118 + 90993 on the built-in set's azimuth and elevation
+# neighbors and 0 of 26905 on the SADIE D1 ring, in a numpy model; the energy centroid, the largest
+# low-passed sample and a full-band onset each lost on one of the two).
+# The search for that crossing runs back from the peak and STOPS at sample 0. Wrapped around the
+# circular transform, it found the low-pass filter's pre-ringing ahead of an HRIR that starts at
+# sample 0 (a minimum-phase set) and put that ear a whole window late: on a minimum-phase SADIE D1,
+# 6 of 721 directions rendered one ear 4 ms late. Stopped at 0: none is more than 0.02 ms from stock.
+# Measured as above, with phonon-binaural-crossfade.patch: SADIE D1 reads -36.4 to -31.0 dBc, median
+# -35.7; the worst static step at 1 kHz is 1.08 dB and 20 us per degree. The built-in set reads
+# -18.1 to -17.4 before and -19.3 to -18.5 after. That floor is in the data, not in the renderer:
+# an interpolant through the same measured points reads -15 to -17 dBc at 1 kHz (linear in log
+# magnitude and phase, per sample: -17.1; cubic spline: -14.9), a smooth fit that does not pass
+# through them reads -81, and a pure interaural delay on the same path reads -86.5. The measurements
+# scatter from one direction to the next, and a source that moves across them carries that scatter
+# as modulation.
+#
+# WHY 30% AND 4.5 kHz
+# Each constant was moved and the result measured on phonon alone (2026-12-09). The 6c rule is test
+# section 6c's: bins of a midpoint in antiphase with two neighbors that agree. "Outside" is how far a
+# midpoint's arrival, per ear, lies outside its two neighbors' (cross-correlation).
+#
+#   | Measure                                              | 30%, 4.5 kHz | 90% onset | 20 kHz band |
+#   |------------------------------------------------------|--------------|-----------|-------------|
+#   | Built-in, +/-80 deg along elevation: outside         | 0.07 us      | 149 us    | 0.1 us      |
+#   | Built-in, same rows: 6c rule                         | 0            | 23 bins   | 0           |
+#   | Built-in, horizon: largest 1.5 kHz ITD step / 0.5 deg| 14.5 us      | 29.0 us   | 14.5 us     |
+#   | SADIE D1, horizon ring: 6c rule, of 40800 bins       | 0            | 52        | 376         |
+#   | SADIE II H12, -75 deg ring: 1.5 kHz ITD step, p99    | 109 us       | 22 us     | 86 us       |
+#   | test/hrtf/synth.sofa, horizon midpoints: band step   | 1.75 dB      | 0.09 dB   | 0.09 dB     |
+#
+# A 90% onset reads nearer the peak, which at the far ear flips between the two paths around the
+# head: it steadies H12 under the head, breaks the built-in set at +80, and doubles the built-in
+# set's largest horizon step (beside the interaural axis, at 89.5 degrees). A 20 kHz band reads the
+# pinna as well as the head and breaks SADIE D1's horizon. 30% and 4.5 kHz stay. The fixture's step
+# is the delay search meeting sample 0 (see SAMPLE 0 below; gen_fixture.py says so too). Test 6c
+# pins the 90% onset on the built-in set. No test pins the 20 kHz band: on the built-in set it moves
+# a far ear's arrival by up to 0.7 samples with the band levels unchanged, and no step, antiphase or
+# outside measure moved; where it fails, SADIE D1, is not in the repository.
+#
+# WHAT IS UNCHANGED
+# The unwrapped-phase path stays for spatialBlend < 1, which blends against a phase model in the
+# unwrapped domain. A source exactly on a measured direction renders the measured response, but not
+# bit for bit: the stored spectrum has its delay rotated out and back. On the built-in set's 1250
+# measured directions the difference energy against stock is -43 dB at worst (median -67), every
+# third octave within 0.007 dB, every ear within 0.004 samples. precomputeAmbisonicsHRTFs (the
+# ambisonic HRIRs of a SOFA set; the built-in set carries its own) stays on the unwrapped-phase path,
+# so the ambisonic
+# decode, the ambisonic binaural effect and the path effect are bit-identical to stock, for the
+# built-in set and for SOFA sets (four checked).
+#
+# KNOWN LIMITS
+# Unstable delays. Where the low-passed HRIR rises slowly the crossing is not stable. Under the head
+# of SADIE II H12 (elevation -45 and below) 52 of 4228 delays land 6 to 50 samples from their
+# neighbors' median, and the broadband ITD there still steps by up to 1.2 ms per half degree (stock:
+# 3.0 ms). On those nine rings 94 half-degree steps exceed 100 us (stock: 756). The built-in set,
+# SADIE D1 and CIPIC subject 124 have no such delay.
+# spatialBlend just below 1. The new path runs only at spatialBlend >= 1, so 0.999 takes the stock
+# path and does not blend continuously into 1.0. Between grid points 0.999 and 1.0 differ by +1.2 to
+# +4.6 dB of difference energy (stock: -24) and the ITD by up to 45 us, and in the gap under the
+# head 0.999 still tears the phase as stock does. cave-audio always passes 1.0.
+# SAMPLE 0. A set whose responses start at or before their first sample (cut short, or minimum
+# phase) has no lead-in for the delay search, and the delay read there can be a sample or more off
+# its neighbors'. The interpolated response then carries energy ahead of its start, which the
+# circular transform puts at the END of the window: a copy one window (5.3 ms at 256 samples) late.
+# Worst share of one ear's energy in the window's last 24 samples, 800 random directions:
+#
+#   | Set                                         | Patched | Stock |
+#   |---------------------------------------------|---------|-------|
+#   | SADIE D1 with the first 94 samples cut      | 50%     | 19%   |
+#   | SADIE D1 with the first 90 samples cut      | 19%     | 20.5% |
+#   | SADIE D1 made minimum phase                 | 7.2%    | 18.5% |
+#   | SADIE II H12                                | 4.1%    | 14%   |
+#   | SADIE D1, FHK                               | 0.8%    | 7.8%  |
+#   | Built-in, CIPIC 124 and 003, H20            | 0.8%    | 0.3%  |
+#   | test/hrtf/synth.sofa                        | 0.5%    | 100%  |
+#
+# Four small fixes were tried and none is in. Clamping the interpolated delay at 0, not
+# interpolating the crossing when the onset is sample 0, and a signed onset search that may go below
+# 0 (with the clamp) each left the cut-94 set at 45 to 50%. Falling back to the stock path where a
+# neighbor's delay is at or near 0 brought it to 21 to 28%, still above stock, and switches method
+# between neighboring directions. Every measured set above stayed bit-identical under all four (the
+# fallback changed the fixture's render). A real fix needs a guard delay on every response, which
+# moves every set's timing.
+# The interaural axis. phonon's interaural elevation on the exact axis (x = +/-1, y = z = 0) is
+# atan2(0, 0), so it picks an elevation, and the built-in set has no data past 80 degrees of
+# interaural azimuth: the exact pole renders the blend from below the head, and against its
+# half-degree neighbors ahead and behind it steps 6.5 dB on stock and 7.0 dB with this patch (11.4
+# and 11.3 against the one above). Not made by this patch, and singular for any set without data
+# there.
+#
+# COST (phonon alone, Windows x64, 48 kHz, 256-frame blocks, 2026-12-09)
+# Memory: one complex spectrum per ear per measurement more (2 x 129 x 8 bytes), measured as
+# private memory after iplHRTFCreate: the built-in set 14.7 to 17.2 MB (+2.5), SADIE D1 122.5 to
+# 140.0 MB (+17.6). Load: the built-in set 18 to 24 ms before, 26 to 37 after; SADIE D1 1.2 to 1.5 s
+# either way. CPU: the interpolation drops a sin/cos per bin and gains a square root per bin. With
+# phonon-binaural-crossfade.patch, per bilinear voice per block, median over 6 interleaved rounds of
+# the fastest of 5 runs of 2000 blocks (machine load sampled at 2 to 54% between rounds): built-in
+# set, moving 9.2 to 9.9 us (10.7 to 11.1 at 32 voices), still 9.0 to 7.8 us; SADIE D1, moving 13.6
+# to 16.2 us, still 13.6 to 12.4 us. An independent run on a quiet machine read 9.7 to 10.0 and 15.6
+# to 17.3 for the moving cases.
+diff --git a/core/src/core/hrtf_database.cpp b/core/src/core/hrtf_database.cpp
+index d044927..5bd8f87 100644
+--- a/core/src/core/hrtf_database.cpp
++++ b/core/src/core/hrtf_database.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include "hrtf_database.h"
+ 
++#include <algorithm>
++
+ #include "ambisonics_panning_effect.h"
+ #include "array_math.h"
+ #include "float4.h"
+@@ -44,6 +46,9 @@ HRTFDatabase::HRTFDatabase(const HRTFSettings& hrtfSettings,
+     , mPeakDelay(IHRTFMap::kNumEars, numHRIRs())
+     , mHRTFMagnitude(IHRTFMap::kNumEars, numHRIRs(), mFFTInterpolation.numComplexSamples)
+     , mHRTFPhase(IHRTFMap::kNumEars, numHRIRs(), mFFTInterpolation.numComplexSamples)
++    , mHRTFAligned(IHRTFMap::kNumEars, numHRIRs(), mFFTInterpolation.numComplexSamples)
++    , mHRTFDelay(IHRTFMap::kNumEars, numHRIRs())
++    , mInterpolatedHRTFAligned(mFFTInterpolation.numComplexSamples)
+     , mInterpolatedHRTFMagnitude(mFFTInterpolation.numComplexSamples)
+     , mInterpolatedHRTFPhase(mFFTInterpolation.numComplexSamples)
+     , mInterpolatedHRTF(IHRTFMap::kNumEars, mFFTInterpolation.numComplexSamples)
+@@ -55,6 +60,7 @@ HRTFDatabase::HRTFDatabase(const HRTFSettings& hrtfSettings,
+     fourierTransformHRIRs(mHRTFMap->hrtfData(), mHRTF);
+     extractPeakDelays();
+     decomposeToMagnitudePhase(mHRTFMap->hrtfData(), mHRTFMagnitude, mHRTFPhase);
++    removeDelays(mHRTFMap->hrtfData(), mHRTFAligned, mHRTFDelay);
+ 
+     const auto& ambisonicsHRIR = mHRTFMap->ambisonicsData();
+     if (ambisonicsHRIR.totalSize() == 0)
+@@ -340,11 +346,113 @@ void HRTFDatabase::decomposeToMagnitudePhase(const Array<float, 3>& signal,
+     unwrapPhase(phase);
+ }
+ 
++// Interpolating the unwrapped phase of two HRTFs goes wrong wherever the two were unwrapped onto
++// different turns: halfway between them the result is in antiphase with both, and a source that
++// moves from one to the other gets a full turn of phase it should not have. Each HRIR is unwrapped
++// on its own, from DC, on a grid exactly as long as the HRIR, so the turn is decided by noise at
++// the first deep notch, and for a set whose HRIRs start near the middle of their window the phase
++// step per bin is already close to pi and the turn is decided by rounding.
++//
++// What is stored here has no turns to disagree about: the spectrum with the HRIR's own delay taken
++// out. Neighbors that differ mostly by a delay are then nearly in phase, their complex sum points
++// between them, and the delay itself is interpolated as a number.
++//
++// The delay has to agree between NEIGHBORS, and that is all it has to do: two estimates that
++// differ by more than the HRIRs do put the wrong branch back, from 1 / (2 x the error) upward. It
++// is read below kDelayBandHz, where the response is the head's and not the pinna's, as the first
++// time the low-passed HRIR reaches kOnsetFraction of its largest sample. Not the largest sample
++// itself: at the far ear the paths around the front and the back of the head arrive about as
++// strong as each other, a quarter of a millisecond apart, and which one is larger changes from one
++// measurement to the next. The energy centroid, the largest sample and an onset on the full band
++// were each tried and each lost on one of the two sets measured (late pinna energy, the two paths,
++// pre-ringing).
++//
++// Where the low-passed HRIR rises slowly the crossing is not stable. Under the head of SADIE II H12
++// 52 of 4228 crossings land 6 to 50 samples from their neighbors', and the ITD there still steps by
++// up to 1.2 ms per half degree (3.0 ms with the unwrapped phase).
++void HRTFDatabase::removeDelays(const Array<float, 3>& signal,
++                                Array<complex_t, 3>& aligned,
++                                Array<float, 2>& delay)
++{
++    const auto kDelayBandHz = 4500.0f;
++    const auto kOnsetFraction = 0.3f;
++    const auto kOnsetSearchSeconds = 1.0f / 750.0f;
++
++    const auto numReal = mFFTInterpolation.numRealSamples;
++    const auto numComplex = mFFTInterpolation.numComplexSamples;
++    const auto numSearch = std::min(numReal / 2, static_cast<int>(kOnsetSearchSeconds * mSamplingRate));
++
++    Array<float> in(numReal);
++    Array<float> lowpassed(numReal);
++    Array<complex_t> lowpassedSpectrum(numComplex);
++    Array<float> lowpass(numComplex);
++    in.zero();
++
++    // Zero phase, so the filter adds no delay of its own. Eighth order in amplitude.
++    for (auto k = 0; k < numComplex; ++k)
++    {
++        const auto ratio = (k * static_cast<float>(mSamplingRate) / numReal) / kDelayBandHz;
++        const auto ratio2 = ratio * ratio;
++        lowpass[k] = 1.0f / (1.0f + ratio2 * ratio2 * ratio2 * ratio2);
++    }
++
++    const auto radiansPerBinPerSample = (2.0f * Math::kPi) / numReal;
++
++    for (auto i = 0; i < IHRTFMap::kNumEars; ++i)
++    {
++        for (auto j = 0; j < numHRIRs(); ++j)
++        {
++            memcpy(in.data(), signal[i][j], numSamples() * sizeof(float));
++            mFFTInterpolation.applyForward(in.data(), aligned[i][j]);
++
++            for (auto k = 0; k < numComplex; ++k)
++            {
++                lowpassedSpectrum[k] = lowpass[k] * aligned[i][j][k];
++            }
++            mFFTInterpolation.applyInverse(lowpassedSpectrum.data(), lowpassed.data());
++
++            auto peak = 0;
++            for (auto k = 1; k < numReal; ++k)
++            {
++                if (fabsf(lowpassed[k]) > fabsf(lowpassed[peak]))
++                {
++                    peak = k;
++                }
++            }
++
++            // The search stops at the first sample. What wraps around from the end of the circular
++            // transform is the low-pass filter ringing ahead of an HRIR that starts at sample 0 (a
++            // minimum-phase set), and read as an onset it delayed that ear by a whole window.
++            const auto threshold = kOnsetFraction * fabsf(lowpassed[peak]);
++            auto onset = peak;
++            for (auto k = 1; k <= numSearch && peak - k >= 0; ++k)
++            {
++                if (fabsf(lowpassed[peak - k]) >= threshold)
++                {
++                    onset = peak - k;
++                }
++            }
++
++            // Where the line from the sample before crosses the threshold, so the delay is not
++            // quantized to whole samples.
++            const auto below = fabsf(lowpassed[(onset + numReal - 1) % numReal]);
++            const auto above = fabsf(lowpassed[onset]);
++            delay[i][j] = (below < threshold && above > below) ? (onset - 1) + (threshold - below) / (above - below) : static_cast<float>(onset);
++
++            for (auto k = 0; k < numComplex; ++k)
++            {
++                aligned[i][j][k] *= std::polar(1.0f, k * radiansPerBinPerSample * delay[i][j]);
++            }
++        }
++    }
++}
++
+ void HRTFDatabase::interpolateHRIRs(const int* indices,
+                                     const float* weights,
+                                     float spatialBlend,
+                                     HRTFPhaseType phaseType,
+-                                    const Vector3f& direction)
++                                    const Vector3f& direction,
++                                    bool alignDelays)
+ {
+     PROFILE_FUNCTION();
+ 
+@@ -365,6 +473,44 @@ void HRTFDatabase::interpolateHRIRs(const int* indices,
+ 
+     for (auto i = 0; i < IHRTFMap::kNumEars; ++i)
+     {
++        if (alignDelays && spatialBlend >= 1.0f)
++        {
++            // The magnitude is interpolated in log space, as before. The phase comes from the sum of
++            // the neighbors' delay-free spectra (see removeDelays), and the delay is interpolated by
++            // itself and put back as a rotation per bin.
++            auto aligned = reinterpret_cast<float*>(mInterpolatedHRTFAligned.data());
++
++            ArrayMath::scale(size, mHRTFMagnitude[i][validIndices[0]], weightsForValidIndices[0], mInterpolatedHRTFMagnitude.data());
++            ArrayMath::scale(2 * size, reinterpret_cast<const float*>(mHRTFAligned[i][validIndices[0]]), weightsForValidIndices[0], aligned);
++            auto delay = weightsForValidIndices[0] * mHRTFDelay[i][validIndices[0]];
++            for (auto j = 1; j < numValidIndices; ++j)
++            {
++                ArrayMath::scaleAccumulate(size, mHRTFMagnitude[i][validIndices[j]], weightsForValidIndices[j], mInterpolatedHRTFMagnitude.data());
++                ArrayMath::scaleAccumulate(2 * size, reinterpret_cast<const float*>(mHRTFAligned[i][validIndices[j]]), weightsForValidIndices[j], aligned);
++                delay += weightsForValidIndices[j] * mHRTFDelay[i][validIndices[j]];
++            }
++
++            ArrayMath::exp(size, mInterpolatedHRTFMagnitude.data(), mInterpolatedHRTFMagnitude.data());
++
++            // One rotation per bin by recurrence, in double so 129 steps do not drift.
++            const auto step = std::polar(1.0, -(2.0 * Math::kPiD / mFFTInterpolation.numRealSamples) * delay);
++            auto rotation = std::complex<double>(1.0, 0.0);
++            for (auto k = 0; k < size; ++k)
++            {
++                const auto a = mInterpolatedHRTFAligned[k];
++                const auto norm = sqrtf(a.real() * a.real() + a.imag() * a.imag());
++
++                // Neighbors that cancel leave no phase to read. The magnitude still stands.
++                const auto unit = (norm > 1e-20f) ? (a / norm) : complex_t(1.0f, 0.0f);
++                const auto turn = complex_t(static_cast<float>(rotation.real()), static_cast<float>(rotation.imag()));
++
++                mInterpolatedHRTF[i][k] = mInterpolatedHRTFMagnitude[k] * unit * turn;
++                rotation *= step;
++            }
++
++            continue;
++        }
++
+         // Since the phase has been unwrapped, we can just linearly interpolate the magnitude and phase
+         // separately.
+         ArrayMath::scale(static_cast<int>(mInterpolatedHRTFMagnitude.size(0)), mHRTFMagnitude[i][validIndices[0]], weightsForValidIndices[0], mInterpolatedHRTFMagnitude.data());
+@@ -510,7 +656,9 @@ void HRTFDatabase::precomputeAmbisonicsHRTFs(int samplingRate,
+                 // We can just blend the (smaller) interpolatedHRTF for each virtual speaker, IFFT it once, and
+                 // then FFT it once with zero-padding. This will reduce the number of IFFT/FFTs required during the SH
+                 // projection step by a factor of #virtualspeakers.
+-                interpolateHRIRs(indices, weights, 1.0f, HRTFPhaseType::None);
++                // Kept on the unwrapped-phase interpolation on purpose, so the ambisonic decode of a
++                // SOFA set stays what it was before removeDelays.
++                interpolateHRIRs(indices, weights, 1.0f, HRTFPhaseType::None, Vector3f::kZero, false);
+ 
+                 for (auto j = 0; j < IHRTFMap::kNumEars; ++j)
+                 {
+diff --git a/core/src/core/hrtf_database.h b/core/src/core/hrtf_database.h
+index b30811e..04dfc75 100644
+--- a/core/src/core/hrtf_database.h
++++ b/core/src/core/hrtf_database.h
+@@ -103,6 +103,9 @@ private:
+     Array<int, 2> mPeakDelay; // Index of peaks in each HRIR. #ears * #measurements.
+     Array<float, 3> mHRTFMagnitude; // HRTF magnitude. #ears * #measurements * #spectrumsamples.
+     Array<float, 3> mHRTFPhase; // HRTF phase (unwrapped). #ears * #measurements * #spectrumsamples.
++    Array<complex_t, 3> mHRTFAligned; // HRTFs with each one's own delay removed. #ears * #measurements * #spectrumsamples.
++    Array<float, 2> mHRTFDelay; // The delay removed from each HRTF, in samples. #ears * #measurements.
++    Array<complex_t> mInterpolatedHRTFAligned; // Temp. storage for the interpolated delay-free HRTF. #spectrumsamples.
+     Array<float> mInterpolatedHRTFMagnitude; // Temp. storage for interpolated HRTF magnitude. #spectrumsamples.
+     Array<float> mInterpolatedHRTFPhase; // Temp. storage for interpolated HRTF phase. #spectrumsamples.
+     Array<complex_t, 2> mInterpolatedHRTF; // Interpolated HRTF. #ears * #spectrumsamples.
+@@ -127,12 +130,19 @@ private:
+                                    Array<float, 3>& magnitude,
+                                    Array<float, 3>& phase);
+ 
+-    // Blends up to 4 HRIRs using the given weights.
++    // Calculates each HRIR's own delay (its low-band onset) and the HRTF with that delay removed.
++    void removeDelays(const Array<float, 3>& signal,
++                      Array<complex_t, 3>& aligned,
++                      Array<float, 2>& delay);
++
++    // Blends up to 4 HRIRs using the given weights. alignDelays = false keeps the unwrapped-phase
++    // interpolation for every input.
+     void interpolateHRIRs(const int* indices,
+                           const float* weights,
+                           float spatialBlend,
+                           HRTFPhaseType phaseType,
+-                          const Vector3f& direction = Vector3f::kZero);
++                          const Vector3f& direction = Vector3f::kZero,
++                          bool alignDelays = true);
+ 
+     void applySpatialBlend(int numRealSamples,
+                            int numComplexSamples,

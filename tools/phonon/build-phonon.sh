@@ -153,6 +153,24 @@ apply_once "$SUBMODULE" third_party/patches/phonon-multiplyaccumulate-align.patc
 # REQUIRED for an interaural time difference on every ARM and wasm build: without it the
 # interpolated HRTF has no phase at all. Inert on x86, where the header it patches is not compiled.
 apply_once "$SUBMODULE" third_party/patches/phonon-neon-round.patch
+# REQUIRED for the per-voice headphone render of a MOVING source. Without the first, a direction
+# between two measured ones can render in antiphase with both (a SOFA set with a late onset: every
+# few degrees, from 500 Hz up). Without the second, the filter steps once a block. Without the
+# third, a SOFA set renders mirrored within one grid step to the right of straight ahead. Each
+# patch file has the measurements.
+apply_once "$SUBMODULE" third_party/patches/phonon-hrtf-interpolation.patch
+apply_once "$SUBMODULE" third_party/patches/phonon-binaural-crossfade.patch
+apply_once "$SUBMODULE" third_party/patches/phonon-sofa-azimuth-seam.patch
+# REQUIRED for a source under the listener's head on the built-in HRTF: without it the HRTF clamps to
+# one end of CIPIC's 84-degree elevation gap and flips to the other end straight down. It NEEDS the
+# interpolation patch: on its own it blends the two end rings by their unwrapped phase and tears it.
+apply_once "$SUBMODULE" third_party/patches/phonon-hrtf-elevation-wrap.patch
+# Prove all four landed: one line each that only the patch introduces. An apply that matched no
+# path exits 0 (see apply_once), and a phonon built without these still passes every level test.
+grep -q "removeDelays(mHRTFMap->hrtfData(), mHRTFAligned, mHRTFDelay);" "$ROOT/$CORE/src/core/hrtf_database.cpp"   || { echo "phonon-hrtf-interpolation patch reported applied but hrtf_database.cpp is unchanged"; exit 1; }
+grep -q "overlapAddSettings.crossfade = true;" "$ROOT/$CORE/src/core/binaural_effect.cpp"   || { echo "phonon-binaural-crossfade patch reported applied but binaural_effect.cpp is unchanged"; exit 1; }
+grep -q "while (phi - nearestPosition\[0\] > 180.0f)" "$ROOT/$CORE/src/core/sofa_hrtf_map.cpp"   || { echo "phonon-sofa-azimuth-seam patch reported applied but sofa_hrtf_map.cpp is unchanged"; exit 1; }
+grep -q "elevationGapWeights(mElevationsForAzimuth\[phiMinIndex\], mNumElevations, thetaForPhiMin" "$ROOT/$CORE/src/core/hrtf_map.cpp"   || { echo "phonon-hrtf-elevation-wrap patch reported applied but hrtf_map.cpp is unchanged"; exit 1; }
 
 if [ "$BWA_PLATFORM" = "android" ]; then
   # Android needs more of the pinned scripts fixed than any other platform: they were written for

@@ -213,6 +213,12 @@ void UBwaSourceComponent::SetAirAbsorption(bool bOn)
 	if (Exists()) bwa_source_set_air_absorption(Eng(), Src, bOn);
 }
 
+void UBwaSourceComponent::SetGlide(bool bOn)
+{
+	bGlide = bOn;
+	if (Exists()) bwa_source_set_glide(Eng(), Src, bOn);
+}
+
 void UBwaSourceComponent::SetPaused(bool bInPaused)
 {
 	// Kept when there is no voice yet, and applied at the create.
@@ -331,6 +337,7 @@ void UBwaSourceComponent::WriteDesc(bwa_source_desc& D) const
 	D.reverb = bReflections;
 	D.reverb_distance = bReflectionDistance;
 	D.pathing = bPathing;
+	D.glide = bGlide;
 }
 
 void UBwaSourceComponent::ReadDesc(const bwa_source_desc& D)
@@ -356,6 +363,7 @@ void UBwaSourceComponent::ReadDesc(const bwa_source_desc& D)
 	bReflections = D.reverb;
 	bReflectionDistance = D.reverb_distance;
 	bPathing = D.pathing;
+	bGlide = D.glide;
 }
 
 #if WITH_EDITOR

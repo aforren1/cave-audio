@@ -226,7 +226,7 @@ bool FBwaComponentFields::RunTest(const FString&)
 	int32 Finished = 0;
 	UBwaEmitterComponent* Em = W.AddComponent<UBwaEmitterComponent>(W.SpawnActor(FVector(200, 0, 150)), [](UBwaEmitterComponent& C)
 	{
-		C.Clip = Short; C.bLoop = false; C.Gain = 0.25f; C.Pitch = 1.5f; C.Priority = 200; C.Group = 3; C.bDoppler = true;
+		C.Clip = Short; C.bLoop = false; C.Gain = 0.25f; C.Pitch = 1.5f; C.Priority = 200; C.Group = 3; C.bDoppler = true; C.bGlide = true;
 		C.Directivity = EBwaDirectivity::Cardioid; C.DirectivityPower = 2.f;
 	});
 	Bind(Em->OnFinished, Finished);
@@ -234,18 +234,29 @@ bool FBwaComponentFields::RunTest(const FString&)
 	TestTrue(TEXT("the engine has the source"), Em->GetEngineDesc(D));
 	TestTrue(TEXT("gain, pitch, priority, group"), D.gain == 0.25f && D.pitch == 1.5f && D.priority == 200 && D.group == 3u);
 	TestTrue(TEXT("doppler and a cardioid of power 2"), D.doppler && D.directivity_weight == 0.5f && D.directivity_power == 2.f);
+	TestTrue(TEXT("glide set before the register rides the create"), D.glide);
 	TestTrue(TEXT("it finishes"), W.RunUntil([&]() { return Finished > 0; }, 40));
 
 	// Defaults are silent, and say nothing.
 	UBwaEmitterComponent* Quiet = W.AddComponent<UBwaEmitterComponent>(W.SpawnActor());
+	TestTrue(TEXT("glide is off by default, in the property and in the stored desc"), !Quiet->bGlide && Quiet->GetEngineDesc(D) && !D.glide);
 	UBwaAmbisonicBedComponent* QuietBed = W.AddComponent<UBwaAmbisonicBedComponent>(W.SpawnActor());
 	W.Run(5);
 	TestFalse(TEXT("an empty clip plays nothing"), Quiet->IsPlaying() || QuietBed->GetPlayheadFrames() > 0);
 
 	// A preset fills the properties and the engine in one call, and is the reset.
 	Em->ApplyPreset(EBwaSourceKind::Default);
-	TestTrue(TEXT("the reset reached the properties"), Em->Gain == 1.f && Em->Priority == 128 && !Em->bDoppler);
-	TestTrue(TEXT("and the engine"), Em->GetEngineDesc(D) && D.gain == 1.f && D.priority == 128 && !D.doppler);
+	TestTrue(TEXT("the reset reached the properties"), Em->Gain == 1.f && Em->Priority == 128 && !Em->bDoppler && !Em->bGlide);
+	TestTrue(TEXT("and the stored desc"), Em->GetEngineDesc(D) && D.gain == 1.f && D.priority == 128 && !D.doppler && !D.glide);
+
+	// SetGlide is the live path. GetEngineDesc reads bwa_source_get_desc, the desc the engine
+	// stores on the control thread, so this fails on a setter that stores the property and makes
+	// no call, and not on a call that never reaches the voice. Nothing here renders: what glide
+	// does to the audio is pinned in the native, Python, MATLAB, Unity, Godot and web suites.
+	Em->SetGlide(true);
+	TestTrue(TEXT("SetGlide(true) reached the property and the stored desc"), Em->bGlide && Em->GetEngineDesc(D) && D.glide);
+	Em->SetGlide(false);
+	TestTrue(TEXT("SetGlide(false) too"), !Em->bGlide && Em->GetEngineDesc(D) && !D.glide);
 	TestEqual(TEXT("clean log"), Log.Problems(), FString());
 	return true;
 }

@@ -1,0 +1,53 @@
+# phonon: SOFA lookup, take the right neighbor across the 0/360 degree azimuth seam
+#
+# Steam Audio 4.8.1 (ValveSoftware/steam-audio), not reported upstream as of 2026-12-09.
+# Apply to the third_party/steam-audio-source submodule before building phonon (build-phonon.sh
+# does it on every platform). Only a SOFA file reaches this code; the built-in set does not.
+#
+# THE BUG
+# SOFAHRTFMap::interpolatedHRIRWeights picks the +phi or the -phi neighbor of the nearest
+# measurement from the sign of (query phi - nearest phi). mysofa_c2s returns phi in [0, 360), and
+# the neighbors' phi is unwrapped against the nearest measurement but the query's is not. A query
+# at 359.5 degrees whose nearest measurement is at 0 therefore reads as 359.5 degrees to the +phi
+# side, takes the measurement at +1 degree instead of the one at 359, and is weighted as if it sat
+# at +0.5.
+#
+# WHAT IT BREAKS
+# Everything within one grid step to the right of straight ahead renders mirrored about the median
+# plane. Measured through the engine with SADIE II D1 (one-degree ring): a source 0.5 degrees right
+# of ahead renders bit for bit as 0.5 degrees left, so a source crossing the front steps back and
+# forth (the worst static ITD step at 500 Hz was there: 39 us per degree, 26 with the patch).
+#
+# THE FIX
+# Unwrap the query's phi against the nearest measurement's, as the code already does for the
+# neighbors. Both ways round: a query just short of 360 against a nearest measurement at 0 (the bug
+# above), and a query just past 0 against a nearest measurement just short of 360, which a set gets
+# when its position for straight ahead lands at 359.9999 degrees instead of 0.
+#
+# test/steam_decode_test.c section 6f pins both on a synthetic SOFA set (test/hrtf/synth.sofa): 0.5
+# degrees left of ahead must render as the mirror image of 0.5 right, on the horizon (ahead stored at
+# 0) and on the +15 degree ring (ahead stored at 359.9999). Without the patch they are 1.14 and 1.34
+# of the peak apart; without only the second branch, the +15 ring is 1.34 apart.
+diff --git a/core/src/core/sofa_hrtf_map.cpp b/core/src/core/sofa_hrtf_map.cpp
+index dc3f0de..d138fd9 100644
+--- a/core/src/core/sofa_hrtf_map.cpp
++++ b/core/src/core/sofa_hrtf_map.cpp
+@@ -139,6 +139,18 @@ void SOFAHRTFMap::interpolatedHRIRWeights(const Vector3f& direction,
+     auto nearestPosition = measurementPosition(nearest);
+     mysofa_c2s(nearestPosition.elements);
+ 
++    // A query just short of 360 degrees whose nearest measurement is at 0 is on that measurement's
++    // -phi side. Read unwrapped it lands 359 degrees to its +phi side, takes the neighbor across the
++    // median plane, and everything within one step of straight ahead renders mirrored.
++    while (phi - nearestPosition[0] > 180.0f)
++    {
++        phi -= 360.0f;
++    }
++    while (phi - nearestPosition[0] < -180.0f)
++    {
++        phi += 360.0f;
++    }
++
+     // Calculate the coordinates of the 6 neighbors of the nearest neighbor.
+     Vector3f neighborPositions[6];
+     for (auto i = 0; i < 6; ++i)

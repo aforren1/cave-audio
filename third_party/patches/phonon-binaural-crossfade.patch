@@ -1,0 +1,278 @@
+# phonon: crossfade the HRTF across the frame in the per-source binaural effect
+#
+# Steam Audio 4.8.1 (ValveSoftware/steam-audio), not reported upstream as of 2026-12-09.
+# Apply to the third_party/steam-audio-source submodule before building phonon (build-phonon.sh
+# does it on every platform).
+#
+# THE DEFECT
+# BinauralEffect convolves through OverlapAddConvolutionEffect, which gives each frame ONE impulse
+# response: the input frame is extended by a quarter frame, Tukey-windowed, convolved, and
+# overlap-added. Two frames with different IRs are blended only where their windows overlap, a
+# quarter of a frame. To a source whose direction changes every frame that is a filter that holds
+# still for three quarters of every frame and then moves: a staircase at the frame rate.
+#
+# WHAT IT COSTS
+# A tone from a moving source carries lines at multiples of the frame rate (187.5 Hz at 256 frames
+# and 48 kHz). Measured through the engine, a 937.5 Hz tone passing 0.8 m ahead at 7.8 m/s with a
+# new direction every block, in the one alignment test/steam_decode_test.c section 6d uses: -35.3
+# dBc in the first four lines either side of the carrier.
+#
+# THE FIX
+# OverlapAddConvolutionEffectSettings gains `crossfade`, and BinauralEffect sets it. With it the
+# effect keeps the last FFT's worth of input (overlap-save, no window), renders the frame with the
+# previous frame's IR and with this frame's, and mixes the two sample by sample along a linear ramp
+# across the frame. The filter is then continuous from frame to frame. Same FFT size, same latency
+# (a quarter frame, so a source split between this effect and the Ambisonics decode stays aligned).
+# Measured the same way: -60.2 dBc. A filter that holds still renders the exact linear convolution
+# (-132 dB against numpy's) WHEN THE IR FITS THE FFT: the interpolation delivers nextpow2(irSize)
+# taps, and overlap-save has room for fftSize - frameSize + 1. The built-in set (218 taps) and
+# SADIE II D1 fit at 64 to 1024 frames, and every set up to 512 taps fits at 256. A set that does
+# not fit (129 to 176 or 257 to 433 taps at 64 frames, 257 to 353 at 128) wraps its last taps into
+# the current frame: SADIE II H20 (279 taps at 48 kHz) at 64 frames is -34.7 dB from its own
+# 256-frame render, where stock is -47.9. Not fixed; the IR spectrum would have to grow with it.
+# The TAIL changes. iplBinauralEffectGetTailSize reports the samples that are really left, a quarter
+# frame plus the IR as the HRTF interpolation delivers it, nextpow2(irSize) taps (319 at 256 frames
+# and 48 kHz with the built-in set), where the windowed path reports its whole overlap buffer (768).
+# Reporting irSize instead (281) cut about 0.2% of an impulse's energy from a tail read at 64- and
+# 128-frame blocks (0.18% and 0.21% at worst over 300 directions); the reported size loses none (1e-14, rounding) at 64 to 512 frames. The tail
+# renders through the effect's own rows of the last IR, so it has no channel limit (an earlier
+# version kept 16 pointers on the stack behind an assert). cave-audio never calls
+# iplBinauralEffectGetTail.
+# The Ambisonics binaural and reflection effects do not set the flag and are unchanged. Virtual
+# surround goes through BinauralEffect and differs from stock by rounding only (-127 to -130 dB
+# against its peak, four HRTF sets).
+#
+# COST
+# One forward FFT per input, as before, and per output channel one inverse FFT more in a frame
+# whose IR differs from the last one (the IRs are compared, so a source that holds still pays
+# nothing). Memory: 81.7 KB to 114.0 KB per effect (+32.3 KB, private memory over 200 effects at 256
+# frames and 48 kHz with the built-in set; +33.4 KB with SADIE II D1). No allocation after
+# construction.
+diff --git a/core/src/core/binaural_effect.cpp b/core/src/core/binaural_effect.cpp
+index c222cc6..3196ecc 100644
+--- a/core/src/core/binaural_effect.cpp
++++ b/core/src/core/binaural_effect.cpp
+@@ -135,6 +135,7 @@ void BinauralEffect::init(const HRTFDatabase& hrtf)
+     OverlapAddConvolutionEffectSettings overlapAddSettings{};
+     overlapAddSettings.numChannels = 2;
+     overlapAddSettings.irSize = mHRIRSize;
++    overlapAddSettings.crossfade = true;
+ 
+     mOverlapAddEffect = make_unique<OverlapAddConvolutionEffect>(audioSettings, overlapAddSettings);
+ 
+diff --git a/core/src/core/overlap_add_convolution_effect.cpp b/core/src/core/overlap_add_convolution_effect.cpp
+index 8b500d3..bbd23bc 100644
+--- a/core/src/core/overlap_add_convolution_effect.cpp
++++ b/core/src/core/overlap_add_convolution_effect.cpp
+@@ -39,9 +39,33 @@ OverlapAddConvolutionEffect::OverlapAddConvolutionEffect(const AudioSettings& au
+     , mFFTWet(effectSettings.numChannels, mFFT.numComplexSamples)
+     , mWet(effectSettings.numChannels, mFFT.numRealSamples)
+     , mOverlap(effectSettings.numChannels, mFFT.numRealSamples - audioSettings.frameSize)
++    , mCrossfade(effectSettings.crossfade)
++    , mHasPrevIR(false)
++    , mMultipleInputs(false)
+ {
+     WindowFunction::tukey(audioSettings.frameSize, audioSettings.frameSize / 4, mWindow.data());
+     mWindowedDry.zero();
++
++    if (mCrossfade)
++    {
++        mHistory.resize(mNumChannels, mFFT.numRealSamples + mFrameSize / 4);
++        mPrevIR.resize(mNumChannels, mFFT.numComplexSamples);
++        mFFTHistory.resize(mNumChannels, mFFT.numComplexSamples);
++        mWetPrev.resize(mFFT.numRealSamples);
++        mRamp.resize(mFrameSize);
++        mPrevIRRows.resize(mNumChannels);
++
++        for (auto i = 0; i < mFrameSize; ++i)
++        {
++            mRamp[i] = static_cast<float>(i + 1) / static_cast<float>(mFrameSize);
++        }
++
++        for (auto i = 0; i < mNumChannels; ++i)
++        {
++            mPrevIRRows[i] = mPrevIR[i];
++        }
++    }
++
+     reset();
+ }
+ 
+@@ -50,9 +74,97 @@ void OverlapAddConvolutionEffect::reset()
+     mDry.zero();
+     mOverlap.zero();
+ 
++    if (mCrossfade)
++    {
++        mHistory.zero();
++        mHasPrevIR = false;
++        mMultipleInputs = false;
++    }
++
+     mNumTailSamplesRemaining = 0;
+ }
+ 
++// Overlap-save, with the IR change spread over the frame.
++//
++// The windowed overlap-add in apply() gives each frame ONE IR and blends neighbors only where their
++// windows overlap, a quarter of a frame. To a moving source that is a filter that holds still for
++// three quarters of every frame and then moves: a staircase at the frame rate, heard as sidebands
++// that far from any tone the source plays.
++//
++// Here nothing is windowed. The history holds enough input that the last frame of a circular
++// convolution is the exact linear one, so the same input can be rendered with two IRs and mixed
++// sample by sample. The previous frame ended entirely on its IR, this frame starts there and ends
++// entirely on the new one, so the filter is continuous across frames.
++//
++// The history is read a quarter frame late, which is the latency the windowed path has. The
++// Ambisonics decode still uses that path, and a source split between the two must stay aligned.
++void OverlapAddConvolutionEffect::applyCrossfade(const complex_t* const* fftIR,
++                                                 const AudioBuffer* in,
++                                                 bool multipleInputs,
++                                                 AudioBuffer& out)
++{
++    const auto numReal = mFFT.numRealSamples;
++    const auto numComplex = mFFT.numComplexSamples;
++    const auto historySize = static_cast<int>(mHistory.size(1));
++    const auto numInputs = multipleInputs ? mNumChannels : 1;
++
++    // Every row is kept current, so a caller that goes from one shared input to one input per
++    // channel finds its history there.
++    for (auto i = 0; i < mNumChannels; ++i)
++    {
++        memmove(mHistory[i], &mHistory[i][mFrameSize], (historySize - mFrameSize) * sizeof(float));
++
++        if (in)
++        {
++            memcpy(&mHistory[i][historySize - mFrameSize], (*in)[multipleInputs ? i : 0], mFrameSize * sizeof(float));
++        }
++        else
++        {
++            memset(&mHistory[i][historySize - mFrameSize], 0, mFrameSize * sizeof(float));
++        }
++    }
++
++    for (auto i = 0; i < numInputs; ++i)
++    {
++        mFFT.applyForward(mHistory[i], mFFTHistory[i]);
++    }
++
++    for (auto i = 0; i < mNumChannels; ++i)
++    {
++        const auto* dry = mFFTHistory[multipleInputs ? i : 0];
++        const auto* wet = &mWet[i][numReal - mFrameSize];
++
++        ArrayMath::multiply(numComplex, dry, fftIR[i], mFFTWet[i]);
++        mFFT.applyInverse(mFFTWet[i], mWet[i]);
++
++        // A source that holds still asks for the same IR again, and then there is nothing to fade.
++        if (mHasPrevIR && fftIR[i] != mPrevIR[i] && memcmp(fftIR[i], mPrevIR[i], numComplex * sizeof(complex_t)) != 0)
++        {
++            const auto* wetPrev = &mWetPrev[numReal - mFrameSize];
++
++            ArrayMath::multiply(numComplex, dry, mPrevIR[i], mFFTWet[i]);
++            mFFT.applyInverse(mFFTWet[i], mWetPrev.data());
++
++            for (auto j = 0; j < mFrameSize; ++j)
++            {
++                out[i][j] = wetPrev[j] + mRamp[j] * (wet[j] - wetPrev[j]);
++            }
++        }
++        else
++        {
++            memcpy(out[i], wet, mFrameSize * sizeof(float));
++        }
++
++        if (fftIR[i] != mPrevIR[i])
++        {
++            memcpy(mPrevIR[i], fftIR[i], numComplex * sizeof(complex_t));
++        }
++    }
++
++    mHasPrevIR = true;
++    mMultipleInputs = multipleInputs;
++}
++
+ AudioEffectState OverlapAddConvolutionEffect::apply(const OverlapAddConvolutionEffectParams& params,
+                                                     const AudioBuffer& in,
+                                                     AudioBuffer& out)
+@@ -63,6 +175,16 @@ AudioEffectState OverlapAddConvolutionEffect::apply(const OverlapAddConvolutionE
+ 
+     PROFILE_FUNCTION();
+ 
++    if (mCrossfade)
++    {
++        applyCrossfade(params.fftIR, &in, in.numChannels() > 1 && params.multipleInputs, out);
++
++        // An interpolated HRIR fills its whole interpolation FFT, nextpow2(irSize) taps, not irSize
++        // (HRTFDatabase::interpolatedHRTF), so that is what is left to drain.
++        mNumTailSamplesRemaining = mFrameSize / 4 + Math::nextpow2(mIRSize) - 1;
++        return AudioEffectState::TailRemaining;
++    }
++
+     if (in.numChannels() > 1 && params.multipleInputs)
+     {
+         for (auto i = 0; i < mNumChannels; ++i)
+@@ -115,6 +237,18 @@ AudioEffectState OverlapAddConvolutionEffect::tail(AudioBuffer& out)
+ 
+     out.makeSilent();
+ 
++    if (mCrossfade)
++    {
++        // The tail is the history running out under the last IR: silence in, nothing to fade.
++        if (mNumTailSamplesRemaining > 0 && mHasPrevIR)
++        {
++            applyCrossfade(mPrevIRRows.data(), nullptr, mMultipleInputs, out);
++        }
++
++        mNumTailSamplesRemaining = std::max(0, mNumTailSamplesRemaining - mFrameSize);
++        return (mNumTailSamplesRemaining > 0) ? AudioEffectState::TailRemaining : AudioEffectState::TailComplete;
++    }
++
+     auto startIndex = static_cast<int>(mOverlap.size(1)) - mNumTailSamplesRemaining;
+     auto endIndex = std::min(startIndex + mFrameSize, static_cast<int>(mOverlap.size(1)));
+     auto numSamplesToCopy = endIndex - startIndex;
+diff --git a/core/src/core/overlap_add_convolution_effect.h b/core/src/core/overlap_add_convolution_effect.h
+index e2dfcd3..65fc432 100644
+--- a/core/src/core/overlap_add_convolution_effect.h
++++ b/core/src/core/overlap_add_convolution_effect.h
+@@ -30,6 +30,15 @@ struct OverlapAddConvolutionEffectSettings
+ {
+     int numChannels = 0;
+     int irSize = 0;
++
++    // The IR is expected to change from frame to frame (a moving source's HRTF). Each frame is then
++    // rendered with the previous frame's IR and with this frame's, and the two are crossfaded across
++    // the frame, so the filter moves in a straight line from one to the next instead of stepping.
++    // Latency is the same as without it. The tail is shorter: a quarter frame plus the IR as the
++    // HRTF interpolation delivers it, nextpow2(irSize) taps, the samples that are really left (319
++    // at 256 frames and 48 kHz with the built-in set, where the windowed path reports its whole
++    // overlap buffer, 768).
++    bool crossfade = false;
+ };
+ 
+ struct OverlapAddConvolutionEffectParams
+@@ -77,6 +86,22 @@ private:
+     Array<float, 2> mWet;
+     Array<float, 2> mOverlap;
+     int mNumTailSamplesRemaining;
++
++    // Crossfade mode only.
++    bool mCrossfade;
++    bool mHasPrevIR;
++    bool mMultipleInputs; // What the last apply() was given, for the tail.
++    Array<float, 2> mHistory; // The input behind each output channel, newest last. #channels * (#fftsamples + #framesamples / 4).
++    Array<complex_t, 2> mPrevIR; // The IR the previous frame ended on. #channels * #spectrumsamples.
++    Array<complex_t, 2> mFFTHistory; // #channels * #spectrumsamples.
++    Array<float> mWetPrev; // #fftsamples.
++    Array<float> mRamp; // #framesamples.
++    Array<const complex_t*> mPrevIRRows; // mPrevIR's rows, for tail(). #channels.
++
++    void applyCrossfade(const complex_t* const* fftIR,
++                        const AudioBuffer* in,
++                        bool multipleInputs,
++                        AudioBuffer& out);
+ };
+ 
+ }
+\ No newline at end of file

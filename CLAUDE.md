@@ -66,7 +66,12 @@ that are painful to debug, so they are non-negotiable:
    not acted on. Sound *buffers* additionally need the retire-ack handshake before
    the control thread frees them.
 6. **`CMD_COMMIT` defines frame coherence.** Position/pose write to *pending* fields;
-   only commit promotes them to *active*. The mixer reads only active fields.
+   only commit promotes them to *active*. The mixer reads only active fields. What this
+   protects: one frame's writes render together. The one deliberate exception is a GLIDE
+   voice (`bwa_source_set_glide`, per source, default off): it renders its OWN committed
+   positions a placement delay late, against the LIVE listener (committed or tracked), so a
+   glide source and the listener are not from one frame. A source that rides the listener
+   trails it by listener speed x delay with glide on.
 
 See `docs/concurrency.md` for the full model and reference code.
 
@@ -918,7 +923,8 @@ lower in every desktop count below; added 2026-10-15, the CI counts with it are 
 so every Windows count in this section is two higher than written; `denormal` came on 2026-12-07
 on EVERY platform, so every count in this section, on every platform, is one higher again, and
 `commit_stamped` on 2026-12-08 the same way, one more, and `doppler_stamped` the same day, one more
-again: `test_doppler_fft --stamped quick`, about 45 s on the dev box, run on Windows only so far), the six tracked-placement runs (`calibrate_track_settle`/
+again: `test_doppler_fft --stamped quick`, about 45 s on the dev box, run on Windows only so far, and
+`flyby_mod` on 2026-12-09, one more again, also run on Windows only), the six tracked-placement runs (`calibrate_track_settle`/
 `_ring`/`_bump`/`_refuse`/`_survey`/`_twist`) plus `calibrate_grid_rows`, the twelve optical-survey tests (`survey` plus eleven `speaker_survey_*`),
 and the four
 `example_*` runs (the console examples driven with `--tests`: offline sink, short waits), all
@@ -1048,11 +1054,24 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
   difference and spectrum and had an ITD of exactly 0, and every laterality test passed, because
   they all compare ear energies. Found 2026-11-12 from a by-ear report on a Mac ("no spatial
   percept"); x86 was never affected. `third_party/patches/phonon-neon-round.patch` fixes it (the same line as upstream PR #591, open) and
-  `test_steam_decode` section 6b measures the delay with an impulse (0.54 ms patched, 0.00 without).
+  `test_steam_decode` section 6b measured the delay with an impulse (0.54 ms patched, 0.00 without).
+  Since `phonon-hrtf-interpolation.patch` the per-voice path no longer calls `wrapPhase` (the
+  ambisonic paths still do), and 6b guards the delay that patch puts back instead: on x86 0.60 to
+  0.65 ms at 85 degrees by peak pick (0.65 and 0.68 by cross-correlation), which it asserts, and 0.58 to 0.60 on the exact interaural axis, which it
+  only prints, because the axis is singular (docs/spatialization.md, "Known limits").
   Two things it did not change: the no-SDK decode is a level pan with no delay by construction, and
   phonon's AMBISONIC binaural decode (cave_sim, and any spread share) is built from minimum-phase
   HRIRs, so it measures only about 0.15 ms at 90 degrees. `bwa_minimal` now says so when it runs on
   the simple pan.
+- **Blending two HRTFs far apart tears the phase, and every level test passes it.** The built-in
+  set has no data in an 84-degree wedge under the head. Blending its two end rings by angle
+  (`phonon-hrtf-elevation-wrap.patch`) removed a 13 to 15 dB flip, but on stock phonon, which
+  interpolates UNWRAPPED phase, mid-gap up to 53 percent of the bins from 500 Hz up sat in
+  antiphase with both ends: two responses unwrapped onto different turns average to half a turn
+  off. Levels were clean. The broadband ITD jumped up to 82 us per 2 degrees and IACC fell from
+  0.58 to 0.37. Only a broadband ITD (cross-correlate an impulse) or a per-bin phase check sees
+  it. The wrap needs `phonon-hrtf-interpolation.patch`, and `test_steam_decode` 6e reads level
+  AND ITD across the gap.
 - **Flush-to-zero is an x86 mode, so a decaying filter is a late block everywhere else.** `rt_render`
   sets FTZ/DAZ on x86 only. wasm has no such mode, and in the browser a click train through the
   occlusion EQ turned 0.3 ms blocks into 2 ms blocks once per click: the tail went subnormal and then
@@ -1074,8 +1093,12 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
 - **"No local Emscripten" is false on the dev box: `wslc` runs the pinned emsdk container.** `emcc`
   is not on PATH, and a claim that the browser leg "needs a Pages deploy" went out on that check
   alone. `wslc run --rm -v <snapshot>:/snap -v <out>:/out emscripten/emsdk:6.0.10 ...` with
-  `tools/wasm/build-web.sh` builds the web module in about 2 minutes (the wasm phonon is staged
-  under `third_party/steam-audio-artifacts/lib/wasm32`). Build from a tar snapshot inside the
+  `tools/wasm/build-web.sh` builds the web module in about 2 minutes against the wasm phonon staged
+  under `third_party/steam-audio-artifacts/lib/wasm32`. That archive is a local build nothing
+  refreshes: the one staged until 2026-12-09 was dated 2026-09-22, predated
+  `phonon-neon-round.patch` (per-voice ITD 0) and went unnoticed for a month. After any change
+  under `third_party/patches`, rebuild it with `tools/phonon/build-phonon.sh` in the same
+  container (about 20 minutes) before trusting a binaural result. Build from a tar snapshot inside the
   container and stage to a directory outside the repo: a bind-mounted build dir breaks
   FetchContent's rename on a Windows host, and the script regenerates `abi.js` in the source tree.
 - **A publish slot the audio thread clears on create drops what the caller published for the new
@@ -1125,6 +1148,24 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
   first version of that test passed with the thinning disabled. The same review found `tracked` meant "a tracker is attached",
   not "it has published": a silent Motive put the committed listener outside the snapshots.
   Unverified by ear, on a real device, on ARM.
+- **Glide is PER SOURCE and OFF by default (`bwa_source_set_glide`, 2026-12-09).** Placing every
+  source from the Doppler snapshots was built first as the default, and a review threw it out: a
+  set position no longer landed on the next block (53 to 107 ms late for a commit-on-change
+  client), a teleport swept through the head (+15 dB), and one hitch held placement 107 ms
+  late for 12 s. Glide voices have their own placement clock (rt.c `off_p`), a 100 m/s jump
+  rule (3 m at 30 Hz is 90 m/s and still glides). A play is COLD (on its commit, as glide on is)
+  except a retrigger of a HEARD voice (CMD_PLAY's `heard`: playing, first block mixed, gate open,
+  no stop or pause of voice, group or engine; a play earlier in the SAME drain that found it heard
+  counts, `Voice.heard_drain`, because behind a deep pull two frames' plays share a drain and the
+  second used to start cold, -253 cents a block): a pooled Doppler source that joined its history
+  swept 50 to 250 cents, and a moving source starting from silence pays a one-delay hold (31 mm
+  at 2 m/s) instead. The listener is live for every voice: a
+  listener read at the placement time was built and cut the same day (the listener history
+  has no jump rule, so a listener teleport read +13 to +18 dB), and a rider now trails by
+  34 mm rms (56 worst) at 3 m/s. `test_flyby_mod --hash` beside the HEAD DLL matches on 216 glide-off scenes (a 28-seed multi-voice A/B in review matched too). A
+  modulation metric passes a FROZEN source: pair it with a motion floor. The binding spellings:
+  `SourceBase.glide` / `Glide` (Unity), `BwaSource.glide` (Godot), `bGlide` / `SetGlide`
+  (Unreal, NOT COMPILED), `setGlide` (web, both layers); Python and MATLAB have `glide` too.
 - **The client's frame time is public, `bwa_commit_stamped(e, frame_time_seconds)`, and NO
   BINDING PASSES ONE BY DEFAULT (2026-12-08).** The four engine bindings first stamped every
   frame with a host clock, and the owner turned that into an opt-in the same day, on the
@@ -1310,8 +1351,8 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
   wired per-file in CMake, where source properties are directory-scoped so one entry covers every
   target compiling that file. The list is `rt.c`, `stream.c`, `assets.c`, `fdn.c`, `natnet.c`,
   `engine.c`, `null_sink.c`, `profile_self.c`, `steam_scene.c`, `steam_path.c`, `steam_reflect.c`,
-  plus `test/os_test.c`, `test/natnet_test.c`, `test/audio_sink_test.c` and
-  `test/rt_feature_test.c`. Miss one and the error is a confusing `<stdatomic.h> is not yet
+  plus `test/os_test.c`, `test/natnet_test.c`, `test/audio_sink_test.c`,
+  `test/rt_feature_test.c` and `test/flyby_mod_test.c`. Miss one and the error is a confusing `<stdatomic.h> is not yet
   supported`, pointing at the header rather than at the missing flag. The list is deliberately
   MSVC-only, so a platform sink MSVC never compiles stays off it however many atomics it carries:
   `jack_sink.c`, `alsa_sink.c`, `aaudio_sink.c`, `coreaudio_sink.c` and `worklet_sink.c` all use

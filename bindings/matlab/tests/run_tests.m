@@ -31,7 +31,8 @@ end
 % accident and a lock test never. The real leak detector is the check after the loop, which
 % catches exactly what this ordering gives up.
 names = { 'test_lock', 'test_constants', 'test_lifecycle', 'test_handles', 'test_gateway', ...
-          'test_assets', 'test_render', 'test_scheduling', 'test_clock_bridge', 'test_commit' };
+          'test_assets', 'test_render', 'test_scheduling', 'test_clock_bridge', 'test_commit', ...
+          'test_glide' };
 if nargin > 0
     names = varargin;
 end

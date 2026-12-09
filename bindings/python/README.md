@@ -211,12 +211,27 @@ always `bwa_commit`. Only position and pose are gated, so gain, spread, orientat
 land on the next audio block by themselves and get no commit. And commit is what fills the event
 rings, so `poll_ended()` and `poll_looped()` read a frame-old picture without one ahead of them.
 
+### Glide, for a source you move every frame
+
+A position you set lands on the next audio block after its commit, and the source stands there
+until the next commit. For a source you animate, set `source.glide = True`. The engine then
+places it between your commits, about one commit interval late. Glide is off by default, and
+`PushSource` has it too.
+
+- Positions have to change on every commit, or the source stops and starts.
+- A commit that moves the source faster than 100 m/s lands at once.
+- To jump on purpose, set `glide` to `False` and back to `True` around the move, in one frame.
+
+The delay table and the rest of the rules are in
+[docs/api.md](../../docs/api.md#glide-place-a-moving-source-between-commits).
+
 ### A frame time, when a source has Doppler
 
 `Engine.commit(time)` and `Engine.frame(time)` take an optional time in seconds: your own time
 for the frame you are committing. The commit is then `bwa_commit_stamped`. It still lands at
 once. The time schedules nothing. It tells a Doppler source when the positions were sampled, so
-the pitch follows your motion and not the moment your loop reached the commit.
+the pitch follows your motion and not the moment your loop reached the commit. A glide source
+reads the same time for its path.
 
 ```python
 while running:

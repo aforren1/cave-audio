@@ -136,6 +136,22 @@ your message. The commit still lands at once.
 Only sources whose position changed are written, so a static scene costs nothing, and the sequence
 number means a burst of frames collapses to its newest state rather than replaying stale ones.
 
+### Glide, for a source you move every frame
+
+A position you stage lands on the next audio block after its `pushFrame()`, and the source stands
+there until the next frame that moves it. For a source you animate, call
+`await source.setGlide(true)`. The engine then places it between your frames, about one frame
+late. Glide is off by default, and a push source has the call too. `Source` in `engine.js` has
+the same `setGlide`, and the raw call is `source_set_glide`.
+
+- Positions have to change on every frame, or the source stops and starts.
+- A frame that moves the source faster than 100 m/s lands at once.
+- To jump on purpose, call `setGlide(false)` and `setGlide(true)` around the move, in one frame.
+
+It is an ordinary call message. The frame slab does not carry it. The playground and the XR page
+turn it on for their source. The delay table and the rest of the rules are in
+[docs/api.md](../../docs/api.md#glide-place-a-moving-source-between-commits).
+
 ## The whole public surface
 
 ```js
@@ -204,6 +220,7 @@ The ACTIVE count is `engine.info.channelCount`: the layout's speaker count, anyw
 | `setPosition(x,y,z)` | sync | staged for `pushFrame()` |
 | `play(sound, loop)`, `stop()` | promise | |
 | `setGain`, `setSpread`, `setSize`, `setPaused` | promise | |
+| `setGlide(on)` | promise | off by default. See "Glide, for a source you move every frame" |
 | `isPlaying()` | promise | |
 | `destroy()` | promise | |
 | `push(Float32Array)` | promise | push sources. Mono frames. Resolves to the count accepted |
@@ -663,6 +680,8 @@ the frame slab against real samples. `client_frame.test.mjs` drives the page-sid
 puts on the slab once `frameTime` is on, that a source moved once
 in a frame the control side skipped still arrives, and that a half from another build is refused
 at `init`.
+`glide.test.mjs` renders through the same client on the manual sink and counts the blocks a 1 m
+step takes to land: one with glide off, several after `setGlide(true)`, from either layer.
 `constants.test.mjs` needs no module: it pins `MAX_CHANNELS` and `DEFAULT_GRID` in the generated
 table, so a header edit the generator cannot parse fails a test instead of handing a page
 `undefined`.

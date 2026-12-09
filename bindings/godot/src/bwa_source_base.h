@@ -122,6 +122,14 @@ public:
 	/* ref_dist <= 0 clears the override and returns the source to the layout's curve. */
 	void set_attenuation_override(float ref_dist, float rolloff, float min_gain);
 
+	/* --- motion --- */
+	/* Off (the default), a position lands on the block after its commit and the source stands
+	 * still until the next one. On, the engine places the source along its commits, about one
+	 * frame late: for a node that moves every frame. A commit that moves it faster than
+	 * 100 m/s still lands at once; to jump on purpose, set it false and true around the move. */
+	void set_glide(bool on);
+	bool get_glide() const { return glide; }
+
 	/* --- occlusion / directivity (ray-traced paths need the Steam Audio build) --- */
 	void set_occlusion(bool on);
 	bool get_occlusion() const { return occlusion; }
@@ -229,6 +237,8 @@ private:
 	bool air_absorption = false;
 	bool loudness_comp = false;
 	bool proximity = false;
+
+	bool glide = false;
 
 	bool occlusion = false;
 	bool orientation_follows_node = false;

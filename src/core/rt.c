@@ -103,9 +103,29 @@ typedef char bwa_bed_sh_matches_ambi_ch[(BWA_BED_SH == BWA_AMBI_CH) ? 1 : -1];
  *   quantized to the block there; rt_commit_stamped with his own frame time is the way out.
  *   THE COST is the playout delay: the pitch of a pass trails the motion by about one commit
  *   interval plus the worst recent lateness (24 ms for a 60 Hz client on 256-frame blocks), never
- *   more than BWA_DOP_CAP_S. Gains and panning do not wait; only the Doppler target does. Nor do
- *   the image-source delays (they read the active position), so with both on the direct
- *   sound trails its own reflections by radial speed x delay / c: 0.55 ms at 7.8 m/s and 24 ms. */
+ *   more than BWA_DOP_CAP_S.
+ *   A GLIDE SOURCE IS PLACED FROM THE SAME SNAPSHOTS (bwa_source_set_glide, off by default;
+ *   Voice.pos_play, voice_play_pos). A step source renders at its committed position, so every
+ *   gain target moves once per COMMIT: ramped over one block and then held, a staircase at the
+ *   client's frame rate that puts sidebands on anything tonal (a 1 kHz fly-by at 60 Hz frames:
+ *   -29 dBc at +/-60 Hz, where a commit on every block is -80). That is the contract for a
+ *   source that is MOVED: the commit lands on the next block. A glide source says its commits
+ *   are samples of a motion, and each block solves it at the snapshots' position for the
+ *   block's last sample, so the panner, the distance effects, the spread floors, CAP, the
+ *   direct-binaural direction and the image sources all move every block. Its position
+ *   therefore trails its commits by the placement delay. THE LISTENER IS NEVER DELAYED: every
+ *   voice, glide or not, is solved against the live listener (c->lis). So a glide source that
+ *   rides with a moving listener trails it by listener speed x delay, and that is the reason
+ *   to leave glide off for such a source. (A listener read at the placement time was built
+ *   and cut, 2026-12-09: the listener's history has no jump rule, so a listener teleport swept
+ *   it past every glide source, and a second rule for one client shape was not worth it.)
+ *   The placement has its OWN clock (DopClock.tp, dopc_block) on the same knots: a slow frame
+ *   that the pitch must remember for seconds, the placement forgets with the next commit.
+ *   A commit that moves a glide source faster than BWA_GLIDE_JUMP_MPS is a move, not motion: it
+ *   lands at once (CMD_COMMIT fills the voice's history). */
+#define BWA_GLIDE_JUMP_MPS 100.0       /* a glide source committed faster than this was MOVED, not in motion: it lands at once */
+#define BWA_GLIDE_SLEW      0.25       /* the most the placement clock's rate leaves 1 while its delay re-aims */
+#define BWA_GLIDE_SLEW_TC_S 0.1        /* time constant of that re-aim, inside the bound */
 #define BWA_DOP_KNOTS       16u        /* snapshots kept (a power of two): BWA_DOP_CAP_S of a 100 Hz client */
 #define BWA_DOP_WIN          8u        /* the delay looks back over this many buckets ... */
 #define BWA_DOP_WIN_S        0.5       /* ... of this many seconds each */
@@ -201,6 +221,15 @@ typedef struct {
     uint8_t  queue_loop[BWA_QUEUE];         /* per-entry loop flag (a looping entry is the terminal item) */
     uint32_t queue_head, queue_len;         /* ring indices into queue[] */
     float    pos_pending[3], pos_active[3];
+    /* Where THIS BLOCK renders the source (voice_play_pos, once per mixed block). A step voice
+     * (glide off, the default): pos_active, so a commit lands on the next block. A GLIDE voice
+     * (bwa_source_set_glide): its commit snapshots interpolated at the block's last sample on the
+     * placement clock, because its committed positions are samples of a motion. Everything on this
+     * thread that derives from the source's position reads this, never pos_active.
+     * dop_p1: the position the Doppler target last ended a block on, kept only for tests
+     * (rt_source_render_pos). */
+    float    pos_play[3], dop_p1[3];
+    bool     glide;
     float    dir_active[3];                 /* direct mode 2: room-frame unit dir listener->source,
                                              * solved with the gains (dirty-gated); feeds the per-voice
                                              * HRTF consumer via the RtDirectVoice view */
@@ -219,7 +248,11 @@ typedef struct {
      * OUTPUT samples from the start sample (so pitch does not stretch it); >= RtCore.onset_len means
      * done (or skipped). */
     uint8_t  no_onset, onset_first;
-    uint8_t  stop_late;                     /* the stop closing this play's FIRST block came from a stop_at
+    uint32_t heard_drain;                   /* the drain (RtCore.drain_seq) in which a CMD_PLAY last found
+                                             * this voice heard; 0 = none. A later play in that same drain
+                                             * re-sets onset_first and pause_g without anything having gone
+                                             * quiet, so it reads this instead of those two. */
+    uint8_t  stop_late;                    /* the stop closing this play's FIRST block came from a stop_at
                                              * strictly after its first sample (rt_render): a short play,
                                              * not a cancel, so mix_voice lets that block sound */
     uint32_t onset_k;
@@ -253,11 +286,13 @@ typedef struct {
     float    air_a_cur, air_y1;
     float    dop_delay, dop_dtgt;            /* read delay + its smoothed target (2-pole, per-sample) */
     uint32_t dop_w;
-    /* Doppler snapshots (DopClock): this voice's committed position at each of the clock's knots,
-     * same indices. Kept for every active voice, Doppler on or not, so an enable in mid-flight
-     * starts on the motion. dop_cold: the next commit fills the whole history with one position
-     * (set by every play: a pooled source is moved and played in one frame, and that move is not
-     * a motion to render). */
+    /* Commit snapshots (DopClock): this voice's committed position at each of the clock's knots,
+     * same indices. Kept for every active voice, Doppler or glide on or not, so an enable in
+     * mid-flight has the motion to start on. dop_cold: the history is not this source's yet, and
+     * the next commit fills all of it with one position. Set when glide turns on.
+     * Every play sets it too (a pooled source is moved and played in one frame, and that move is
+     * not a motion to render), except a retrigger of a glide voice that is heard: that one
+     * continues ON its motion (CMD_PLAY). */
     float    dop_hist[BWA_DOP_KNOTS][3];
     bool     dop_cold;
     /* spectral widening (spread mode 2, audio-thread-only): per-band pan gains replace the single-
@@ -445,6 +480,7 @@ typedef struct {
     uint32_t head, n;
     uint64_t frames, base_ns;
     double   s_prev, a_prev, tau, off, ulo, uhi, iv, a_ref, ulo_ref, early_ref, iv_ref;
+    double   tp, off_p;               /* the PLACEMENT clock (dopc_block): its time and the delay it aims at */
     double   w_iv[BWA_DOP_WIN], w_ulo[BWA_DOP_WIN], w_uhi[BWA_DOP_WIN], w_t0;
     uint32_t w_cur, starves, restarts;
     uint8_t  clock;                   /* RT_CLOCK_* of the knots: stamps of two clocks never compare */
@@ -453,6 +489,8 @@ typedef struct {
     bool     tracked;                 /* the listener is the tracker's: set by its first good pose */
     uint32_t j0, j1;
     float    f0, f1;
+    uint32_t jp;                      /* where GLIDE voices are placed this block (voice_play_pos): ... */
+    float    fp;                      /* ... the block's last sample at tp */
     float    lis0[3], lis1[3], lis_prev[3];
 } DopClock;
 
@@ -638,6 +676,8 @@ struct RtCore {
     int      all_paused_blk;
     float    group_gain[BWA_GROUPS];      /* mix-group gain multipliers (default 1; CMD_GROUP_GAIN) */
     uint8_t  group_paused[BWA_GROUPS];    /* mix-group pause gates (CMD_GROUP_PAUSED) */
+    uint32_t drain_seq;                   /* audio thread: counts drain_commands calls, so CMD_PLAY can
+                                           * tell "a play earlier in THIS drain found it heard" */
     _Atomic uint32_t active_pub;         /* last block's active voice count (rt_active_voices readback) */
 
     /* output protection limiter (final stage, after align + test signal — everything passes through).
@@ -847,6 +887,8 @@ struct RtCore {
     _Atomic int dop_stair;       /* PROBES ONLY (rt_set_doppler_snapshots): 1 = the old staircase target */
     _Atomic uint64_t dop_lag_pub;/* readback for tests: the playout delay, frames (double bits) */
     _Atomic uint32_t dop_starves;/* readback for tests: times the playout ran out of snapshots */
+    uint32_t solves;             /* gain solves so far (audio-thread-only) ... */
+    _Atomic uint32_t solves_pub; /* ... and its readback for tests (rt_gain_solves): a source at rest must not add one */
     _Atomic uint32_t dop_restarts;/* readback for tests: times a client clock's stamps restarted the playout */
 
     /* direct-binaural render (BWA_PROFILE_BINAURAL): point voices SH-encode at their TRUE
@@ -1441,6 +1483,7 @@ static void dopc_commit(RtCore* c, uint64_t stamp_ns, uint8_t clock) {
         k->w_iv[k->w_cur] = 0.0; k->w_ulo[k->w_cur] = DBL_MAX; k->w_uhi[k->w_cur] = -DBL_MAX;
     }
     if (a >= k->w_t0 + wlen) k->w_t0 = a;              /* a silence longer than the window emptied it */
+    double dl = 0.0;                                   /* this commit's interval, when it is a cadence */
     if (k->have_prev) {
         if (s < k->s_prev) s = k->s_prev;             /* a clock that stepped back (a worklet's can) */
         /* An interval past the cap is a GAP (a stall, a paused client), not a cadence: no delay
@@ -1449,6 +1492,7 @@ static void dopc_commit(RtCore* c, uint64_t stamp_ns, uint8_t clock) {
         double d = s - k->s_prev;
         if (a - k->a_prev < d) d = a - k->a_prev;     /* the smaller of the two intervals (THE INTERVAL, above) */
         if (d <= cap && d > k->w_iv[k->w_cur]) k->w_iv[k->w_cur] = d;
+        if (d <= cap) dl = d;
     }
     const double u = a - s;
     if (gap) {                                         /* unless the window holds nothing else to stand on */
@@ -1469,6 +1513,23 @@ static void dopc_commit(RtCore* c, uint64_t stamp_ns, uint8_t clock) {
     k->off = uhi + iv + BWA_DOP_SAFETY_S * sr;
     if (k->off > ulo + cap) k->off = ulo + cap;
     k->ulo = ulo; k->uhi = uhi; k->iv = iv;
+    /* THE PLACEMENT'S DELAY (glide voices). The delay above remembers one slow frame for the life
+     * of the window, which is right for pitch (the next hitch plays through) and wrong for
+     * placement: one 100 ms hitch left a glide source 107 ms behind its commits for 12 s. Where
+     * a source IS tolerates a stall and a quick catch-up, so its delay is the same sum over the
+     * buckets' SECOND largest records: one bucket's worst is an accident and is left out, two
+     * buckets' is the client's habit and is covered. It is never under this commit's own interval
+     * and lateness, so a client that slows down is believed at once. */
+    double iv2 = 0.0, uh2 = -DBL_MAX;
+    for (uint32_t i = 0, i1 = BWA_DOP_WIN, u1 = BWA_DOP_WIN; i < BWA_DOP_WIN; ++i) {
+        if (i1 == BWA_DOP_WIN && k->w_iv[i] == iv)   i1 = i; else if (k->w_iv[i]  > iv2) iv2 = k->w_iv[i];
+        if (u1 == BWA_DOP_WIN && k->w_uhi[i] == uhi) u1 = i; else if (k->w_uhi[i] > uh2) uh2 = k->w_uhi[i];
+    }
+    k->off_p = k->off;
+    if (iv2 > 0.0 && uh2 > -DBL_MAX) {
+        const double op = (u > uh2 ? u : uh2) + (dl > iv2 ? dl : iv2) + BWA_DOP_SAFETY_S * sr;
+        if (op < k->off_p) k->off_p = op;
+    }
 
     const uint32_t M = BWA_DOP_KNOTS - 1u;
     if (!k->n) { k->head = 0; k->n = 1; k->ks[0] = s; return; }   /* knots past n are never read */
@@ -1522,10 +1583,20 @@ static void dopc_block(RtCore* c, uint32_t n, bool tracked) {
     const double sr = (double)c->sample_rate;
     const double a  = (double)k->frames;
     k->frames += n;
-    k->j0 = k->j1 = k->head; k->f0 = k->f1 = 0.f;
+    k->j0 = k->j1 = k->jp = k->head; k->f0 = k->f1 = k->fp = 0.f;
     if (k->n) {
         const double newest = k->ks[k->head];
         const double want = a - k->off;
+        /* The placement clock: the same walk at its own delay, re-aimed fast. A change of ITS rate
+         * is a change of the source's speed for a moment, not of anyone's pitch. */
+        double p0 = k->tp;
+        if (!k->have_tau || p0 < a - (k->ulo + BWA_DOP_CAP_S * sr)) p0 = a - k->off_p;   /* a start, or a gap */
+        double adjp = (a - k->off_p - p0) * ((double)n / (BWA_GLIDE_SLEW_TC_S * sr));
+        if (adjp > BWA_GLIDE_SLEW * (double)n) adjp = BWA_GLIDE_SLEW * (double)n;
+        else if (adjp < -BWA_GLIDE_SLEW * (double)n) adjp = -BWA_GLIDE_SLEW * (double)n;
+        k->tp = p0 + (double)n + adjp;
+        if (k->tp > newest) k->tp = newest;
+        dopc_locate(k, k->tp, &k->jp, &k->fp);
         double t0 = k->have_tau ? k->tau : want;
         k->have_tau = true;
         if (t0 < a - (k->ulo + BWA_DOP_CAP_S * sr)) t0 = want;     /* a gap: jump to where the window asks */
@@ -1557,6 +1628,31 @@ static void dopc_block(RtCore* c, uint32_t n, bool tracked) {
         }
     }
     memcpy(k->lis_prev, c->lis.p_active, sizeof k->lis_prev);
+}
+
+/* A voice's position track (dop_hist) at one point of the placement clock: knot j, fraction f
+ * toward knot j + 1. ON a knot, or where the two knots agree, the knot is copied:
+ * a + (b - a) * 0 and a + (a - a) * f both turn -0 into +0, and a glide source at rest must
+ * read the bits it was committed with (Unreal's room seam hands over -0 for every Y = 0). That
+ * equality is what lets a glide voice at rest cost what a step voice does. */
+static inline void knots_at(const float (*h)[3], uint32_t j, float f, float out[3]) {
+    const float* a = h[j];
+    const float* b = h[(j + 1u) & (BWA_DOP_KNOTS - 1u)];
+    for (int q = 0; q < 3; ++q) out[q] = (f > 0.f && b[q] != a[q]) ? a[q] + (b[q] - a[q]) * f : a[q];
+}
+
+/* THE RENDER POSITION of a voice for this block (Voice.pos_play).
+ * A step voice is where its last commit put it. A glide voice (`gl`: glide on, and a history that
+ * is its own) is its snapshots at the block's LAST sample on the placement clock, because the
+ * gains ramp across the block and land on their target there, which makes the gain trajectory
+ * piecewise linear through one solve per block.
+ * A voice is dirtied only when the position MOVED: a source at rest costs one compare a block,
+ * glide or not. */
+static inline void voice_play_pos(RtCore* c, Voice* v, bool gl) {
+    float p[3];
+    if (gl) knots_at(v->dop_hist, c->dopc.jp, c->dopc.fp, p);
+    else memcpy(p, v->pos_active, sizeof p);
+    if (memcmp(p, v->pos_play, sizeof p)) { memcpy(v->pos_play, p, sizeof p); v->dirty = true; }
 }
 
 /* (re)start a voice's Doppler delay line clean: clear its ring slice + snap the delay next block, so a
@@ -1603,6 +1699,17 @@ static void dop_set(RtCore* c, Voice* v, uint16_t idx, bool on) {
     if (on && !v->dop_on) dop_line_reset(c, v, idx);   /* fresh enable */
     v->dop_on = on;
 }
+/* Glide ON starts where the source is committed: cold, so it renders at pos_active until the next
+ * commit fills the history with that commit's position, and the motion is read from there on.
+ * Reading the history it already has would pull the source BACK by speed x delay. OFF lands the
+ * committed position on the next block. A set that changes nothing does nothing, so a desc
+ * applied every frame does not restart the motion every frame; off then on in one frame is
+ * therefore how a caller jumps a glide source on purpose. */
+static void glide_set(Voice* v, bool on) {
+    if (on == v->glide) return;
+    v->glide = on;
+    if (on) v->dop_cold = true;
+}
 static void path_set(Voice* v, bool on) {
     v->path_on = on;
     if (!on) {                                          /* clean restart: zero the ramp + flatten the EQ */
@@ -1614,6 +1721,7 @@ static void path_set(Voice* v, bool on) {
 }
 
 static void drain_commands(RtCore* c) {
+    if (++c->drain_seq == 0u) c->drain_seq = 1u;          /* 0 is Voice.heard_drain's "none" */
     CmdRing* r = &c->cmds;
     uint32_t rd = atomic_load_explicit(&r->read,  memory_order_relaxed);
     uint32_t w  = atomic_load_explicit(&r->write, memory_order_acquire);
@@ -1718,6 +1826,21 @@ static void drain_commands(RtCore* c) {
         case CMD_PLAY: { Voice* v = voice_for(c, cmd->handle);
             const SoundData* s = sound_for(c, cmd->u.play.sound);
             if (v && s) {
+                /* Is the old instance HEARD as this play lands: it was heard as this drain began (its
+                 * first block mixed, so not a play_at still waiting, and its gate open at the end of
+                 * the last block, so not an un-pause in this frame, nor the block after a seek's or a
+                 * stop's ramp-out) and nothing since has closed it (a stop or a steal, a pause of its
+                 * own or its group's, sent ahead of the play in this drain). A seek sent in this drain
+                 * is not a close: its ramp-out has not run. The engine pause is read LIVE, because
+                 * rt_set_all_paused is outside the ring: pause, play and un-pause between two drains
+                 * read as heard, where the same with a group pause is not. An earlier play in THIS
+                 * drain that found it heard stands in for the first-block and gate tests, which that
+                 * play has just reset. Read before the fields below overwrite them. Only a heard
+                 * glide voice joins its motion (see dop_cold below). */
+                const bool open = v->playing && !v->stopping && !v->paused && !c->group_paused[v->group] &&
+                                  !atomic_load_explicit(&c->all_paused, memory_order_relaxed);
+                const bool heard = open && ((!v->onset_first && v->pause_g > 0.f) || v->heard_drain == c->drain_seq);
+                if (heard) v->heard_drain = c->drain_seq;
                 if (s->stream)                       /* one voice per stream: the ring is SPSC. Detach any OTHER */
                     for (uint32_t j = 0; j < c->voice_cap; ++j)   /* voice on this stream so two consumers can't corrupt it */
                         if (&c->voices[j] != v && c->voices[j].sound == s) { c->voices[j].playing = false; c->voices[j].sound = NULL; }
@@ -1788,9 +1911,16 @@ static void drain_commands(RtCore* c) {
                            * playing a mid-steal handle could always reach this; rt_sound_publish
                            * made the engine able to do it to itself, at a decode's timing. */
                           if (v->stopping != 2) v->stopping = 0;
-                          v->dop_cold = true;                   /* this play starts where its commit puts the source
-                                                                 * (a block boundary between the play and its commit
-                                                                 * starts it on the old position, as it always did) */
+                          /* A play starts where its commit puts the source (a block boundary between
+                           * the play and its commit starts it on the old position, as it always did):
+                           * cold, as glide turning on is. A pooled source is moved and played in one
+                           * frame, and the history's path from the old spot is not a motion to render
+                           * (a glide voice swept the Doppler pitch 50 to 250 cents across it). The one
+                           * exception is a retrigger of a HEARD glide voice: it is on a motion its
+                           * listener already hears, and cold would jump it AHEAD by speed x delay, hold
+                           * there for the delay and then rejoin. A silent glide source that has been
+                           * moving pays exactly that hold at its first play. */
+                          if (!v->glide || !heard) v->dop_cold = true;
                           if (v->dop_on) dop_line_reset(c, v, BWA_H_IDX(cmd->handle)); } } break;
         case CMD_STOP: { Voice* v = voice_for(c, cmd->handle);
             /* Fade the gate to 0 over one block, then finalize (playing=false) in pause_gate — a
@@ -1862,6 +1992,8 @@ static void drain_commands(RtCore* c) {
             if (v) v->refl_dist = cmd->u.rdist.on != 0; } break;
         case CMD_SET_DOPPLER: { Voice* v = voice_for(c, cmd->handle);
             if (v) dop_set(c, v, BWA_H_IDX(cmd->handle), cmd->u.dop.on != 0); } break;
+        case CMD_SET_GLIDE: { Voice* v = voice_for(c, cmd->handle);
+            if (v) glide_set(v, cmd->u.dop.on != 0); } break;
         case CMD_SET_AIR: { Voice* v = voice_for(c, cmd->handle);
             if (v) v->air_on = cmd->u.air.on != 0; } break;
         case CMD_SET_LDC: { Voice* v = voice_for(c, cmd->handle);
@@ -1903,6 +2035,7 @@ static void drain_commands(RtCore* c) {
                 dop_set (c, v, idx, (f & BWA_CFG_DOPPLER) != 0);
                 ism_set (c, v, idx, (f & BWA_CFG_ISM)     != 0);
                 path_set(v,         (f & BWA_CFG_PATH)    != 0);
+                glide_set(v, cmd->u.cfg.glide != 0);
                 v->dirty = true;                         /* gain/group/spread/size/atten all re-solve */
             } } break;
         case CMD_SET_ATTEN: { Voice* v = voice_for(c, cmd->handle);
@@ -1962,7 +2095,23 @@ static void drain_commands(RtCore* c) {
                     v->dirty = true;
                 }
                 if (lis_moved) v->dirty = true;                /* gains are listener-relative */
-                if (v->dop_cold) {
+                /* A GLIDE voice that moved faster than BWA_GLIDE_JUMP_MPS from the snapshot before
+                 * this one did not move: it was put somewhere else, and the path between is not
+                 * one to render (through the head, on the way across the room). The history is
+                 * filled as for a first play, so it lands on the next block. Judged against the
+                 * previous KNOT, not the previous commit: commits inside one snapshot share its
+                 * time (dopc_commit), and the speed is over the time the playout will cross. On a
+                 * timeline's first knot the previous one is stale, and filling or not changes
+                 * nothing: a one-knot timeline places every voice on that knot. */
+                bool fill = v->dop_cold;
+                if (!fill && v->glide) {
+                    const float* o = v->dop_hist[(dk - 1u) & (BWA_DOP_KNOTS - 1u)];
+                    const float jx = v->pos_active[0] - o[0], jy = v->pos_active[1] - o[1], jz = v->pos_active[2] - o[2];
+                    const double lim = BWA_GLIDE_JUMP_MPS * (c->dopc.ks[dk] - c->dopc.ks[(dk - 1u) & (BWA_DOP_KNOTS - 1u)])
+                                     / (double)c->sample_rate;
+                    fill = (double)(jx * jx + jy * jy + jz * jz) > lim * lim;
+                }
+                if (fill) {
                     for (uint32_t q = 0; q < BWA_DOP_KNOTS; ++q) memcpy(v->dop_hist[q], v->pos_active, sizeof v->dop_hist[q]);
                     v->dop_cold = false;
                 } else memcpy(v->dop_hist[dk], v->pos_active, sizeof v->dop_hist[dk]);
@@ -2095,7 +2244,7 @@ static float ext_scale(float eu, float ew, float cp, float sp) {
  * source direction (from the listener), then renormalize constant-power. spread 0 = the point gains;
  * 1 = a wide lobe. Panner-agnostic; runs only in the per-block gain solve (not the sample loop). */
 static void spread_gains(RtCore* c, const Voice* v, float spread, float* g) {
-    float d[3] = { v->pos_active[0]-c->lis.p_active[0], v->pos_active[1]-c->lis.p_active[1], v->pos_active[2]-c->lis.p_active[2] };
+    float d[3] = { v->pos_play[0]-c->lis.p_active[0], v->pos_play[1]-c->lis.p_active[1], v->pos_play[2]-c->lis.p_active[2] };
     float dl = sqrtf(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
     if (dl < 1e-6f) return;                              /* source on the listener: no direction to spread around */
     d[0]/=dl; d[1]/=dl; d[2]/=dl;
@@ -2191,7 +2340,7 @@ static void spread_frame(Voice* v, const float d[3], float u[3], float w[3]) {
  * re-levels). At spread->0 the ring collapses onto the source direction and the result IS the point
  * solve, so the two spread modes meet continuously. 12 extra panner solves, per-block + dirty-gated. */
 static void mdap_gains(RtCore* c, int p, Voice* v, float spread, float user_gain, float* g) {
-    float d[3] = { v->pos_active[0]-c->lis.p_active[0], v->pos_active[1]-c->lis.p_active[1], v->pos_active[2]-c->lis.p_active[2] };
+    float d[3] = { v->pos_play[0]-c->lis.p_active[0], v->pos_play[1]-c->lis.p_active[1], v->pos_play[2]-c->lis.p_active[2] };
     float dl = sqrtf(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
     if (dl < 1e-6f) return;                              /* source on the listener: no direction to spread around */
     d[0]/=dl; d[1]/=dl; d[2]/=dl;
@@ -2249,7 +2398,7 @@ static void mdap_gains(RtCore* c, int p, Voice* v, float spread, float user_gain
  * dual-band on, the sub-crossover bands (0..1, < 700 Hz) take the amplitude norm instead — the two
  * A/Bs compose (folded in at the solve, so a dual toggle lands on the next re-solve). */
 static void fs_solve(RtCore* c, Voice* v, int p, float spread, float ug) {
-    float d[3] = { v->pos_active[0]-c->lis.p_active[0], v->pos_active[1]-c->lis.p_active[1], v->pos_active[2]-c->lis.p_active[2] };
+    float d[3] = { v->pos_play[0]-c->lis.p_active[0], v->pos_play[1]-c->lis.p_active[1], v->pos_play[2]-c->lis.p_active[2] };
     float dl = sqrtf(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
     if (dl < 1e-6f) return;                              /* source on the listener: keep the last solve */
     d[0]/=dl; d[1]/=dl; d[2]/=dl;
@@ -2348,8 +2497,8 @@ static float solve_spread(RtCore* c, Voice* v) {
      * no holes, and its gain vector is an SH encode the array geometry never touches. */
     const float holeS = c->direct_on ? 0.f : c->hole_spread_blk;
     if (v->size_m > 0.f || nearR > 0.f || holeS > 0.f) {
-        float dx = v->pos_active[0]-c->lis.p_active[0], dy = v->pos_active[1]-c->lis.p_active[1],
-              dz = v->pos_active[2]-c->lis.p_active[2];
+        float dx = v->pos_play[0]-c->lis.p_active[0], dy = v->pos_play[1]-c->lis.p_active[1],
+              dz = v->pos_play[2]-c->lis.p_active[2];
         float dist = sqrtf(dx*dx + dy*dy + dz*dz);
         float s_floor = 0.f;
         if (v->size_m > 0.f) {
@@ -2364,7 +2513,7 @@ static float solve_spread(RtCore* c, Voice* v) {
         }
         if (holeS > 0.f) {
             float u[3];
-            unit_dir(c->lis.p_active, v->pos_active, u);        /* degenerate (at the listener) -> (0,0,1) */
+            unit_dir(c->lis.p_active, v->pos_play, u);          /* degenerate (at the listener) -> (0,0,1) */
             hole_block(&c->hole, &c->layout, c->lis.p_active, c->layout_gen);   /* cached; early-outs */
             float s_hole = holeS * hole_floor(&c->hole, u);
             if (s_hole > 1.f) s_hole = 1.f;
@@ -2470,9 +2619,12 @@ static void direct_channel_gains(RtCore* c, Voice* v, float ug) {
     memcpy(v->gtarget_lo, v->gtarget, sizeof v->gtarget_lo);   /* dual-band reduces to a no-op */
 }
 
-/* DBAP gain solve (M4): listener-relative, dirty-gated. CMD_COMMIT re-dirties a voice on a
- * position change and dirties all voices on a listener move (gains are listener-relative). A bed
- * voice (multi-channel asset) has no DBAP position — its master gain rides gtarget[0]. */
+/* DBAP gain solve (M4): listener-relative, dirty-gated. The source is where this block renders
+ * it (pos_play: voice_play_pos dirties a voice whose render position moved, which is every commit
+ * for a step voice in motion and every block for a glide voice), the listener is c->lis.p_active
+ * (the active pose, live for every voice). CMD_COMMIT and the tracker dirty all voices on a
+ * listener move: gains are listener-relative. A bed voice (multi-channel asset) has no DBAP
+ * position: its master gain rides gtarget[0]. */
 static void compute_gains(RtCore* c, Voice* v) {
     const float ug = v->gain_user * c->group_gain[v->group];   /* mix-group gain folds into the solve */
     if (v->sound && v->sound->channels > 1) { v->gtarget[0] = ug; return; }   /* beds: no route to apply */
@@ -2488,16 +2640,16 @@ static void compute_gains(RtCore* c, Voice* v) {
              * like any gain), the wide share sqrt(s) takes the tapered field encode. Both paths
              * always exist, so a spread change crossfades through the solve instead of switching
              * render paths. The direction lands beside the gains (same dirty gating). */
-            direct_gains_at(c, v, v->pos_active, ug * sqrtf(s_eff), s_eff, v->gtarget);
+            direct_gains_at(c, v, v->pos_play, ug * sqrtf(s_eff), s_eff, v->gtarget);
             v->gtarget[BWA_AMBI_CH] = ug * sqrtf(1.f - s_eff)
-                                    * direct_atten_dir(c, v, v->pos_active, v->dir_active);
+                                    * direct_atten_dir(c, v, v->pos_play, v->dir_active);
         } else {
-            direct_gains_at(c, v, v->pos_active, ug, s_eff, v->gtarget);
+            direct_gains_at(c, v, v->pos_play, ug, s_eff, v->gtarget);
         }
         return;
     }
     int p = atomic_load_explicit(&c->panner, memory_order_acquire);
-    panner_gains(c, p, v->pos_active, ug, v->gtarget);
+    panner_gains(c, p, v->pos_play, ug, v->gtarget);
 
     /* multi-listener compromise (rt_set_extra_listeners): solve the same point for each extra
      * listener (each with its own SPCAP/VBAP cache) and take the per-speaker ENERGY MEAN — the L2
@@ -2511,7 +2663,7 @@ static void compute_gains(RtCore* c, Voice* v) {
         float gx[BWA_CHANNELS];
         for (uint8_t j = 0; j < nex; ++j) {
             panner_gains_at(c, p, c->lis.ex_active[j], &c->spcap_x[j], &c->vbap_x[j],
-                            v->pos_active, ug, gx);
+                            v->pos_play, ug, gx);
             for (uint32_t k = 0; k < c->channels; ++k) acc[k] += (double)gx[k] * gx[k];
         }
         const double inv = 1.0 / (double)(nex + 1);
@@ -2526,8 +2678,8 @@ static void compute_gains(RtCore* c, Voice* v) {
      * rides the gains, and loudness comp tracks the override's own curve (mix_voice). rolloff 0
      * gives a constant-level source (a direction-only cue that never fades). */
     if (v->att_ref > 0.f) {
-        float dx = v->pos_active[0]-c->lis.p_active[0], dy = v->pos_active[1]-c->lis.p_active[1],
-              dz = v->pos_active[2]-c->lis.p_active[2];
+        float dx = v->pos_play[0]-c->lis.p_active[0], dy = v->pos_play[1]-c->lis.p_active[1],
+              dz = v->pos_play[2]-c->lis.p_active[2];
         float ds = sqrtf(dx*dx + dy*dy + dz*dz);
         float a_lay = atten_curve(ds, c->layout.atten_ref_m, c->layout.atten_rolloff, c->layout.atten_min_lin);
         float a_ovr = atten_curve(ds, v->att_ref, v->att_rolloff, v->att_min);
@@ -2566,7 +2718,7 @@ static void compute_gains(RtCore* c, Voice* v) {
          * one bearing to fix. Facing the source it is a no-op, so this reduces to the panner. */
         cap_block(&c->cap, &c->layout, c->lis.p_active, c->lis.q_active, c->layout_gen);
         float u[3];
-        unit_dir(c->lis.p_active, v->pos_active, u);       /* degenerate (at the listener) -> (0,0,1) */
+        unit_dir(c->lis.p_active, v->pos_play, u);         /* degenerate (at the listener) -> (0,0,1) */
         cap_gains_lo(&c->cap, v->gtarget, u, 1.f - s_eff, v->gtarget_lo);
         return;
     }
@@ -2846,7 +2998,7 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
     const int dir_manual = !mine && !dch && v->dir_w > 0.f;   /* manual dipole: only while no sim publish owns the voice */
     float dist = 0.f, slx = 0.f, sly = 0.f, slz = 0.f;             /* source -> listener */
     if (v->air_on || v->dop_on || v->ldc_on || v->nf_on || dir_manual || (v->refl_send && v->refl_dist)) {
-        slx = c->lis.p_active[0]-v->pos_active[0]; sly = c->lis.p_active[1]-v->pos_active[1]; slz = c->lis.p_active[2]-v->pos_active[2];
+        slx = c->lis.p_active[0]-v->pos_play[0]; sly = c->lis.p_active[1]-v->pos_play[1]; slz = c->lis.p_active[2]-v->pos_play[2];
         dist = sqrtf(slx*slx + sly*sly + slz*slz);
     }
     /* directivity (source-radiation gain): own ramp — it tracks source/listener motion, so a raw
@@ -2944,17 +3096,23 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
          * waveform. */
         float ds0 = 0.f, ds1 = 0.f;
         if (dch) { /* 0 */ }
-        else if (atomic_load_explicit(&c->dop_stair, memory_order_relaxed)) ds0 = ds1 = dist / sos * (float)c->sample_rate;
-        else {
+        else if (atomic_load_explicit(&c->dop_stair, memory_order_relaxed)) {
+            /* the old target is the COMMITTED distance, whatever position the gains render at */
+            const float cx = c->lis.p_active[0]-v->pos_active[0], cy = c->lis.p_active[1]-v->pos_active[1],
+                        cz = c->lis.p_active[2]-v->pos_active[2];
+            ds0 = ds1 = sqrtf(cx*cx + cy*cy + cz*cz) / sos * (float)c->sample_rate;
+        } else {
             const DopClock* k = &c->dopc;
-            const uint32_t M = BWA_DOP_KNOTS - 1u;
             if (v->dop_init && v->dop_cold)                /* played ahead of its commit: no history yet */
                 for (uint32_t q = 0; q < BWA_DOP_KNOTS; ++q) memcpy(v->dop_hist[q], v->pos_active, sizeof v->dop_hist[q]);
+            const uint32_t M = BWA_DOP_KNOTS - 1u;
             const float (*h)[3] = v->dop_hist;
             float d0[3], d1[3];
             for (int q = 0; q < 3; ++q) {
+                const float s1 = h[k->j1][q] + (h[(k->j1 + 1u) & M][q] - h[k->j1][q]) * k->f1;
                 d0[q] = k->lis0[q] - (h[k->j0][q] + (h[(k->j0 + 1u) & M][q] - h[k->j0][q]) * k->f0);
-                d1[q] = k->lis1[q] - (h[k->j1][q] + (h[(k->j1 + 1u) & M][q] - h[k->j1][q]) * k->f1);
+                d1[q] = k->lis1[q] - s1;
+                v->dop_p1[q] = s1;
             }
             /* spelled as `dist` is above: a scene where nothing moves renders the same bits it
              * did when this read the active position */
@@ -3040,7 +3198,7 @@ static void mix_voice(RtCore* c, Voice* v, uint16_t idx, float* bus, uint32_t n,
     float *iring = NULL; uint32_t imask = 0;
     if (ism_on) {
         IsmImage img[ISM_IMAGES];
-        const int nimg = ism_want ? ism_images(&c->ism_room, v->pos_active, img) : 0;   /* 0 = outside the room, or none */
+        const int nimg = ism_want ? ism_images(&c->ism_room, v->pos_play, img) : 0;   /* 0 = outside the room, or none */
         const float scale = atomic_load_explicit(&c->ism_gain, memory_order_relaxed);
         ism_n = ISM_IMAGES;                                      /* every slot ramps: a dropped image fades out */
         ism_k = 1.f / (BWA_ISM_TAU * (float)c->sample_rate);      /* per-sample delay glide */
@@ -4370,12 +4528,18 @@ void rt_render(RtCore* c, float* bus, uint32_t nframes, const bwa_timestamp* ts)
             }
             v->dirty = true;
         }
-        if (v->dirty || v->pan_gen != pan_gen_blk) { compute_gains(c, v); v->dirty = false; v->pan_gen = pan_gen_blk; }
+        /* A glide voice takes its own position from the snapshots; the listener is the live one
+         * for every voice. With no snapshots (rt_set_layout empties them) dopc_block leaves the
+         * placement on the newest knot, which is the committed position. */
+        const bool gl = v->glide && !v->dop_cold;
+        voice_play_pos(c, v, gl);                       /* where this block renders the source; dirties it on a move */
+        if (v->dirty || v->pan_gen != pan_gen_blk) { compute_gains(c, v); v->dirty = false; v->pan_gen = pan_gen_blk; ++c->solves; }
         if (v->sound->channels > 1) mix_bed  (c, v, (uint16_t)i, bus, nframes, off);        /* ambisonic bed */
         else                        mix_voice(c, v, (uint16_t)i,                            /* mono point source */
                                               c->direct_blk ? c->ambi_direct : bus, nframes, off, aux);
     }
     BWA_ZONE_END(zmix);
+    atomic_store_explicit(&c->solves_pub, c->solves, memory_order_relaxed);
     BWA_PLOT("rt voices", rt_active);
     atomic_store_explicit(&c->active_pub, (uint32_t)rt_active, memory_order_relaxed);   /* rt_active_voices */
     /* decorrelation: convolve the decor bus through each channel's sparse velvet filter into the main
@@ -5032,6 +5196,12 @@ void rt_source_set_doppler(RtCore* c, uint32_t h, bool on) {
     cmd_push(&c->cmds, &cmd);
 }
 
+void rt_source_set_glide(RtCore* c, uint32_t h, bool on) {
+    Cmd cmd = { .type = CMD_SET_GLIDE, .handle = h };
+    cmd.u.dop.on = on ? 1u : 0u;
+    cmd_push(&c->cmds, &cmd);
+}
+
 void rt_source_set_air_absorption(RtCore* c, uint32_t h, bool on) {
     Cmd cmd = { .type = CMD_SET_AIR, .handle = h };
     cmd.u.air.on = on ? 1u : 0u;
@@ -5266,6 +5436,7 @@ void rt_source_apply_cfg(RtCore* c, uint32_t h, const RtSrcCfg* cfg) {
                                 (cfg->reverb            ? BWA_CFG_REVERB  : 0u) |
                                 (cfg->reverb_distance   ? BWA_CFG_RDIST   : 0u) |
                                 (cfg->pathing           ? BWA_CFG_PATH    : 0u));
+    cmd.u.cfg.glide = cfg->glide ? 1u : 0u;
     /* The group travels in this command too, so the control-side mirror rt_group_stop reads has to
      * move with it — on a push that LANDED, exactly as rt_source_set_group does. */
     if (cmd_push(&c->cmds, &cmd) && voice_live_ctrl(c, h)) c->group[BWA_H_IDX(h)] = cmd.u.cfg.group;
@@ -6256,6 +6427,16 @@ void rt_set_extra_listeners(RtCore* c, const float* xyz, uint32_t n) {
 
 void rt_set_doppler_snapshots(RtCore* c, int on) {
     if (c) atomic_store_explicit(&c->dop_stair, on ? 0 : 1, memory_order_relaxed);
+}
+bool rt_source_render_pos(RtCore* c, uint32_t h, float pan[3], float dop[3]) {
+    const uint16_t i = BWA_H_IDX(h);
+    if (!c || i >= c->voice_cap || c->voices[i].gen != BWA_H_GEN(h)) return false;
+    if (pan) memcpy(pan, c->voices[i].pos_play, sizeof(float) * 3);
+    if (dop) memcpy(dop, c->voices[i].dop_p1, sizeof(float) * 3);
+    return true;
+}
+uint32_t rt_gain_solves(RtCore* c) {
+    return c ? atomic_load_explicit(&c->solves_pub, memory_order_relaxed) : 0u;
 }
 double rt_doppler_playout_lag(RtCore* c, uint32_t* starves) {
     if (!c) return 0.0;

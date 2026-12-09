@@ -1,0 +1,138 @@
+# phonon: blend across the unmeasured elevation gap instead of clamping to one end ring
+#
+# Steam Audio 4.8.1 (ValveSoftware/steam-audio), not reported upstream as of 2026-12-09.
+# Apply to the third_party/steam-audio-source submodule before building phonon (build-phonon.sh
+# does it on every platform). NEEDS phonon-hrtf-interpolation.patch (see the end).
+#
+# THE BUG
+# HRTFMap (the .hrtf format, including the built-in CIPIC subject 124 set) looks elevation up with
+# lowerAndUpperBound, which CLAMPS. CIPIC's interaural-polar grid stops at -45 and +230.625, leaving
+# an 84-degree wedge under the head with no data. A direction in the wedge gets ONE end ring at
+# weight 1, and which end flips where phonon's interaural elevation wraps (polar_vector.h,
+# fmod(pi + atan2(z, y), 2 pi)), which is straight down, in the listener's frontal plane. A source
+# below ear height therefore steps between the front-below and the back-below HRTF within 2 cm as it
+# crosses from in front of the listener to behind, and is frozen everywhere else in the wedge.
+#
+# THE FIX
+# Elevation is an angle. In interpolatedHRIRWeights, a direction outside [first ring, last ring]
+# blends the last ring and the first ring (+360) by angle around the gap. That covers the branch for
+# |azimuth| beyond the outermost ring too, which mirrors the elevation before the lookup. A direction
+# with data on both sides takes exactly the old path.
+# nearestHRIR (IPL_HRTFINTERPOLATION_NEAREST) keeps the stock clamp on purpose. cave-audio never asks
+# for nearest, and the one caller inside phonon that does, virtual surround, puts its side speakers
+# at exactly +/-90 degrees, the interaural pole, where the elevation is undefined and a wrap would
+# move them off the speaker stock picks.
+#
+# MEASURED (BWA_PROFILE_BINAURAL, manual sink, built-in HRTF, Windows x64, 2026-12-09)
+# Room sweep across the frontal plane under the head (x = -0.5, 0, +0.5; y = 0.1 to 1.4): the
+# largest third-octave step went from 5 to 7.5 dB per cm (13 to 15 dB within 2 cm) to 0.1 to
+# 0.8 dB per cm inside the gap, below the measured data's own gradient beside it. A 1 kHz tone
+# crossing under the head at 1 m/s: -16 to -25 dBc of sidebands before, -50 dBc after.
+# Every direction with data on both sides renders bit for bit as before (767 of 1000 sphere
+# directions, 870 room positions). The ambisonic decode (CAVE_SIM, spread) is bit-identical for
+# every direction, below the head included: the built-in data carries its own ambisonic HRIRs, and
+# HRTFMap::interpolatedHRIRWeights is called for them only when a .hrtf file carries none.
+# SOFA sets (SOFAHRTFMap) do not reach this code.
+#
+# WHY IT NEEDS THE INTERPOLATION PATCH
+# On its own this blends the two end rings, 84 degrees apart, by interpolating their independently
+# UNWRAPPED phases. Two measurements of the same thing, through the engine (BWA_PROFILE_BINAURAL,
+# built-in set), at interaural azimuths +30 and -30, 2-degree steps across the gap:
+#   - test/steam_decode_test.c section 6e's own sweep, the broadband ITD read from an impulse by
+#     cross-correlating the ears: it jumps by up to 79 us (+30) and 82 us (-30) per 2 degrees and is
+#     not monotonic. With the interpolation patch: 2.1 and 3.0 us, monotonic.
+#   - per bin, with each response's own delay taken out: up to 53 percent of the bins from 500 Hz to
+#     16 kHz sit in antiphase with both ends (the worse ear at -30), and IACC falls from 0.58 at the
+#     ends to 0.37 mid-gap (+30). With the interpolation patch: 0.3 percent at most, IACC 0.53.
+# The level morph is clean either way (within 2.2 dB of the log-magnitude blend). Section 6e checks
+# both the level and the ITD across the gap.
+diff --git a/core/src/core/hrtf_map.cpp b/core/src/core/hrtf_map.cpp
+index c2abf58..9c61775 100644
+--- a/core/src/core/hrtf_map.cpp
++++ b/core/src/core/hrtf_map.cpp
+@@ -167,6 +167,28 @@ void HRTFMap::interpolatedHRIRWeights(const Vector3f& direction,
+                                         thetaMinIndexForPhiMax, thetaMaxIndexForPhiMax,
+                                         weightThetaMinForPhiMax, weightThetaMaxForPhiMax);
+ 
++    // Elevation is an angle, and a data set need not cover all of it (CIPIC stops at -45 and
++    // +230.625, leaving 84 degrees under the head). The bounds above clamp a direction in that gap to
++    // ONE end ring, and which end flips where the elevation wraps, straight down: a source under the
++    // head jumped from the front ring to the back one between two adjacent positions. Blend the two
++    // end rings by angle around the gap instead. A direction with data on both sides never gets here.
++    int gapIndices[2];
++    float gapWeights[2];
++    if (elevationGapWeights(mElevationsForAzimuth[phiMinIndex], mNumElevations, thetaForPhiMin, gapIndices, gapWeights))
++    {
++        thetaMinIndexForPhiMin = gapIndices[0];
++        thetaMaxIndexForPhiMin = gapIndices[1];
++        weightThetaMinForPhiMin = gapWeights[0];
++        weightThetaMaxForPhiMin = gapWeights[1];
++    }
++    if (elevationGapWeights(mElevationsForAzimuth[phiMaxIndex], mNumElevations, thetaForPhiMax, gapIndices, gapWeights))
++    {
++        thetaMinIndexForPhiMax = gapIndices[0];
++        thetaMaxIndexForPhiMax = gapIndices[1];
++        weightThetaMinForPhiMax = gapWeights[0];
++        weightThetaMaxForPhiMax = gapWeights[1];
++    }
++
+     // Calculate bilinear interpolation weights between the four sample values (phiMin, thetaMinForPhiMin),
+     // (phiMin, thetaMaxForPhiMin), (phiMax, thetaMinForPhiMax), and (phiMax, thetaMaxForPhiMax).
+     weights[0] = weightPhiMin * weightThetaMinForPhiMin;
+@@ -396,6 +418,35 @@ std::pair<int, int> HRTFMap::lowerAndUpperBound(const float* haystack,
+     return std::make_pair(lowerBound, upperBound);
+ }
+ 
++bool HRTFMap::elevationGapWeights(const float* elevations,
++                                  int size,
++                                  float theta,
++                                  int indices[2],
++                                  float weights[2])
++{
++    if (size < 2)
++        return false;
++
++    const auto first = elevations[0];
++    const auto last = elevations[size - 1];
++    if (first <= theta && theta <= last)
++        return false;
++
++    // The gap runs from the last ring up through 360 (straight down) to the first ring.
++    const auto gap = (first + 360.0f) - last;
++    if (gap <= 0.0f)
++        return false;
++
++    const auto t = (theta < first) ? theta + 360.0f : theta;
++    const auto weightLast = std::min(std::max(((first + 360.0f) - t) / gap, 0.0f), 1.0f);
++
++    indices[0] = size - 1;
++    indices[1] = 0;
++    weights[0] = weightLast;
++    weights[1] = 1.0f - weightLast;
++    return true;
++}
++
+ void HRTFMap::calculateLinearInterpolationWeights(float x,
+                                                   float xMin,
+                                                   float xMax,
+diff --git a/core/src/core/hrtf_map.h b/core/src/core/hrtf_map.h
+index 405325e..df92097 100644
+--- a/core/src/core/hrtf_map.h
++++ b/core/src/core/hrtf_map.h
+@@ -189,6 +189,16 @@ private:
+                                                     int xMaxIndex,
+                                                     float& weightMin,
+                                                     float& weightMax);
++
++    // For an elevation outside [elevations[0], elevations[size - 1]], that is, in the unmeasured gap
++    // that wraps through 360 degrees, returns the two end rings (last, first) and weights that blend
++    // them by angle around the gap. Returns false, touching nothing, for an elevation with data on
++    // both sides.
++    static bool elevationGapWeights(const float* elevations,
++                                    int size,
++                                    float theta,
++                                    int indices[2],
++                                    float weights[2]);
+ };
+ 
+ }

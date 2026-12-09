@@ -306,6 +306,7 @@ NB_MODULE(_bwa, m) {
         .def_rw("directivity_weight", &bwa_source_desc::directivity_weight)
         .def_rw("directivity_power", &bwa_source_desc::directivity_power)
         .def_rw("doppler", &bwa_source_desc::doppler)
+        .def_rw("glide", &bwa_source_desc::glide)
         .def_rw("air_absorption", &bwa_source_desc::air_absorption)
         .def_rw("loudness_comp", &bwa_source_desc::loudness_comp)
         .def_rw("proximity", &bwa_source_desc::proximity)
@@ -760,6 +761,8 @@ NB_MODULE(_bwa, m) {
     m.def("source_get_directivity", [](Engine& e, bwa_source s) { return bwa_source_get_directivity(live(e), s); },
           "e"_a, "s"_a);
     m.def("source_set_doppler", [](Engine& e, bwa_source s, bool on) { bwa_source_set_doppler(live(e), s, on); },
+          "e"_a, "s"_a, "on"_a);
+    m.def("source_set_glide", [](Engine& e, bwa_source s, bool on) { bwa_source_set_glide(live(e), s, on); },
           "e"_a, "s"_a, "on"_a);
     m.def("source_set_air_absorption", [](Engine& e, bwa_source s, bool on) {
         bwa_source_set_air_absorption(live(e), s, on);

@@ -2418,6 +2418,11 @@ void bwa_source_set_doppler(bwa_engine* e, bwa_source s, bool on) {
     rt_source_set_doppler(e->rt, s, on);
     bwa_source_desc* d = src_desc_slot(e, s); if (d) d->doppler = on;
 }
+void bwa_source_set_glide(bwa_engine* e, bwa_source s, bool on) {
+    if (!e) return;
+    rt_source_set_glide(e->rt, s, on);
+    bwa_source_desc* d = src_desc_slot(e, s); if (d) d->glide = on;
+}
 
 void bwa_source_set_air_absorption(bwa_engine* e, bwa_source s, bool on) {
     if (!e) return;
@@ -2561,6 +2566,11 @@ static void src_desc_sanitize(bwa_source_desc* d) {
     for (int i = 0; i < 4; ++i) d->reserved[i] = 0;
 }
 
+/* `glide` took a padding byte: a client built against the header before it hands over the same
+ * struct_size, and the byte it never wrote is the zero bwa_source_preset put there. */
+_Static_assert(offsetof(bwa_source_desc, reserved) == 68 && sizeof(bwa_source_desc) == 84,
+               "bwa_source_desc changed size or layout: that is an ABI break, bump the major version");
+
 void bwa_source_preset(bwa_source_kind kind, bwa_source_desc* out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
@@ -2580,7 +2590,8 @@ void bwa_source_preset(bwa_source_kind kind, bwa_source_desc* out) {
     out->atten_ref_dist     = 0.f;    /* no override: the layout's curve */
     out->directivity_weight = 0.f;    /* omni */
     out->directivity_power  = 1.f;
-    /* every bool stays false: the engine's per-source effects are all opt-in */
+    /* every bool stays false: the engine's per-source effects are all opt-in. That includes glide
+     * in every kind: it changes WHEN a committed position is heard, which a preset must not do. */
 
     switch (kind) {
     case BWA_SRC_PROP:
@@ -2705,6 +2716,7 @@ bool bwa_source_apply(bwa_engine* e, bwa_source s, const bwa_source_desc* d) {
     rc.reverb            = cfg.reverb;
     rc.reverb_distance   = cfg.reverb_distance;
     rc.pathing           = cfg.pathing;
+    rc.glide             = cfg.glide;
     rt_source_apply_cfg(e->rt, s, &rc);
 
     /* The rest never travels the ring: steal priority is control-side state, and occlusion +
