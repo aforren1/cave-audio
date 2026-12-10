@@ -63,13 +63,6 @@ namespace BwAudio
                  "Loudness comp's near mirror.")]
         public bool proximity = false;
 
-        [Header("Motion")]
-        [Tooltip("For a source you move on every frame. Off, a new position lands on the next audio " +
-                 "block and the source stands still until the next frame. On, the engine places it " +
-                 "between your frames, about one frame late (24 ms at 60 Hz). A move faster than " +
-                 "100 m/s in one frame still lands at once.")]
-        public bool glide = false;
-
         protected uint _src;
         protected bool _created;
         protected bool _paused;
@@ -358,19 +351,6 @@ namespace BwAudio
             set { airAbsorption = value; if (Live) Bwa.bwa_source_set_air_absorption(Eng, _src, value); }
         }
 
-        /// <summary>Place the source along its frames, not on them: the `glide` field as a live
-        /// property. Off (the default), a position lands on the next block and the source stands still
-        /// between commits. On, the engine places it every block on the path through its commits, about
-        /// one frame late. A commit that moves it faster than 100 m/s still lands at once.
-        /// <para>To jump on purpose, set this false and true again in the frame of the move; that is
-        /// why it is a property, where setting the field alone would wait for the next re-enable.</para>
-        /// </summary>
-        public bool Glide
-        {
-            get => glide;
-            set { glide = value; if (Live) Bwa.bwa_source_set_glide(Eng, _src, value); }
-        }
-
         /// <summary>Voice-steal priority (0 = expendable .. 255 = protected). A full voice pool steals the
         /// lowest-priority source rather than failing the new one.</summary>
         public int Priority
@@ -592,7 +572,6 @@ namespace BwAudio
             d.reverb           = reflections;
             d.reverbDistance   = reflectionDistance;
             d.pathing          = pathing;
-            d.glide            = glide;
         }
 
         /// <summary>Write `d` into this component's fields (the inverse of <see cref="WriteDesc"/>).
@@ -620,7 +599,6 @@ namespace BwAudio
             reflections        = d.reverb;
             reflectionDistance = d.reverbDistance;
             pathing            = d.pathing;
-            glide              = d.glide;
         }
 
         // Unity's editor Reset (the component's context menu, and adding it to a GameObject). Unity has
@@ -677,7 +655,6 @@ namespace BwAudio
             Bwa.bwa_source_set_air_absorption(eng, _src, airAbsorption);
             Bwa.bwa_source_set_loudness_comp(eng, _src, loudnessComp);
             Bwa.bwa_source_set_proximity(eng, _src, proximity);
-            Bwa.bwa_source_set_glide(eng, _src, glide);
             ApplyDirectivity();   // always push the preset, so switching back to Omni disables it live
         }
     }

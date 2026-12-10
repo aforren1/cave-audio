@@ -136,12 +136,6 @@ export class Rig {
     /* An ORDINARY source, not a push source: the engine owns the samples and the loop. */
     this.src = await this.engine.createSource();
     await this.src.setGain(0.9);
-    /* Every scene on both pages moves this source once per video frame (an orbit, a drag, a
-     * hand). Glide places it along those frames: without it the gains step at the frame rate,
-     * which a tone turns into sidebands. A scene switch puts it somewhere else, and both
-     * pages' selectScene call jumpSource so that lands at once, whatever the distance. The
-     * probes' sources stand still and stay off. */
-    await this.src.setGlide(true);
     await this._loadStimuli();
     await this.engine.start();
 
@@ -206,19 +200,6 @@ export class Rig {
    */
   async setLayout(bytes) {
     return this.rebuild({ layoutBytes: bytes });
-  }
-
-  /**
-   * Make the source's next committed position a jump, not a path: glide off, then on. The engine
-   * turns glide on cold, and the next commit fills the source's history with that commit's
-   * position. The 100 m/s jump line alone sees a move only past 1.7 m in a 60 Hz frame. Both
-   * calls are sent before this returns, so call it in the same turn as the code that sets the new
-   * position: no frame can then come between and commit the old one.
-   * @returns {Promise<unknown>}
-   */
-  jumpSource() {
-    if (!this.src) return Promise.resolve();
-    return Promise.all([this.src.setGlide(false), this.src.setGlide(true)]);
   }
 
   /* ---------------------------------------------------------------- the stimuli, as assets */

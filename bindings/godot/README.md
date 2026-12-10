@@ -422,7 +422,7 @@ knob outside the presets: 1 is DBAP as it always was, 4 is the value under trial
 
 **`BwaSource : Node3D`** (abstract) - everything a spatial voice can do regardless of where
 its audio comes from: gain, priority, group, fades, pause, spread/extent/size, Doppler, air
-absorption, loudness compensation, glide, attenuation override, occlusion (ray-traced or manual),
+absorption, loudness compensation, attenuation override, occlusion (ray-traced or manual),
 directivity, reverb sends, early reflections, pathing, and `set_channel()`, the direct
 output-channel route. The settings among those are also
 readable and writable as one Dictionary: `get_desc()`, `apply_desc()`, `reset_to_preset()`,
@@ -529,22 +529,6 @@ The split into three source classes is deliberate. The core genuinely *refuses*
 play/seek/pitch on a push voice, so a single node with a mode flag would leave those
 visible in the inspector and silently inert. That is the exact class of quiet failure this
 binding tries to make unrepresentable.
-
-### Glide, for a source you move every frame
-
-A position lands on the next audio block after the frame's commit, and the source stands
-there until the next frame. For a node you animate, set `glide = true` (the **Motion** group
-in the inspector). The engine then places the source between your frames, about one frame
-late. Glide is off by default, and every source class has it.
-
-- The node has to move on every frame, or the source stops and starts. Turn on physics
-  interpolation for a body that moves in `_physics_process`: physics steps at its own rate.
-- A frame that moves the source faster than 100 m/s lands at once.
-- To jump on purpose, set `glide` to `false` and back to `true` in the frame of the move.
-
-`get_desc()` carries it as the `glide` key. The playground turns it on for its source. The
-delay table and the rest of the rules are in
-[docs/api.md](../../docs/api.md#glide-place-a-moving-source-between-commits).
 
 ### One speaker, no panning
 

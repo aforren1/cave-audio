@@ -72,7 +72,6 @@ func _ready() -> void:
 	await _test_bed_events_and_region()
 	await _test_clock()
 	await _test_assets_and_desc()
-	await _test_glide()
 	await _test_teardown_order()   # LAST: it frees the engine node
 	_finish()
 
@@ -1207,32 +1206,10 @@ func _test_assets_and_desc() -> void:
 	src.set_gain(0.4)
 	src.set_size(2.0)
 	src.doppler = true
-	# Glide is off until asked for, in the node, in the engine's stored desc and in every preset.
-	# get_desc reads that stored desc (bwa_source_get_desc), not the voice: _test_glide renders.
-	_check(not src.glide, "glide should default to off")
-	_check(not src.get_desc()["glide"], "a new source should not glide")
-	for kind in [BwaSource.KIND_DEFAULT, BwaSource.KIND_PROP, BwaSource.KIND_VOICE,
-			BwaSource.KIND_AMBIENCE, BwaSource.KIND_UI]:
-		_check(not BwaSource.get_preset(kind)["glide"], "preset %d should have glide off" % kind)
-	src.glide = true
 	var desc := src.get_desc()
 	_check(is_equal_approx(desc["gain"], 0.4), "get_desc should report the gain that was set")
 	_check(is_equal_approx(desc["size_m"], 2.0), "get_desc should report the metric size")
 	_check(desc["doppler"], "get_desc should report the propagation switches")
-	_check(desc["glide"], "get_desc should report glide: the setter did not reach the stored desc")
-	src.glide = false
-	_check(not src.get_desc()["glide"], "glide = false did not reach the stored desc")
-	_check(src.apply_desc({"glide": true}), "a desc that names only glide should be accepted")
-	_check(src.glide, "the node property must mirror a glide applied by desc")
-	_check(src.get_desc()["glide"], "a glide applied by desc did not reach the stored desc")
-	# Set before the node is in the tree, glide rides the create-time desc. The source is live
-	# by the time add_child returns, so this get_desc reads the engine's stored desc.
-	var early := BwaEmitter.new()
-	early.autoplay = false
-	early.glide = true
-	add_child(early)
-	_check(early.get_desc()["glide"], "glide set before the source existed is not in the stored desc")
-	early.free()
 	_check(src.apply_desc(desc), "a desc read back from the source must be accepted")
 	_check(is_equal_approx(src.get_desc()["gain"], 0.4), "the round-trip changed the gain")
 
@@ -1248,8 +1225,6 @@ func _test_assets_and_desc() -> void:
 	_check(src.reset_to_preset(BwaSource.KIND_AMBIENCE), "reset_to_preset should be accepted")
 	_check(is_equal_approx(src.get_desc()["spread"], 1.0), "the preset reset did not take")
 	_check(not src.get_desc()["doppler"], "the preset reset should have cleared doppler")
-	_check(not src.get_desc()["glide"], "the preset reset should have cleared glide")
-	_check(not src.glide, "the preset reset should have cleared the glide property")
 
 	# Assets by path. preload warms the core cache; the metadata getters read the record it
 	# leaves behind, and unload_sound_path drops every form of the path.
@@ -1317,107 +1292,6 @@ func _test_assets_and_desc() -> void:
 	_check(not src.is_playing(), "stop_all should have stopped every voice")
 	_check(not ended[0], "a stopped voice is not a finished one")
 	src.free()
-
-
-## Glide, heard on the bus: what the switch does, not what it stores.
-##
-## A DC push source steps 1 m in one frame, on a cadence of one engine frame (one commit) per
-## three blocks. With glide off the block after the commit's block holds the final gains from
-## its first sample to its last: the step landed on the next block. With glide on the engine
-## walks the source there over about one commit interval, so that takes several blocks. A
-## set_glide that stored the flag and made no call would read "1" in all three runs. It is
-## the same probe as the Python suite's _blocks_until_a_step_lands, so the two bindings are
-## held to one number.
-##
-## Manual only: the answer is a count of blocks, and only the manual sink renders exactly the
-## blocks it is asked for. On the null sink glide has the stored-value checks in
-## _test_assets_and_desc and nothing else.
-func _test_glide() -> void:
-	if not _manual:
-		return
-	var reverb_was: float = engine.reverb_gain
-	var er_was: float = engine.early_reflections_gain
-	engine.stop_all()
-	engine.reverb_set_gain(0.0)
-	engine.early_reflections_set_gain(0.0)
-	for i in 400:
-		engine.render_block()              # every earlier test's tail has to be gone: the probe compares blocks
-	var quiet := _bus_energy()
-	var quiet_total := 0.0
-	for c in quiet.size():
-		quiet_total += quiet[c]
-	_check(quiet_total < 1e-9,
-		"the bus should be silent before the glide test, got %.12f" % quiet_total)
-
-	var off: int = await _blocks_until_a_step_lands(0)
-	_check(off == 1, "with glide off a committed step must land on the next block, got %d" % off)
-	# 1 m in one 16 ms commit is 62 m/s, under the 100 m/s jump line: it glides for about one
-	# placement delay (21 ms of interval plus 2 ms here: 4 or 5 blocks).
-	var live: int = await _blocks_until_a_step_lands(1)
-	_check(live >= 3 and live <= 12,
-		"a glide source landed a 1 m step %d blocks after its commit: set_glide did not reach "
-			% live + "the audio thread")
-	var created: int = await _blocks_until_a_step_lands(2)
-	_check(created == live,
-		"glide set before the source exists (%d blocks) and glide set live (%d) disagree"
-			% [created, live])
-	print("api: glide off lands a step in %d block, glide on in %d" % [off, live])
-
-	engine.reverb_set_gain(reverb_was)
-	engine.early_reflections_set_gain(er_was)
-
-
-## how: 0 = glide off, 1 = set on a live source, 2 = set before the node enters the tree (the
-## create-time desc). Returns how many blocks after the step's commit the first block comes
-## that equals the settled one, or -1.
-func _blocks_until_a_step_lands(how: int) -> int:
-	const STEP_FRAME := 60
-	const TAIL_FRAMES := 14
-	var at: Vector3 = ($Listener as Node3D).global_position
-	var p := BwaPushSource.new()
-	p.position = at + Vector3(-0.5, 0.0, -1.0)
-	if how == 2:
-		p.glide = true
-	add_child(p)
-	await _frames(1)
-	if how == 1:
-		p.glide = true
-
-	var dc := PackedFloat32Array()
-	dc.resize(engine.get_resolved_block_size())
-	dc.fill(0.25)
-	var blocks: Array[PackedFloat32Array] = []
-	for k in STEP_FRAME + 1 + TAIL_FRAMES:
-		# process_frame fires BEFORE node processing, so the commit these three blocks drain
-		# is the one BwaEngine made last frame, and a move made below is committed this frame.
-		await get_tree().process_frame
-		for i in 3:
-			p.push(dc)
-			blocks.append(engine.render_block())
-		if k == STEP_FRAME:
-			p.position = at + Vector3(0.5, 0.0, -1.0)
-	p.free()
-
-	var step_block := 3 * (STEP_FRAME + 1)     # the first block that drains the step's commit
-	var settled: PackedFloat32Array = blocks[blocks.size() - 1]
-	var level := 0.0
-	for v in settled:
-		level += absf(v)
-	_check(level > 1.0, "the glide probe's source is silent")
-	_check(not _same_block(blocks[step_block - 1], settled), "the glide probe's step moved nothing")
-	for b in range(step_block, blocks.size()):
-		if _same_block(blocks[b], settled):
-			return b - step_block
-	return -1
-
-
-func _same_block(a: PackedFloat32Array, b: PackedFloat32Array) -> bool:
-	if a.size() != b.size():
-		return false
-	for i in a.size():
-		if absf(a[i] - b[i]) > 1e-6:
-			return false
-	return true
 
 
 ## Both teardown orders, for every class holding a BwaEngine back-pointer. A client freed

@@ -127,17 +127,10 @@ typedef struct {
     int ism;                            /* image-source early reflections (needs the ISM room) */
     int beds;                           /* 3rd-order (16-ch) ambisonic beds */
     int nolim;                          /* protection limiter OFF (it defaults on) */
-    int mdap;                           /* spread mode MDAP: 13 panner solves per gain solve */
     int rig;                            /* use the layout= file (skipped without one) */
     int moving;                         /* listener walks a small circle each block (re-solves every voice) */
     int fly;                            /* every SOURCE moves each block (about 2 m/s), so a Doppler voice's
                                          * target ramps between snapshots: the playout clock's own cost */
-    int fps;                            /* the scene moves once per VIDEO FRAME at this rate, stepped over the
-                                         * blocks, as a game does (0 = every block): the flying sources, and
-                                         * with it the moving listener, in one commit. A step voice then
-                                         * solves its gains once per commit and a glide voice every block, so
-                                         * read the mean of these rows as well as the median. */
-    int glide;                          /* bwa_source_set_glide: 1 = every voice, 2 = every other voice */
     int gaps;                          /* the click train instead of the tone, with the web medium-boundary
                                          * scene's occlusion bands and spread: the denormal rows */
 } Sit;
@@ -210,7 +203,6 @@ static int run_sit(const Sit* s, bwa_sound snd_unused, Stats* out, int K) {
     if (!snd) { printf("  %-22s load: %s\n", s->name, bwa_last_error(e)); bwa_stop(e); bwa_destroy(e); return -1; }
 
     if (s->decorr) bwa_set_decorrelation(e, true);
-    if (s->mdap)   bwa_set_spread_mode(e, BWA_SPREAD_MDAP);
     if (s->panner) bwa_set_panner(e, (bwa_panner)s->panner);
     if (s->dual)   bwa_set_dual_band(e, true);
     if (s->cap)    bwa_set_dual_band_cap(e, true);
@@ -225,7 +217,6 @@ static int run_sit(const Sit* s, bwa_sound snd_unused, Stats* out, int K) {
         float a = (float)i * (6.2831853f / (float)(s->nvoices > 0 ? s->nvoices : 1));
         bwa_source_set_pos(e, v, 2.5f * cosf(a), 1.5f, 2.5f * sinf(a));
         if (s->doppler)     bwa_source_set_doppler(e, v, true);
-        if (s->glide == 1 || (s->glide == 2 && (i & 1))) bwa_source_set_glide(e, v, true);
         if (s->air)         bwa_source_set_air_absorption(e, v, true);
         if (s->spread)      bwa_source_set_spread(e, v, s->gaps ? 0.8f : 0.6f);
         if (s->occl_manual) {
@@ -251,20 +242,14 @@ static int run_sit(const Sit* s, bwa_sound snd_unused, Stats* out, int K) {
     double* t = (double*)malloc((size_t)K * sizeof(double));
     if (!t) { bwa_stop(e); bwa_destroy(e); return -1; }
     uint32_t nch = 0;
-    double next_frame = 0.0;
     for (int b = 0; b < K; ++b) {
         uint32_t c = 0, n = 0;
-        int frame_due = 1;
-        if (s->fps) {                                      /* frames stepped over blocks: a commit when one is due */
-            frame_due = 0;
-            if ((double)b * BLK / SR >= next_frame) { frame_due = 1; next_frame += 1.0 / (double)s->fps; }
-        }
-        if (s->moving && frame_due) {                      /* a walking, turning listener: every voice re-solves */
+        if (s->moving) {                                   /* a walking, turning listener: every voice re-solves */
             float a = 0.01f * (float)b;
             bwa_set_listener_pose(e, 0.3f * cosf(a), 1.5f, 0.3f * sinf(a), 0.0f, sinf(0.5f * a), 0.0f, cosf(0.5f * a));
-            if (!s->fly) bwa_commit(e);
+            bwa_commit(e);
         }
-        if (s->fly && frame_due) {
+        if (s->fly) {
             for (int i = 0; i < s->nvoices && i < 64; ++i) {
                 const float a = (float)i * (6.2831853f / (float)s->nvoices) + 0.004f * (float)b;
                 const float r = 2.5f + sinf(0.01f * (float)b);
@@ -315,10 +300,6 @@ int main(int argc, char** argv) {
         { "26v DBAP, moving",           .nvoices = 26, .moving = 1 },
         { "26v SPCAP, moving",          .nvoices = 26, .moving = 1, .panner = 1 },
         { "26v VBAP, moving",           .nvoices = 26, .moving = 1, .panner = 2 },
-        /* sources flying on 60 Hz frames (step voices: one gain solve per commit) */
-        { "26v DBAP, flying 60 Hz",     .nvoices = 26, .fly = 1, .fps = 60 },
-        { "26v SPCAP, flying 60 Hz",    .nvoices = 26, .fly = 1, .fps = 60, .panner = 1 },
-        { "26v VBAP, flying 60 Hz",     .nvoices = 26, .fly = 1, .fps = 60, .panner = 2 },
         { "8v dual-band",               .nvoices = 8, .dual = 1 },
         { "8v dual-band + CAP, moving", .nvoices = 8, .dual = 1, .cap = 1, .moving = 1 },
         { "8v binaural (HRTF)",         .binaural = 1, .nvoices = 8 },
@@ -341,35 +322,6 @@ int main(int argc, char** argv) {
         { "8v air+ISM, click gaps",     .nvoices = 8, .gaps = 1, .air = 1, .ism = 1, .occl_manual = 1 },
         { "rig: idle",                  .rig = 1 },
         { "rig: 16v DBAP, moving",      .rig = 1, .nvoices = 16, .moving = 1 },
-        { "rig: 32v DBAP, fly 60 Hz",   .rig = 1, .nvoices = 32, .fly = 1, .fps = 60 },
-        { "rig: 32v SPCAP, fly 60 Hz",  .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .panner = 1 },
-        { "rig: 32v VBAP, fly 60 Hz",   .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .panner = 2 },
-        { "rig: 32v DBAP, still",       .rig = 1, .nvoices = 32 },
-        { "rig: 8v sim, fly 60 Hz",     .rig = 1, .sim = 1, .nvoices = 8, .fly = 1, .fps = 60 },
-        { "rig: 8v binaural, fly 60 Hz", .rig = 1, .binaural = 1, .nvoices = 8, .fly = 1, .fps = 60 },
-        { "rig: 8v ISM, fly 60 Hz",     .rig = 1, .nvoices = 8, .ism = 1, .fly = 1, .fps = 60 },
-        { "rig: 8v spread MDAP, fly 60", .rig = 1, .nvoices = 8, .spread = 1, .mdap = 1, .fly = 1, .fps = 60 },
-        /* GLIDE (bwa_source_set_glide): the rows above again with every voice placed between its
-         * commits, so each one solves its gains every block */
-        { "rig: 32v DBAP, glide 60 Hz", .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .glide = 1 },
-        { "rig: 32v SPCAP, glide 60 Hz", .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .panner = 1, .glide = 1 },
-        { "rig: 32v VBAP, glide 60 Hz", .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .panner = 2, .glide = 1 },
-        { "rig: 32v DBAP, glide still", .rig = 1, .nvoices = 32, .glide = 1 },
-        { "rig: 8v sim, glide 60 Hz",   .rig = 1, .sim = 1, .nvoices = 8, .fly = 1, .fps = 60, .glide = 1 },
-        { "rig: 8v binaural, glide 60", .rig = 1, .binaural = 1, .nvoices = 8, .fly = 1, .fps = 60, .glide = 1 },
-        { "rig: 8v ISM, glide 60 Hz",   .rig = 1, .nvoices = 8, .ism = 1, .fly = 1, .fps = 60, .glide = 1 },
-        { "rig: 8v MDAP, glide 60 Hz",  .rig = 1, .nvoices = 8, .spread = 1, .mdap = 1, .fly = 1, .fps = 60, .glide = 1 },
-        /* ...and with the LISTENER walking on the same 60 Hz commits. The listener is live for every
-         * voice, so the listener-keyed caches (SPCAP, VBAP) are built once per commit whatever the mix. */
-        { "rig: 32v DBAP step, lis 60", .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .moving = 1 },
-        { "rig: 32v DBAP mix, lis 60",  .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .moving = 1, .glide = 2 },
-        { "rig: 32v DBAP glide, lis 60", .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .moving = 1, .glide = 1 },
-        { "rig: 32v SPCAP step, lis 60", .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .moving = 1, .panner = 1 },
-        { "rig: 32v SPCAP mix, lis 60", .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .moving = 1, .panner = 1, .glide = 2 },
-        { "rig: 32v SPCAP glid, lis 60", .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .moving = 1, .panner = 1, .glide = 1 },
-        { "rig: 32v VBAP step, lis 60", .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .moving = 1, .panner = 2 },
-        { "rig: 32v VBAP mix, lis 60",  .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .moving = 1, .panner = 2, .glide = 2 },
-        { "rig: 32v VBAP glide, lis 60", .rig = 1, .nvoices = 32, .fly = 1, .fps = 60, .moving = 1, .panner = 2, .glide = 1 },
         { "rig: 8v cave_sim, moving",   .rig = 1, .sim = 1, .nvoices = 8, .moving = 1 },
         { "rig: 16v show, moving",      .rig = 1, .nvoices = 16, .moving = 1, .doppler = 1, .air = 1,
                                         .spread = 1, .decorr = 1, .ism = 1, .fdn = 1, .beds = 1 },

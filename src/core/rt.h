@@ -92,7 +92,7 @@ typedef struct PoseSlot PoseSlot;
 enum {
     CMD_SRC_CREATE = 0, CMD_SRC_DESTROY, CMD_SET_POS, CMD_SET_GAIN,
     CMD_PLAY, CMD_STOP, CMD_SET_LISTENER, CMD_COMMIT, CMD_SOUND_RETIRE,
-    CMD_SET_REFLECTIONS, CMD_TEST_SIGNAL, CMD_SET_DOPPLER, CMD_SET_GLIDE, CMD_SET_AIR, CMD_SET_SPREAD,
+    CMD_SET_REFLECTIONS, CMD_TEST_SIGNAL, CMD_SET_DOPPLER, CMD_SET_AIR, CMD_SET_SPREAD,
     CMD_SET_REFL_SEND, CMD_SET_REFL_DIST, CMD_SET_PATHING, CMD_SET_PAUSED, CMD_SEEK,
     CMD_SRC_STEAL,  /* fade a stolen voice out on its own slot, then free it (click-free voice-steal) */
     CMD_SET_LDC,    /* per-voice equal-loudness distance compensation enable */
@@ -170,10 +170,10 @@ typedef struct {
         struct { float fwd[3], weight, power; }        dir;   /* manual directivity: forward axis (room, unit)
                                                                * + dipole weight 0..1 / power (weight 0 = off) */
         /* One-command per-voice configuration (CMD_SRC_CFG). Sanitized on the control thread by
-         * rt_source_apply_cfg, exactly like the individual setters it replaces. 9 floats + 3 bytes
-         * = 39, inside the 40 `exlis` already costs, so this member does NOT widen Cmd. */
+         * rt_source_apply_cfg, exactly like the individual setters it replaces. 9 floats + 2 bytes
+         * = 40, which is what `exlis` already costs, so this member does NOT widen Cmd. */
         struct { float gain, pitch, spread, extent_h, size_m, rsend, aref, aroll, amin;
-                 uint8_t group, flags, glide; }        cfg;
+                 uint8_t group, flags; }               cfg;
     } u;
 } Cmd;
 
@@ -338,14 +338,6 @@ void     rt_set_hw_denormal_flush(RtCore* c, int on);
  * rendered block. rt_doppler_delay reads a voice's smoothed read delay in samples (control
  * thread, between renders; -1 for a stale handle). */
 void     rt_set_doppler_snapshots(RtCore* c, int on);
-/* TESTS ONLY, not ABI. rt_source_render_pos reads back where the last rendered block put a voice:
- * `pan` the position the gains were solved at (the committed one, or for a glide voice its
- * snapshots at the placement time; rt.c voice_play_pos), `dop` the end of the Doppler target's
- * ramp (stale unless the voice has Doppler on). The listener is the live one for every voice.
- * Control thread, between renders; false for a stale handle. rt_gain_solves counts gain solves
- * since rt_create: a source at rest must not add to it, glide or not. */
-bool     rt_source_render_pos(RtCore* c, uint32_t h, float pan[3], float dop[3]);
-uint32_t rt_gain_solves(RtCore* c);
 double   rt_doppler_playout_lag(RtCore* c, uint32_t* starves);
 uint32_t rt_doppler_restarts(RtCore* c);
 float    rt_doppler_delay(RtCore* c, uint32_t h);
@@ -502,7 +494,6 @@ void rt_source_set_channel(RtCore* c, uint32_t h, int channel);
  * generation-gated like every per-source command. */
 void rt_source_set_onset_ramp(RtCore* c, uint32_t h, bool on);
 void rt_source_set_doppler(RtCore* c, uint32_t h, bool on);          /* propagation: glided delay -> pitch from radial motion */
-void rt_source_set_glide(RtCore* c, uint32_t h, bool on);            /* committed positions are a MOTION: placed from the snapshots (bwa_source_set_glide) */
 void rt_source_set_air_absorption(RtCore* c, uint32_t h, bool on);   /* propagation: distance-driven HF low-pass */
 void rt_source_set_loudness_comp(RtCore* c, uint32_t h, bool on);    /* equal-loudness LF shelf vs attenuation */
 void rt_source_set_proximity(RtCore* c, uint32_t h, bool on);        /* propagation: near-field LF boost (dist < ~1 m) */
@@ -533,7 +524,6 @@ typedef struct RtSrcCfg {
     float atten_ref, atten_rolloff, atten_min;
     uint32_t group;
     bool  doppler, air, loudness_comp, proximity, early_reflections, reverb, reverb_distance, pathing;
-    bool  glide;
 } RtSrcCfg;
 void rt_source_apply_cfg(RtCore* c, uint32_t h, const RtSrcCfg* cfg);
 void rt_source_fade_to   (RtCore* c, uint32_t h, float gain, float seconds, bool stop_at_end);  /* timed fade */

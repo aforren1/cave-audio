@@ -286,19 +286,6 @@ untouched. Because pending is latest-wins and persists across blocks, the
 straggler promotes cleanly on the next commit. No need to hold commands back in
 the ring.
 
-What this protects: one frame's writes render together. The mixer never puts
-a moved listener against a source that has not moved yet.
-
-A glide voice (`bwa_source_set_glide`, per source, off by default) is the one
-deliberate exception. It does not read its active position. It reads its own
-position from the snapshots that `CMD_COMMIT` files from the active fields,
-interpolated at a placement time (see "Doppler delay rings" below). So it
-renders its committed positions one placement delay late, and between two
-commits it renders a point between them. The listener is not delayed: every
-voice is solved against the live one. A glide source and the listener are
-therefore not from one frame, and a source that rides the listener trails it
-by listener speed times the placement delay.
-
 ```c
 static Voice* voice_for(RtCore* c, uint32_t h) {
     uint16_t i = BWA_H_IDX(h);
@@ -692,18 +679,6 @@ thread finds that from the stamps alone, against its own frame count, and
 restarts the playout then too.
 [spatialization.md](./spatialization.md#doppler-follows-your-motion-not-your-frame-timing)
 has the design.
-
-The same snapshots place a glide voice. `dop_hist` is kept for every active
-voice, Doppler or glide on or not. Once per block `voice_play_pos` sets
-`Voice.pos_play`: the active position for a step voice, and for a glide voice
-its `dop_hist` interpolated at the placement time (`DopClock.jp` / `fp`). The
-gain solve, the distance effects and the image sources read `pos_play`. A
-voice whose `pos_play` did not change is not solved again. The listener is
-the live one for every voice, so the listener-keyed panner caches are built
-as they were. Nothing new crosses a ring: `CMD_SET_GLIDE` is one more per-source command,
-and all of this is audio-thread state.
-[spatialization.md](./spatialization.md#glide-a-moving-source-between-commits)
-has the rules.
 
 ### Dual-band gains and the bed decode
 

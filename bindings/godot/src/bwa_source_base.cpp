@@ -120,7 +120,6 @@ static Dictionary desc_to_dict(const bwa_source_desc &d) {
 	o["reverb"] = d.reverb;
 	o["reverb_distance"] = d.reverb_distance;
 	o["pathing"] = d.pathing;
-	o["glide"] = d.glide;
 	return o;
 }
 
@@ -132,7 +131,7 @@ static void dict_to_desc(const Dictionary &src, bwa_source_desc *d) {
 		"extent_height", "size_m", "reverb_send", "atten_ref_dist", "atten_rolloff",
 		"atten_min_gain", "directivity_weight", "directivity_power", "doppler",
 		"air_absorption", "loudness_comp", "proximity", "occlusion", "early_reflections",
-		"reverb", "reverb_distance", "pathing", "glide", nullptr };
+		"reverb", "reverb_distance", "pathing", nullptr };
 	const Array keys = src.keys();
 	for (int i = 0; i < keys.size(); i++) {
 		const String k = keys[i];
@@ -182,7 +181,6 @@ static void dict_to_desc(const Dictionary &src, bwa_source_desc *d) {
 	BWA_DESC_B("reverb", reverb);
 	BWA_DESC_B("reverb_distance", reverb_distance);
 	BWA_DESC_B("pathing", pathing);
-	BWA_DESC_B("glide", glide);
 #undef BWA_DESC_F
 #undef BWA_DESC_B
 }
@@ -226,7 +224,6 @@ void BwaSource::fill_desc(bwa_source_desc *d) const {
 	d->reverb = reverb;
 	d->reverb_distance = reverb_distance;
 	d->pathing = pathing;
-	d->glide = glide;
 }
 
 void BwaSource::mirror_desc(const bwa_source_desc &d) {
@@ -255,7 +252,6 @@ void BwaSource::mirror_desc(const bwa_source_desc &d) {
 	reverb = d.reverb;
 	reverb_distance = d.reverb_distance;
 	pathing = d.pathing;
-	glide = d.glide;
 }
 
 bool BwaSource::push_desc(const bwa_source_desc &d) {
@@ -501,15 +497,6 @@ void BwaSource::set_proximity(bool on) {
 	}
 }
 
-/* --- motion --- */
-
-void BwaSource::set_glide(bool on) {
-	glide = on;
-	if (LIVE) {
-		bwa_source_set_glide(ENG, src, on);
-	}
-}
-
 void BwaSource::set_attenuation_override(float ref_dist, float rolloff, float min_gain) {
 	/* Cached like every other standing knob (it is persistent per-source state, not a one-shot),
 	 * so a pre-ready call isn't silently dropped and apply_all() re-asserts it after a re-mint.
@@ -682,9 +669,6 @@ void BwaSource::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_attenuation_override", "ref_dist", "rolloff", "min_gain"),
 			&BwaSource::set_attenuation_override);
 
-	ClassDB::bind_method(D_METHOD("set_glide", "on"), &BwaSource::set_glide);
-	ClassDB::bind_method(D_METHOD("get_glide"), &BwaSource::get_glide);
-
 	ClassDB::bind_method(D_METHOD("set_occlusion", "on"), &BwaSource::set_occlusion);
 	ClassDB::bind_method(D_METHOD("get_occlusion"), &BwaSource::get_occlusion);
 	ClassDB::bind_method(D_METHOD("set_occlusion_manual", "level"), &BwaSource::set_occlusion_manual);
@@ -749,9 +733,6 @@ void BwaSource::_bind_methods() {
 	ADD_PROPERTY(
 			PropertyInfo(Variant::BOOL, "loudness_comp"), "set_loudness_comp", "get_loudness_comp");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "proximity"), "set_proximity", "get_proximity");
-
-	ADD_GROUP("Motion", "");
-	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "glide"), "set_glide", "get_glide");
 
 	ADD_GROUP("Occlusion", "");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "occlusion"), "set_occlusion", "get_occlusion");

@@ -538,25 +538,6 @@ class Source(_Handle):
         self._e._check_thread()
         _bwa.source_set_onset_ramp(self._e._raw, self._h, bool(on))
 
-    @property
-    def glide(self) -> bool:
-        """Place the source along its commits, not on them. Off by default.
-
-        Off, a committed position is where the source is: it lands on the next block and the
-        source stands still until the next commit. On, the engine places the source every block
-        on the path through its commits, one playout delay behind the newest (24 ms at 60 Hz on
-        256-frame blocks). Turn it on for a source you move on every frame. A commit that moves
-        it faster than 100 m/s still lands at once. To jump on purpose, set it off and on again
-        in the frame of the move.
-        """
-        d = self.get_desc()
-        return bool(d.glide) if d is not None else False
-
-    @glide.setter
-    def glide(self, on: bool) -> None:
-        self._e._check_thread()
-        _bwa.source_set_glide(self._e._raw, self._h, bool(on))
-
     def apply(self, desc) -> bool:
         """Push every field of a ``source_desc`` at once. Start from ``source_preset(kind)``."""
         self._e._check_thread()

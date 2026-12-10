@@ -1100,7 +1100,6 @@ GEN_EH_FF(source_set_directivity)
 GEN_EH_U32(source_set_directivity_preset, bwa_directivity)
 GEN_EH_RET_DBL(source_get_directivity)
 GEN_EH_B(source_set_doppler)
-GEN_EH_B(source_set_glide)
 GEN_EH_B(source_set_air_absorption)
 GEN_EH_B(source_set_loudness_comp)
 GEN_EH_B(source_set_proximity)
@@ -1116,9 +1115,9 @@ static const char* SRC_FIELDS[] = {
     "struct_size", "gain", "pitch", "priority", "group", "spread", "extent_height", "size_m",
     "reverb_send", "atten_ref_dist", "atten_rolloff", "atten_min_gain", "directivity_weight",
     "directivity_power", "doppler", "air_absorption", "loudness_comp", "proximity", "occlusion",
-    "early_reflections", "reverb", "reverb_distance", "pathing", "glide"
+    "early_reflections", "reverb", "reverb_distance", "pathing"
 };
-#define SRC_NFIELDS 24
+#define SRC_NFIELDS 23
 
 static mxArray* src_desc_to_mx(const bwa_source_desc* d)
 {
@@ -1146,7 +1145,6 @@ static mxArray* src_desc_to_mx(const bwa_source_desc* d)
     sf_bool(s, "reverb", d->reverb);
     sf_bool(s, "reverb_distance", d->reverb_distance);
     sf_bool(s, "pathing", d->pathing);
-    sf_bool(s, "glide", d->glide);
     return s;
 }
 
@@ -1179,7 +1177,6 @@ static void mx_to_src_desc(const mxArray* s, bwa_source_desc* d, const char* cmd
     d->reverb             = gf(s, "reverb", 0, cmd) != 0.0;
     d->reverb_distance    = gf(s, "reverb_distance", 0, cmd) != 0.0;
     d->pathing            = gf(s, "pathing", 0, cmd) != 0.0;
-    d->glide              = gf(s, "glide", 0, cmd) != 0.0;
 }
 
 CMD(source_preset)
@@ -1888,7 +1885,6 @@ static const bwa_cmd_entry g_cmds[] = {
     ENT(source_set_reverb_send), ENT(source_set_reverb_distance), ENT(source_set_pathing),
     ENT(source_get_occlusion), ENT(source_set_orientation), ENT(source_set_directivity),
     ENT(source_set_directivity_preset), ENT(source_get_directivity), ENT(source_set_doppler),
-    ENT(source_set_glide),
     ENT(source_set_air_absorption), ENT(source_set_loudness_comp), ENT(source_set_proximity),
     ENT(set_speed_of_sound), ENT(source_set_attenuation_override), ENT(source_set_spread),
     ENT(source_set_extent), ENT(source_set_size),

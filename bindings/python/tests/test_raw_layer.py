@@ -204,17 +204,3 @@ def test_sink_flags_mirror_the_abi_bits():
     # than an error, which is what lets an experiment carry one configuration to both shapes.
     with bwa.Engine(sink=bwa.SinkType.NULL, sink_flags=bwa.SinkFlags.EXCLUSIVE) as e:
         assert e.backend == "null"
-
-
-def test_glide_is_off_in_every_preset_and_round_trips(manual_engine):
-    for kind in bwa.SourceKind:
-        assert bwa.source_preset(kind).glide is False, kind
-    e = manual_engine
-    src = e.create_source()
-    assert src.get_desc().glide is False
-    _bwa.source_set_glide(e.raw, src.handle, True)
-    assert src.get_desc().glide is True
-    d = src.get_desc()
-    d.glide = False
-    assert src.apply(d)
-    assert src.get_desc().glide is False

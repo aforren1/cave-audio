@@ -34,7 +34,6 @@ MonoBehaviours built around two of them - a scene manager (`Engine`) and a posit
 | early reflections (3rd-party) | `Emitter.earlyReflections`: image-source wall bounces off the room box, panned as point sources (no SDK needed) |
 | occlusion (3rd-party) | `Emitter.occlusion`, ray-traced against the acoustic geometry - or `SetOcclusionManual` from game logic (no SDK needed) |
 | Doppler / rolloff curves | `Emitter.doppler`, `airAbsorption`, `loudnessComp` (all physically derived from distance) |
-| a source that moves every frame | `Emitter.glide`: the engine places it between your frames, about one frame late. Off by default |
 | output device / AudioMixer | the engine (ASIO/Dante speaker array + binaural monitor); Unity's audio output is disabled |
 
 The big difference: **audio files are raw files in `StreamingAssets`, not imported `AudioClip`s**. The
@@ -376,23 +375,6 @@ Where the fallback may run:
   that line is a warning. In a development build it is an error, because that build may be on
   the rig. Do not run the rig from a development build with a fallback set.
 - Turning the toggle off allows the fallback in a release build, with the same trade.
-
-### Glide, for a source you move every frame
-
-A position lands on the next audio block after the frame's commit, and the source stands there
-until the next frame. For a source whose Transform you animate, tick **Glide** (`glide`, under
-**Motion**) or set `Emitter.Glide = true`. The engine then places it between your frames, about
-one frame late. Glide is off by default, and `PushEmitter` has it too.
-
-- The Transform has to move on every frame, or the source stops and starts. Interpolate a
-  Rigidbody (`Rigidbody.interpolation`): physics steps at its own rate.
-- A frame that moves the source faster than 100 m/s lands at once.
-- To jump on purpose, set `Glide` to `false` and back to `true` in the frame of the move.
-- From a script, use the `Glide` property. The `glide` field is read when the voice is
-  created and on an inspector edit.
-
-The delay table and the rest of the rules are in
-[docs/api.md](../../docs/api.md#glide-place-a-moving-source-between-commits).
 
 ### Ends and loop boundaries are events
 

@@ -53,10 +53,7 @@ typedef struct {
 
     /* spatialization */
     float    pos_pending[3];       /* room space; written by CMD_SET_POS */
-    float    pos_active[3];        /* promoted on CMD_COMMIT; filed into dop_hist there */
-    float    pos_play[3];          /* where THIS BLOCK renders the source (voice_play_pos): pos_active,
-                                      or for a glide voice dop_hist at the placement time */
-    bool     glide;                /* bwa_source_set_glide: the commits are a motion (default off) */
+    float    pos_active[3];        /* promoted on CMD_COMMIT; the mixer reads only this */
     float    gain_user;            /* linear, from CMD_SET_GAIN (default 1.0) */
     float    gtarget[BWA_CHANNELS]; /* panner solve output (per-speaker target gains) */
     float    gcur[BWA_CHANNELS];    /* ramp state; mix_voice interpolates gcur -> gtarget */
@@ -123,9 +120,7 @@ it is audio-thread-only (ramp state, filter histories), which is why it lives
 - **propagation**: `air_on` / `air_a_cur` / `air_y1` (air-absorption
   low-pass), `dop_on` / `dop_init` / `dop_delay` / `dop_dtgt` / `dop_w`
   (Doppler fractional-delay line), `dop_hist` / `dop_cold` (the voice's
-  committed position at each of the playout clock's snapshots, kept for
-  every active voice: the Doppler target and a glide voice's `pos_play`
-  both read them),
+  committed position at each of the Doppler playout clock's snapshots),
   `spread` (source angular width).
 - **pause / seek**: `paused`, `pause_g` (the ramped gate), `stopping`
   (fade-out for stop/steal; a stop landing on a non-oneshot voice posts

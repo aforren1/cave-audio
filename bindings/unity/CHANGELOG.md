@@ -4,18 +4,6 @@ All notable changes to `com.brainworks.bw_audio`.
 
 ## [Unreleased]
 
-### Added: glide, for a source that moves every frame
-
-- `glide` on `Emitter` and `PushEmitter` (the **Motion** header, off by default). Off, a
-  position lands on the next audio block after the frame's commit and the source stands there
-  until the next frame. On, the engine places the source between your frames, about one frame
-  late. A frame that moves it faster than 100 m/s still lands at once. Rules and the delay
-  table: docs/api.md, "Glide: place a moving source between commits".
-- `Glide` is the property for a script: it sets the field and pushes the change to a live
-  voice. To jump on purpose, set it to `false` and back to `true` in the frame of the move.
-- `Bwa.bwa_source_set_glide` is the raw call, and `BwaSourceDesc.glide` the descriptor field.
-  The descriptor keeps its size (84 bytes): the field sits in what was padding.
-
 ### Added: an opt-in frame time on the commit
 
 - `Engine.stampFrameTime` (off by default). On, `Engine.LateUpdate` commits with

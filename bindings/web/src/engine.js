@@ -112,14 +112,6 @@ export class Source extends Handle {
   setSpread(amount) { this.engine.raw.source_set_spread(this.engine.ptr, this.handle, amount); }
   setSize(radiusM) { this.engine.raw.source_set_size(this.engine.ptr, this.handle, radiusM); }
   setGroup(group) { this.engine.raw.source_set_group(this.engine.ptr, this.handle, group); }
-  /**
-   * Glide, for a source you move on every frame. Off (the default), a committed position lands on
-   * the next block and the source stands still until the next commit. On, the engine places it
-   * every block on the path through its commits, about one commit interval late. A commit that
-   * moves it faster than 100 m/s still lands at once. To jump on purpose, set it off and on
-   * again around the move, in one frame.
-   */
-  setGlide(on) { this.engine.raw.source_set_glide(this.engine.ptr, this.handle, on); }
   destroy() { this.engine.raw.source_destroy(this.engine.ptr, this.handle); }
 
   get isPlaying() { return !!this.engine.raw.source_is_playing(this.engine.ptr, this.handle); }

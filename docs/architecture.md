@@ -130,8 +130,6 @@ that implement and configure it. This ASCII version is canonical for structure.)
 ═ audio thread - rt_render, one block ═══════════════════════════════════════════════
 
  drain commands · sample the tracked pose (+ prediction lead) - a move dirties every solve
- place each source: at its committed position, or for a GLIDE source (bwa_source_set_glide)
- on the path through its commits, read a placement delay behind the newest one
 
  MONO VOICE (mix_voice) - per sample                 gain solve - block rate, dirty-gated
  ───────────────────────────────────                 ─────────────────────────────────────

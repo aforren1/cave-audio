@@ -189,27 +189,12 @@ position, play it" never renders the first block at the old position.
 Use a frame block whenever several writes must land as one snapshot. Two sources that move together
 have to be rendered as having moved together.
 
-### Glide, for a source you move every frame
-
-A position you set lands on the next audio block after its commit, and the source stands there
-until the next commit. For a source you animate, call `src.setGlide(true)`. The engine then
-places it between your commits, about one commit interval late. Glide is off by default, and a
-`PushSource` has the method too.
-
-- Positions have to change on every commit, or the source stops and starts.
-- A commit that moves the source faster than 100 m/s lands at once.
-- To jump on purpose, call `setGlide(false)` and `setGlide(true)` around the move, in one frame.
-
-The delay table and the rest of the rules are in
-[docs/api.md](../../docs/api.md#glide-place-a-moving-source-between-commits).
-
 ### A frame time, when a source has Doppler
 
 `e.commit(t)`, `e.beginFrame(t)` and `e.frame(t)` take an optional time in seconds: your own time
 for the frame you are committing. The commit is then `bwa_commit_stamped`. It still lands at once.
 The time schedules nothing. It tells a Doppler source when the positions were sampled, so the
-pitch follows your motion and not the moment your loop reached the commit. A glide source reads
-the same time for its path.
+pitch follows your motion and not the moment your loop reached the commit.
 
 ```matlab
 vbl = Screen('Flip', win);         % Psychtoolbox: the flip's timestamp

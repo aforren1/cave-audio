@@ -37,7 +37,6 @@ can call any `bwa_*` function on `ABwaEngine::GetHandle()`, from the game thread
 | procedural sound waves | `UBwaPushEmitterComponent`: a positional source you feed mono PCM |
 | reverb volumes | the shared reverb bed: Steam Audio reflections, or the FDN reverb |
 | occlusion | `bOcclusion`, ray-traced against the acoustic geometry, or `SetOcclusionManual` |
-| a source that moves every frame | `bGlide`: the engine places it between your frames, about one frame late. Off by default |
 | the output device | the engine's own. The plugin keeps Unreal's device closed in a game process |
 
 ## Install
@@ -310,22 +309,6 @@ not a numeric IPv4 address fails the connect, and the log gives the reason.
   runs at the end of the world tick then. Either way there is one commit per frame.
 - Create a component at run time the usual way: `NewObject`, set its properties, then
   `RegisterComponent`. The first play uses those values.
-
-### Glide, for a source you move every frame
-
-A position lands on the next audio block after the frame's commit, and the source stands there
-until the next frame. For a component you animate, turn **Glide** on (`bGlide`, in the
-**Propagation** category) or call `SetGlide(true)`. The engine then places the source between
-your frames, about one frame late. Glide is off by default, and every source component has it.
-
-- The component has to move on every frame, or the source stops and starts.
-- A frame that moves the source faster than 100 m/s lands at once.
-- To jump on purpose, call `SetGlide(false)` and `SetGlide(true)` in the frame of the move.
-- At run time, call `SetGlide`. The property is read when the voice is created and on a
-  Details edit.
-
-The delay table and the rest of the rules are in
-[docs/api.md](../../docs/api.md#glide-place-a-moving-source-between-commits).
 
 ### Events
 

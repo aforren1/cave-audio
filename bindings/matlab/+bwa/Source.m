@@ -82,17 +82,6 @@ classdef Source < handle
             bwa_mex('source_set_doppler', obj.e_.handle(), obj.handle, on);
         end
 
-        function setGlide(obj, on)
-            %SETGLIDE  Place the source along its commits, not on them. Off by default.
-            %   Off, a committed position is where the source is: it lands on the next block and
-            %   the source stands still until the next commit. On, the engine places the source
-            %   every block on the path through its commits, one playout delay behind the newest
-            %   (24 ms at 60 Hz on 256-frame blocks). Turn it on for a source you move on every
-            %   frame. A commit that moves it faster than 100 m/s still lands at once. To jump
-            %   on purpose, set it off and on again in the frame of the move.
-            bwa_mex('source_set_glide', obj.e_.handle(), obj.handle, on);
-        end
-
         function setEarlyReflections(obj, on)
             %SETEARLYREFLECTIONS  Image-source early reflections, panned as point sources.
             bwa_mex('source_set_early_reflections', obj.e_.handle(), obj.handle, on);

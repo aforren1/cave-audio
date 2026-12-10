@@ -66,12 +66,7 @@ that are painful to debug, so they are non-negotiable:
    not acted on. Sound *buffers* additionally need the retire-ack handshake before
    the control thread frees them.
 6. **`CMD_COMMIT` defines frame coherence.** Position/pose write to *pending* fields;
-   only commit promotes them to *active*. The mixer reads only active fields. What this
-   protects: one frame's writes render together. The one deliberate exception is a GLIDE
-   voice (`bwa_source_set_glide`, per source, default off): it renders its OWN committed
-   positions a placement delay late, against the LIVE listener (committed or tracked), so a
-   glide source and the listener are not from one frame. A source that rides the listener
-   trails it by listener speed x delay with glide on.
+   only commit promotes them to *active*. The mixer reads only active fields.
 
 See `docs/concurrency.md` for the full model and reference code.
 
@@ -923,8 +918,7 @@ lower in every desktop count below; added 2026-10-15, the CI counts with it are 
 so every Windows count in this section is two higher than written; `denormal` came on 2026-12-07
 on EVERY platform, so every count in this section, on every platform, is one higher again, and
 `commit_stamped` on 2026-12-08 the same way, one more, and `doppler_stamped` the same day, one more
-again: `test_doppler_fft --stamped quick`, about 45 s on the dev box, run on Windows only so far, and
-`flyby_mod` on 2026-12-09, one more again, also run on Windows only), the six tracked-placement runs (`calibrate_track_settle`/
+again: `test_doppler_fft --stamped quick`, about 45 s on the dev box, run on Windows only so far), the six tracked-placement runs (`calibrate_track_settle`/
 `_ring`/`_bump`/`_refuse`/`_survey`/`_twist`) plus `calibrate_grid_rows`, the twelve optical-survey tests (`survey` plus eleven `speaker_survey_*`),
 and the four
 `example_*` runs (the console examples driven with `--tests`: offline sink, short waits), all
@@ -1148,24 +1142,6 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
   first version of that test passed with the thinning disabled. The same review found `tracked` meant "a tracker is attached",
   not "it has published": a silent Motive put the committed listener outside the snapshots.
   Unverified by ear, on a real device, on ARM.
-- **Glide is PER SOURCE and OFF by default (`bwa_source_set_glide`, 2026-12-09).** Placing every
-  source from the Doppler snapshots was built first as the default, and a review threw it out: a
-  set position no longer landed on the next block (53 to 107 ms late for a commit-on-change
-  client), a teleport swept through the head (+15 dB), and one hitch held placement 107 ms
-  late for 12 s. Glide voices have their own placement clock (rt.c `off_p`), a 100 m/s jump
-  rule (3 m at 30 Hz is 90 m/s and still glides). A play is COLD (on its commit, as glide on is)
-  except a retrigger of a HEARD voice (CMD_PLAY's `heard`: playing, first block mixed, gate open,
-  no stop or pause of voice, group or engine; a play earlier in the SAME drain that found it heard
-  counts, `Voice.heard_drain`, because behind a deep pull two frames' plays share a drain and the
-  second used to start cold, -253 cents a block): a pooled Doppler source that joined its history
-  swept 50 to 250 cents, and a moving source starting from silence pays a one-delay hold (31 mm
-  at 2 m/s) instead. The listener is live for every voice: a
-  listener read at the placement time was built and cut the same day (the listener history
-  has no jump rule, so a listener teleport read +13 to +18 dB), and a rider now trails by
-  34 mm rms (56 worst) at 3 m/s. `test_flyby_mod --hash` beside the HEAD DLL matches on 216 glide-off scenes (a 28-seed multi-voice A/B in review matched too). A
-  modulation metric passes a FROZEN source: pair it with a motion floor. The binding spellings:
-  `SourceBase.glide` / `Glide` (Unity), `BwaSource.glide` (Godot), `bGlide` / `SetGlide`
-  (Unreal, NOT COMPILED), `setGlide` (web, both layers); Python and MATLAB have `glide` too.
 - **The client's frame time is public, `bwa_commit_stamped(e, frame_time_seconds)`, and NO
   BINDING PASSES ONE BY DEFAULT (2026-12-08).** The four engine bindings first stamped every
   frame with a host clock, and the owner turned that into an opt-in the same day, on the
@@ -1351,8 +1327,8 @@ Regression-preventing gotchas. Each has bitten before or guards a real invariant
   wired per-file in CMake, where source properties are directory-scoped so one entry covers every
   target compiling that file. The list is `rt.c`, `stream.c`, `assets.c`, `fdn.c`, `natnet.c`,
   `engine.c`, `null_sink.c`, `profile_self.c`, `steam_scene.c`, `steam_path.c`, `steam_reflect.c`,
-  plus `test/os_test.c`, `test/natnet_test.c`, `test/audio_sink_test.c`,
-  `test/rt_feature_test.c` and `test/flyby_mod_test.c`. Miss one and the error is a confusing `<stdatomic.h> is not yet
+  plus `test/os_test.c`, `test/natnet_test.c`, `test/audio_sink_test.c` and
+  `test/rt_feature_test.c`. Miss one and the error is a confusing `<stdatomic.h> is not yet
   supported`, pointing at the header rather than at the missing flag. The list is deliberately
   MSVC-only, so a platform sink MSVC never compiles stays off it however many atomics it carries:
   `jack_sink.c`, `alsa_sink.c`, `aaudio_sink.c`, `coreaudio_sink.c` and `worklet_sink.c` all use

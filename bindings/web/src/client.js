@@ -73,13 +73,6 @@ export class ClientSource extends ClientHandle {
   setSpread(amount) { return this.engine.invoke("source_set_spread", this.handle, amount); }
   setSize(radiusM) { return this.engine.invoke("source_set_size", this.handle, radiusM); }
   setPaused(on) { return this.engine.invoke("source_set_paused", this.handle, on); }
-  /**
-   * Glide, for a source you `setPosition` on every frame. Off (the default), a position lands on
-   * the block after its `pushFrame()` and the source stands still until the next one. On, the
-   * engine places it between your frames, about one frame late. A frame that moves it faster
-   * than 100 m/s still lands at once. An ordinary call message: the frame slab does not carry it.
-   */
-  setGlide(on) { return this.engine.invoke("source_set_glide", this.handle, on); }
   isPlaying() { return this.engine.invoke("source_is_playing", this.handle); }
   async destroy() {
     this._alive = false;

@@ -111,9 +111,8 @@ pass `--temp` to `bwa_calibrate` once and the layout remembers it. Do not copy o
 
 ## The frame time
 
-`bwa_commit_stamped` puts your frame's own time on a commit. The Doppler delay and the
-placement of glide sources read it, and the commit still lands at once
-([api.md](./api.md#stamp-the-commit-with-your-frame-time)).
+`bwa_commit_stamped` puts your frame's own time on a commit. Only Doppler reads it, and the
+commit still lands at once ([api.md](./api.md#stamp-the-commit-with-your-frame-time)).
 
 The frame time is opt-in. With nothing set, every binding commits with `bwa_commit`, and the
 engine times each commit itself, when the call is made. That clock cannot step, stand still or
@@ -378,14 +377,6 @@ The snippet shows the essential calls. The shipped `Bwa.cs` binds every `BWA_API
   (metric radius), `bwa_source_set_extent` (`Emitter.Extent`: anisotropic
   width/height), and `bwa_source_set_attenuation_override`
   (`Emitter.SetAttenuationOverride`: per-source distance curve; `ref <= 0` clears).
-- **Glide**: `bwa_source_set_glide` (`glide` on every source component, under **Motion**, and
-  `SourceBase.Glide` from script). It is off by default: a position lands on the next block.
-  Turn it on for a source whose Transform moves on every frame, and the engine places it
-  between your frames, about one frame late
-  ([api.md](./api.md#glide-place-a-moving-source-between-commits)). A frame that moves it
-  faster than 100 m/s still lands at once. To jump on purpose, set `Glide` false and true
-  again in the frame of the move. The field alone is read at create and on an inspector edit,
-  so a script uses the property.
 - **Occlusion + directivity**: `bwa_source_set_occlusion` /
   `bwa_source_get_occlusion`, `bwa_source_set_occlusion_manual` (game-driven
   occlusion; **works without the Steam Audio build**),
@@ -1086,9 +1077,7 @@ Three choices make it work without hardware:
   EditMode turns no frames, so it can never report a completion.
 - **The offline sink.** The suite sets `sink = Null`, which is the shipping topology minus the
   device: a real audio thread, a real command ring, real event rings. `Manual` has no audio thread
-  and has to be pumped with `bwa_render_block`, which the binding does not bind. One file is the
-  exception: `GlideTests.cs` runs the `Engine` on `Manual` and pumps blocks through its own
-  P/Invoke, because what glide does can only be read from rendered blocks.
+  and has to be pumped with `bwa_render_block`, which the binding does not bind.
 - **The staged DLL.** `bindings/unity/Runtime/Plugins/x86_64/bw_audio.dll` is build output. The
   `bw_audio` target copies it there after every build, so `cmake --build` followed by `ctest` runs
   against the engine that build produced. There is no copy step to forget.
@@ -1290,12 +1279,7 @@ and `BwaEngine.get_ended_this_frame()` / `get_looped_this_frame()` hand back THI
 draining again. `get_ended_events_dropped()` and `get_loop_events_dropped()` carry the running
 dropped totals. `BwaEmitter` gains `set_region_frames` / `set_region_seconds`, and every source
 gains `set_channel` with `BwaSource.CHANNEL_AUTO`, and `set_onset_ramp` / `get_onset_ramp` (the
-5 ms onset envelope; off for verbatim playback). Every source also has `glide`, a property in
-the **Motion** group (`set_glide` / `get_glide`, and the `glide` key of `get_desc`). It is off
-by default. Turn it on for a node that moves on every frame, and the engine places the source
-between your frames, about one frame late
-([api.md](./api.md#glide-place-a-moving-source-between-commits)). The playground turns it on
-for its source. `BwaBed` carries the same region pair,
+5 ms onset envelope; off for verbatim playback). `BwaBed` carries the same region pair,
 plus `play_at` / `play_loop` / `stop_at` and the `finished` / `looped` signals. The unit lives in the region call's name for
 the reason `seek_frames` carries one: the seconds spelling differs from the frames one by a
 factor of the sample rate. `BwaEngine.get_dsp_time_frames()` / `get_dsp_time_seconds()` is the same
@@ -1441,14 +1425,6 @@ your clock, so the offset from `time.perf_counter` (or any experiment clock you 
 dsp-sample clock is a measurement with a stated error bound rather than the estimator the game
 bindings run per frame.
 
-**Glide is `Source.glide`**, a read-write property (`PushSource` has it too), and
-`_bwa.source_set_glide` in the raw layer. It is off by default: a position you set lands on the
-next block. Turn it on for a source you move on every commit of an animation loop, and the
-engine places it between your commits, about one commit interval late
-([api.md](./api.md#glide-place-a-moving-source-between-commits)). In the default
-commit-per-write mode each position write is its own commit, so the interval is the time
-between your writes.
-
 `render_block` returns a **read-only numpy view of the engine's own buffer**, valid until the next
 call. That is the one place this binding hands out memory it does not own, and it is what makes an
 offline render cost no copy. Pass `copy=True` when you keep the block.
@@ -1510,12 +1486,6 @@ between two reads of your clock, and reports the sandwich width as the error bou
 Psychtoolbox's `GetSecs` when that is usable, because that is what the rest of the experiment times
 against, and to a monotonic `tic`/`toc` otherwise.
 
-**Glide is `src.setGlide(true)`** on a `Source` or a `PushSource`, and
-`bwa_mex('source_set_glide', h, src, tf)` in the raw layer. A method, not a property, like the
-other per-source switches of this layer. The meaning is the engine's: off by default, and on
-for a source you move on every commit
-([api.md](./api.md#glide-place-a-moving-source-between-commits)).
-
 `render_block` returns an `[nframes, channels]` `single` matrix, and it is a **copy** where
 Python's is a view. An `mxArray` cannot alias memory the engine owns and overwrites. The copy costs
 one `memcpy` and no transpose, because the engine's planar block already has MATLAB's column-major
@@ -1546,15 +1516,6 @@ converts the WebXR reference space itself (a 180 degree yaw, not a mirror). Ther
 page stages the pose and every moved source in a `SharedArrayBuffer` slab, and `pushFrame()` sends
 one message that the control side applies as one commit. The commit carries no time unless you
 set `engine.frameTime` ([The frame time](#the-frame-time)).
-
-**Glide is `source.setGlide(true)`**, on the page-side source (a promise, an ordinary call
-message) and on `engine.js`'s `Source`. The raw call is `source_set_glide`. It is off by
-default: a position you stage lands on the block after its `pushFrame()`. Turn it on for a
-source you `setPosition` on every frame, and the engine places it between your frames, about
-one frame late ([api.md](./api.md#glide-place-a-moving-source-between-commits)). `pushFrame()`
-sends nothing in a frame where nothing moved, so the commit interval glide sees is the time
-between frames that moved something. The playground and the XR page turn it on for their
-source.
 
 `bwa_set_output_capture` is absent from both layers. Tap the output with `outputNode()` instead.
 
@@ -1617,13 +1578,6 @@ What differs, and why:
 
 `bwa_set_output_capture` is not wrapped, for the reason every binding gives: its callback runs on
 the audio thread. `bwa_render_block` is, as `ABwaEngine::RenderBlock`.
-
-**Glide is `bGlide`** on every source component, in the **Propagation** category beside
-`bDoppler`, and `SetGlide` from Blueprint or C++. It is off by default: a position lands on the
-next block. Turn it on for a component that moves on every frame, and the engine places the
-source between your frames, about one frame late
-([api.md](./api.md#glide-place-a-moving-source-between-commits)). The property is read at
-create and on a Details edit, so call `SetGlide` to change it at run time.
 
 ### The seam
 

@@ -1147,7 +1147,6 @@ static void build_engine(int mode) {
 
     src  = bwa_source_create(e);  bwa_source_play(e, src,  sig_snd(), true);
     refl = bwa_source_create(e);  bwa_source_play(e, refl, sig_snd(), true);
-    bwa_source_set_glide(e, refl, true);         /* it follows src, which glides (switch_scene) */
     g_bed = bwa_bed_create(e);
     bwa_source_set_gain(e, refl, 0.0f);
     if (mode == 1) bwa_source_set_reverb(e, src, rev_on);
@@ -1182,17 +1181,6 @@ static void switch_scene(int idx) {
     bwa_source_desc sd;
     bwa_source_preset(BWA_SRC_DEFAULT, &sd);
     sd.gain = SRC_GAIN;
-    /* Every scene moves src once per video frame (an orbit, the fly-by, a drag). Glide places it
-     * along those commits: without it the gains step at the frame rate, which a tone turns into
-     * sidebands. A scene change puts src somewhere else, and that must not be rendered as a
-     * path: whether the jump rule sees it depends on the distance and the frame rate (100 m/s
-     * is 1.7 m at 60 Hz and 0.7 m at 144), so it is made a jump on purpose, glide off and on
-     * again. The source then starts on the first position the new scene commits. refl gets
-     * the same (build_engine turned its glide on; off is a no-op on a new source). */
-    bwa_source_set_glide(e, src, false);
-    bwa_source_set_glide(e, refl, false);
-    bwa_source_set_glide(e, refl, true);
-    sd.glide = true;
     bwa_source_apply(e, src, &sd);
     bwa_source_set_orientation(e, src, 0.0f, 0.0f, 0.0f, 1.0f);   /* clear any aim left by the directivity scene */
     bwa_bed_stop(e, g_bed);                                       /* the bed scene's field (its KNOBS reset below) */

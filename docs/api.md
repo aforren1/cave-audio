@@ -290,8 +290,7 @@ cheaper, works in no-SDK builds). Details in [spatialization.md](./spatializatio
   fields; commit promotes them all to *active* as one snapshot, so the mixer never
   renders a moved listener against a not-yet-moved source. Once per frame, last
   (see [Frame boundary](#frame-boundary)). `bwa_commit_stamped` is the same commit with your
-  frame's time attached, for Doppler and for
-  [glide](#glide-place-a-moving-source-between-commits) sources.
+  frame's time attached, for Doppler.
 
 The full model (rings, snapshot, lifetimes) is [concurrency.md](./concurrency.md).
 
@@ -394,7 +393,6 @@ bwa_source_set_early_reflections(e, s, true);              // wall bounces, pann
 bwa_source_set_reverb(e, s, true);                         // feed the FDN's aux send
 bwa_source_set_reverb_distance(e, s, true);                // far = wetter
 bwa_source_set_doppler(e, s, true);                        // it is going to move
-bwa_source_set_glide(e, s, true);                          // ...every frame: place it between commits
 bwa_source_play(e, s, hum, true);
 
 // per frame: move it, and the acoustics follow
@@ -410,9 +408,6 @@ bwa_commit(e);
   absorption: the carpet floor kills the floor slap, the brick walls keep their treble.
 - **Only the position updates per frame.** Reflection delays glide and gains ramp, so bounces
   bend instead of stepping, and the FDN send follows distance on the audio thread.
-- **[Glide](#glide-place-a-moving-source-between-commits) is for a source that moves
-  every frame.** Without it the source stands still between your commits. With it the source
-  trails its commits by about 24 ms at 60 Hz.
 - **Leave `bwa_reflections_config` alone here.** The Steam reflection bed also renders early
   reflections; running it with the ISM plays them twice (the engine warns once through
   `bwa_last_error`).
@@ -1306,7 +1301,6 @@ bwa_source bwa_source_create(bwa_engine* e);                  // handle returned
 void     bwa_source_destroy(bwa_engine* e, bwa_source s);
 void     bwa_source_set_priority(bwa_engine* e, bwa_source s, int priority);  // 0 = expendable .. 255 = protected (default 128)
 void     bwa_source_set_pos (bwa_engine* e, bwa_source s, float x, float y, float z); // ROOM space, RH
-void     bwa_source_set_glide(bwa_engine* e, bwa_source s, bool on);               // its commits are a MOTION (default off)
 void     bwa_source_set_gain(bwa_engine* e, bwa_source s, float linear);
 void     bwa_source_fade_to (bwa_engine* e, bwa_source s, float gain, float seconds); // engine-side timed fade
 void     bwa_source_fade_out(bwa_engine* e, bwa_source s, float seconds);             // fade to 0, then stop
@@ -1335,129 +1329,6 @@ bool     bwa_play_oneshot(bwa_engine* e, bwa_sound snd, float x, float y, float 
 (a new sound replaces the old, un-paused at frame 0); the same `bwa_sound` can play on any number
 of sources at once. And mind the near-namesakes: `bwa_source_set_pos` is the **spatial** position,
 `bwa_source_get_playhead_frames` the **content** position: unrelated readouts.
-
-### Glide: place a moving source between commits
-
-```c
-void bwa_source_set_glide(bwa_engine* e, bwa_source s, bool on);   // default off; also bwa_source_desc.glide
-```
-
-A position you set lands on the next audio block after its `bwa_commit`, and the source stands
-there until your next commit. That is the default, and it is the right contract for a source you
-place. For a source you move every frame it is a staircase at your frame rate. On anything tonal
-you hear it as roughness: a 1 kHz tone that passes the head at 7.8 m/s reads -29 dBc of
-sidebands at 60 Hz commits.
-
-Glide tells the engine that this source's commits are samples of a motion. The audio thread
-then places the source every block on the path through its commits, a short delay behind the
-newest one. From a real-time 60 Hz loop the same pass reads -46 to -68 dBc, depending on how
-evenly your commits arrive, and -79 with your [frame time](#stamp-the-commit-with-your-frame-time) on the
-commit.
-
-Turn glide on for a source you animate every frame. Leave it off for a source you place. The
-call is per-frame safe and takes effect on the next block.
-
-**Glide off is the engine without the call.** A commit lands on the next block, and the render
-is the same samples, bit for bit.
-
-**With glide on:**
-
-- **The position is heard late.** The placement delay is one commit interval plus your usual
-  commit lateness plus 2 ms, and at most 150 ms. This is how far the rendered position trails
-  the true motion, on 256-frame blocks unless noted:
-
-  | Client | Trails by |
-  |---|---|
-  | A commit on every block | 7 ms |
-  | 120 Hz | 13 to 18 ms |
-  | 90 Hz | 18 to 23 ms |
-  | 60 Hz | 23 to 29 ms |
-  | 60 Hz on 64-frame blocks | 19 to 21 ms |
-  | 60 Hz on 1024-frame blocks | 24 to 40 ms |
-  | 60 Hz, commits 0 to 5 ms late | 28 to 33 ms |
-  | 30 Hz | 39 to 44 ms |
-  | 60 Hz, the device pulls 2048 frames at a time | 61 to 65 ms |
-  | 60 Hz, 0.1 s after one 100 ms hitch | 104 ms |
-  | 60 Hz, 0.5 s after it | 28 ms |
-
-  A range is over where your frames fall against the blocks. One slow frame is forgotten within half a second. Two slow frames inside 4 s are taken as
-  your cadence, and the delay stays long until 4 s pass without one.
-- **Positions must change on every commit to gain.** The engine interpolates between your
-  commits and adds nothing. A physics body that steps at 50 Hz under 60 Hz commits repeats one
-  position every sixth frame, so the source stops and starts: -38 dBc where a new position
-  per frame reads -78. Interpolate a physics transform to the frame before you set it.
-- **A client that commits only on a change hears each change stretched.** The time since your
-  last commit is the interval. A 1 m step 100 ms after the last commit is a 1 m glide that
-  lands 107 ms after its commit. Glide is for motion, not for steps.
-- **A commit that moves the source faster than 100 m/s is a jump.** It lands on the next block,
-  as with glide off. Anything slower is a path, however far. The speed is the distance over
-  the time since the snapshot before (commits within 1 ms share one), so the line is about
-  0.83 m at 120 Hz, 1.67 m at 60 Hz and 3.3 m at 30 Hz. On `BWA_SINK_MANUAL` without a frame
-  time that interval is a whole number of blocks: at 60 Hz on 256-frame blocks the line is
-  1.60 m or 2.13 m, and at 120 Hz 0.53 m or 1.07 m, frame by frame. A 3 m move through the head in one commit jumps at 60 Hz. At 30 Hz it is
-  90 m/s and glides: it passes 0.19 m from the head and is 18 dB louder on the way than at
-  either end (rolloff 2).
-- **To jump on purpose, turn glide off and on again in the frame of the move:**
-
-  ```c
-  bwa_source_set_glide(e, s, false);
-  bwa_source_set_pos(e, s, x, y, z);
-  bwa_source_set_glide(e, s, true);
-  bwa_commit(e);                       // lands on the next block, then follows the motion again
-  ```
-
-  A commit more than 150 ms after the last one is not stretched: the move lands at once, or
-  all of it but the part one placement delay covers.
-- **A frame time that restarts moves the source.** When the playout restarts on a
-  [stepped clock](#stamp-the-commit-with-your-frame-time), a glide source jumps by its speed
-  times the delay in one block: 0.17 m at 7 m/s, and 0.4 to 0.7 m behind 2048- to 4096-frame
-  device pulls. One commit without a time among stamped ones does the same.
-- **A play starts where the source is committed.** `bwa_source_play` puts the source on
-  its committed position, as turning glide on does, and the Doppler line starts on that
-  distance. Move a pooled source and play it in one frame, and nothing glides or sweeps.
-- **A retrigger of a source you can hear stays on its path.** It does not jump and does
-  not stall.
-- **A moving source that starts to play from silence holds for one placement delay.** It
-  starts on its commit, ahead of its path, and follows once the delay has passed: at 2 m/s
-  on 60 Hz frames it starts 31 mm ahead and is back on the path 3 blocks (16 ms) later.
-  Its Doppler pitch starts as it does with glide off. Silence means stopped or ended, a
-  stop and a play in one frame, a `bwa_source_play_at` that has not started, or a pause of
-  the source, its group or the engine in force when the play lands.
-- **The listener is never delayed.** Every source, glide or not, is solved against the live
-  listener: your newest committed pose, or the tracked head. Only the glide source's own
-  position is late, so it sits about one placement delay behind a moving listener's frame.
-  A listener move lands on the next block for every source, however far.
-- **A still source under a moving listener gains nothing.** It renders the same samples with
-  glide on and off.
-- **Leave glide off for a source attached to the listener or the camera.** With glide on, a
-  source that rides 1 m ahead of a listener at 3 m/s trails its place by 34 mm rms, 56 mm at
-  worst, and reads -37 dBc in the direct binaural field. At 1.5 m/s it trails by 17 mm rms,
-  28 mm at worst, and reads -43. With glide off it holds its offset exactly and reads -88.
-- **Turning glide on starts from the committed position.** The source is on it for that
-  commit, then follows the path one delay behind. Turning glide off puts the source on its
-  committed position at the next block. With Doppler on, turning glide on in mid-flight
-  blips the pitch: 1.8 cents at 3 m/s, 4.1 at 7 m/s. Turning it off does not.
-- **A moving glide source is solved every block**, where a step source is solved once per
-  commit: 3.1 times as many gain solves at 60 Hz on 256-frame blocks. 32 moving voices on 24
-  speakers cost 87 us a block against 79 with DBAP, 96 against 80 with SPCAP, and 68 against
-  55 with VBAP. MDAP spread costs the most, because each solve is 13 panner solves: 8 moving
-  voices cost 69 us against 37, 84 percent more. A glide source at rest costs what a step
-  source does.
-
-What glide does not fix, on the same probe:
-
-- **VBAP** stops at -37 dBc. Its gains have a corner at every triangle edge.
-- **Large blocks.** The engine solves once per block and ramps between: -55 at 1024-frame
-  blocks.
-- **`BWA_SINK_MANUAL` without a frame time.** `bwa_commit` has no clock there, so your frame
-  times round to the block: -55 to -60 at 60 Hz and -46 to -48 at 120 Hz on the speaker bus,
-  depending on where your frames fall against the blocks. Commit on every block, or pass your frame
-  time.
-- **Point voices in `BWA_PROFILE_BINAURAL`** read -18 with glide on and -14 to -17 with it
-  off. The per-voice HRTF sets that floor.
-
-[spatialization.md](./spatialization.md#glide-a-moving-source-between-commits) has the rules
-and the tables.
 
 **Starts are click-free.** Every `play` / `play_at` / `play_loop` fades in over a fixed 5 ms raised
 cosine from its start sample. The shape is the same at every block size and wherever a scheduled
@@ -1941,7 +1812,7 @@ What has **no** bed alias, and why:
 
 | not aliased | reason |
 |---|---|
-| `set_pos`, `set_glide`, `set_spread`, `set_extent`, `set_size`, `set_proximity`, `set_attenuation_override`, `set_doppler`, `set_air_absorption` | a bed is world-locked and carries no position, so nothing distance- or direction-derived applies |
+| `set_pos`, `set_spread`, `set_extent`, `set_size`, `set_proximity`, `set_attenuation_override`, `set_doppler`, `set_air_absorption` | a bed is world-locked and carries no position, so nothing distance- or direction-derived applies |
 | `set_occlusion`, `set_occlusion_manual`, `set_directivity`, `set_orientation` (the quaternion one) | same reason. `bwa_bed_set_orientation` is a different call: it rotates the recorded soundfield, not a dipole axis |
 | `set_reverb`, `set_reverb_send`, `set_reverb_distance`, `set_early_reflections`, `set_pathing` | the bed decode never writes the aux bus those sends read |
 | `set_channel` | a bed decodes to all speakers by definition, and the gain solve returns before the route is consulted |
@@ -2179,10 +2050,7 @@ void bwa_commit_stamped(bwa_engine* e, double frame_time_seconds);
 
 Call one of them once per frame after pushing all source and listener updates. It promotes this
 frame's position/pose to a coherent snapshot (so the audio thread never mixes a
-moved listener against a not-yet-moved source) and drains the event ring. The snapshot
-takes effect on the next block. A
-[glide](#glide-place-a-moving-source-between-commits) source is the one exception: it renders
-its own committed positions a placement delay later, against the live listener.
+moved listener against a not-yet-moved source) and drains the event ring.
 
 ### Stamp the commit with your frame time
 
@@ -2190,13 +2058,11 @@ Most clients do not need this call. `bwa_commit` times each commit itself, and o
 that leaves 0.1 to 0.2 cents rms of pitch error on a fast fly-by. `bwa_commit_stamped` serves
 two cases:
 
-- **An offline render on `BWA_SINK_MANUAL` with Doppler or glide sources.** The engine has no
-  clock there, so your frame times round to the block: up to 1.9 cents rms of pitch error at
-  1024-frame blocks, and 0.05 with your frame time. A glide source reads -51 to -61 dBc of
-  modulation at 60 Hz there, and -79 with your frame time.
+- **An offline render on `BWA_SINK_MANUAL` with Doppler sources.** The engine has no clock
+  there, so your frame times round to the block: up to 1.9 cents rms at 1024-frame blocks.
+  With your frame time it is 0.05.
 - **A commit that trails its frame by a varying few ms**, on a device. That costs about 0.5
-  cents rms, and your frame time removes 0.4 of it. A glide source whose commits run 0 to
-  5 ms late reads -46 dBc, and -79 with your frame time.
+  cents rms, and your frame time removes 0.4 of it.
 
 Nobody has listened to either difference. No binding passes a time unless you turn it on.
 
@@ -2205,13 +2071,10 @@ animated. The commit takes effect now, exactly like `bwa_commit`. The time sched
 To schedule, use `bwa_source_play_at` and `bwa_source_stop_at`, which count frames on the DSP
 clock.
 
-Two things read the time: the Doppler delay, and the placement of
-[glide](#glide-place-a-moving-source-between-commits) sources. Both follow your committed
-positions against time, so the engine has to know when each commit's positions were sampled.
-`bwa_commit` uses the moment you called it. A render loop does not reach its commit at the same
-point of every frame, and that timing error comes out as pitch wobble on a Doppler source and
-as a rougher path on a glide source. Pass the frame's own time and it is gone. A source with
-neither on does not read the time.
+Only Doppler reads the time. A Doppler source's delay follows your committed positions against
+time, so the engine has to know when each commit's positions were sampled. `bwa_commit` uses the
+moment you called it. A render loop does not reach its commit at the same point of every frame,
+and that timing error comes out as pitch wobble. Pass the frame's own time and it is gone.
 
 Pitch error of a 1 kHz source passing at 7.8 m/s, in cents rms, 60 Hz frames unless noted:
 
@@ -2527,15 +2390,12 @@ block from the committed positions.
   delay reads the committed positions a little in the past, interpolated between commits. So the
   pitch trails the motion by about one commit interval plus one block (24 ms at 60 Hz on 256-frame
   blocks), longer for a few seconds after a hitch, never more than 150 ms. Gains and panning do
-  not wait, unless the source has
-  [glide](#glide-place-a-moving-source-between-commits) on: then they follow the same
-  commits, on a steady client at the same delay. Three things to know:
+  not wait. Three things to know:
   - Commit the listener and the sources together, once per frame. Commits less than 1 ms apart
     count as one. A listener committed later than its sources moves on a different snapshot, and a
     source that rides with it then wobbles.
   - A play starts at rest. Move a pooled source and play it in the same frame, and the move is not
-    rendered as motion. A retrigger of a glide source you can hear is the exception: it keeps
-    the motion it has.
+    rendered as motion.
   - A gap of more than 150 ms between commits is a jump. The delay glides to the new distance.
 
   Where the time comes from: `bwa_commit` uses the moment you call it, and
@@ -2734,9 +2594,9 @@ true: the desc was valid, the source was not. `bwa_source_get_desc` returns fals
 because there is nothing to report.
 
 **Cost.** `bwa_source_apply` is per-frame safe and non-blocking, like the setters it wraps, and it
-is **one** command on the ring for the sixteen knobs the audio thread owns. That matters:
+is **one** command on the ring for the fifteen knobs the audio thread owns. That matters:
 `bwa_play_oneshot` already documents dropping when the ring is momentarily full, so a
-sixteen-command spawn is real pressure. Steal priority is control-side state and costs nothing.
+fifteen-command spawn is real pressure. Steal priority is control-side state and costs nothing.
 Occlusion, pathing registration and directivity go to the sims, not the ring. Directivity is the one
 call that can cost a second ring slot, and only when the pattern actually changes, so an ordinary
 omni source stays at one command.
@@ -2769,7 +2629,6 @@ at the engine default. Where a value had to be picked it is an **endpoint the AB
 | `air_absorption` | off | **on** | off | off | off |
 | `proximity` | off | **on** | off | off | off |
 | `doppler` | off | off | off | off | off |
-| `glide` | off | off | off | off | off |
 | `loudness_comp` | off | off | off | off | off |
 | `early_reflections` | off | off | off | off | off |
 | `pathing` | off | off | off | off | off |
@@ -2796,8 +2655,6 @@ Why each non-default value:
   keeps the minimum out of the way.
 - **Doppler stays off everywhere**, including `PROP`. The header calls it best for fast movers and
   subtle for slow ones, and "prop" says nothing about speed. Turn it on for the ones that move.
-- **Glide stays off everywhere**, for the same reason, and because it changes when a set position
-  is heard. Turn it on for the sources you move every frame.
 - **Early reflections stay off everywhere.** They need a room and cost O(N) in sources, so they are
   an explicit per-source opt-in, not something a preset spends. Applying a desc that asks for them
   with no room set leaves them off, says so in `bwa_last_error`, and applies the rest.

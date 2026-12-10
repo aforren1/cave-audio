@@ -79,12 +79,6 @@ public:
 	bool bLoudnessComp = false;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Propagation")
 	bool bProximity = false;
-	/** For a source that moves every frame. Off, a new position lands on the next audio block
-	 *  and the source stands still until the next frame. On, the engine places it between your
-	 *  frames, about one frame late (24 ms at 60 Hz). A move faster than 100 m/s in one frame
-	 *  still lands at once. Change it at run time with SetGlide. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Propagation")
-	bool bGlide = false;
 
 	// ---- the source-generic control surface ----
 
@@ -122,10 +116,6 @@ public:
 	void SetReflectionSend(float Level);
 	UFUNCTION(BlueprintCallable, Category = "BwAudio")
 	void SetAirAbsorption(bool bOn);
-	/** Glide on or off, live. To jump a glide source on purpose, call this with false and then
-	 *  true in the frame of the move: the new position then lands on the next block. */
-	UFUNCTION(BlueprintCallable, Category = "BwAudio")
-	void SetGlide(bool bOn);
 	/** Pause in place, click-free. A paused source still reads as playing. */
 	UFUNCTION(BlueprintCallable, Category = "BwAudio")
 	void SetPaused(bool bInPaused);
