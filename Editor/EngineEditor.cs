@@ -152,17 +152,16 @@ namespace BwAudio.EditorTools
                 else if (!File.Exists(full) && a.fallbackProfile == BwaFallbackProfile.Binaural)
                     EditorGUILayout.HelpBox(
                         "Speaker layout not found. The engine will look for it here:\n\n" + full +
-                        "\n\nOn the primary device this scene will NOT start: bwa_start refuses a " +
-                        "failed layout load (BWA_ERR_LAYOUT). The Binaural desk fallback runs without " +
-                        "the file, on the built-in default grid.", MessageType.Warning);
+                        "\n\nOn the primary device this scene will NOT start: the engine refuses a " +
+                        "failed layout load. The Binaural desk fallback runs without the file, on " +
+                        "the built-in default grid.", MessageType.Warning);
                 else if (!File.Exists(full))
                     EditorGUILayout.HelpBox(
                         "Speaker layout not found. The engine will look for it here:\n\n" + full +
-                        "\n\nAn explicit layout MUST load: bwa_start refuses a failed load with " +
-                        "BWA_ERR_LAYOUT, so this scene will start with NO AUDIO. Create the " +
-                        "Assets/StreamingAssets folder and put the layout there (the field is a path " +
-                        "relative to it) — or clear the field to run the engine's built-in default " +
-                        "26-speaker grid deliberately.", MessageType.Error);
+                        "\n\nAn explicit layout MUST load, so this scene will start with NO AUDIO. " +
+                        "Create the Assets/StreamingAssets folder and put the layout there (the " +
+                        "field is a path relative to it), or clear the field to run the engine's " +
+                        "built-in default 26-speaker grid deliberately.", MessageType.Error);
             }
 
             if (!SinkFitsTarget(a.sink))
@@ -182,10 +181,9 @@ namespace BwAudio.EditorTools
             if (a.feedListener && a.listener == null && string.IsNullOrEmpty(a.listenerName) &&
                 Engine.ListenerProvider == null)
                 EditorGUILayout.HelpBox(
-                    "Feed Listener is on but no listener Transform is assigned — the listener will never " +
-                    "move from the array centroid, and every source will be panned for a head that never " +
-                    "moves. Assign the tracked head, or turn Feed Listener off to let the engine read " +
-                    "NatNet itself.", MessageType.Warning);
+                    "Feed Listener is on but no listener Transform is assigned, so the listener never " +
+                    "moves from the array centroid. Assign the tracked head, or turn Feed Listener " +
+                    "off to let the engine read NatNet itself.", MessageType.Warning);
 
             if (a.profile != BwaProfile.Cave && a.enableRoomBox == false && a.enableReflections)
                 EditorGUILayout.HelpBox(
@@ -266,7 +264,7 @@ namespace BwAudio.EditorTools
             var kind = live ? MessageType.Info : MessageType.Warning;
             EditorGUILayout.HelpBox(
                 $"profile: {a.ActiveProfile}\n" +
-                $"backend: {backend}{(live ? "" : "  (SILENT — no audio device)")}\n" +
+                $"backend: {backend}{(live ? "" : "  (SILENT: no audio device)")}\n" +
                 $"channels: {a.ChannelCount}\n" +
                 $"active voices: {a.ActiveVoices}", kind);
 
@@ -280,19 +278,19 @@ namespace BwAudio.EditorTools
                 switch (a.TrackerStatus)
                 {
                     case BwaTrackerState.Live:
-                        msg = "tracker: LIVE — head pose is arriving and current."; tk = MessageType.Info; break;
+                        msg = "tracker: LIVE. Head pose is arriving and current."; tk = MessageType.Info; break;
                     case BwaTrackerState.NoData:
-                        msg = "tracker: NO DATA — no frames arriving. Check Motive is streaming, the network/" +
+                        msg = "tracker: NO DATA. No frames arriving. Check Motive is streaming, the network/" +
                               "interface, and the data port or multicast group. The listener is frozen at its " +
                               "last pose.";
                         tk = MessageType.Warning; break;
                     case BwaTrackerState.NoBody:
-                        msg = "tracker: NO BODY — frames are arriving but the followed rigid body has no pose. " +
+                        msg = "tracker: NO BODY. Frames are arriving but the followed rigid body has no pose. " +
                               "Check the rigid body id/name, or the head is occluded right now. The listener is " +
                               "frozen at its last pose.";
                         tk = MessageType.Warning; break;
                     default:
-                        msg = "tracker: DISCONNECTED — the NatNet connect did not succeed (see the console). The " +
+                        msg = "tracker: DISCONNECTED. The NatNet connect did not succeed (see the console). The " +
                               "listener stays at the committed/default pose.";
                         tk = MessageType.Warning; break;
                 }

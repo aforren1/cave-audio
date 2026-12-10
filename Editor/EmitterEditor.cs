@@ -39,7 +39,7 @@ namespace BwAudio.EditorTools
             // Fill every knob above from one of the engine's own source presets (bwa_source_preset).
             // It writes the FIELDS, undoably, rather than configuring the source behind the inspector's
             // back — the fields stay the source of truth. Nothing in that table is measured: it is a
-            // starting point, not a recommendation (https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md, "What each preset rests on").
+            // starting point, not a recommendation (https://github.com/aforren1/cave-audio/blob/cf09f64155c1/docs/api.md, "What each preset rests on").
             EditorGUILayout.Space();
             using (new EditorGUILayout.HorizontalScope())
             {
@@ -67,7 +67,7 @@ namespace BwAudio.EditorTools
 
             if (e.spread > 0f && e.sizeMeters > 0f)
                 EditorGUILayout.HelpBox(
-                    "Spread and Size both set. They don't add up — the engine takes the WIDER of the two, " +
+                    "Spread and Size both set. They don't add up: the engine takes the WIDER of the two, " +
                     "and Size (a physical radius) usually wins as the listener gets close. Pick one.",
                     MessageType.Info);
 
