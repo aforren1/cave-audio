@@ -107,7 +107,7 @@ The build fails early, with a message that names these paths, when a file is mis
 >   application to third parties.
 > - **To ship**, the application needs an engine that is not under GPLv3: a build with the ASIO
 >   SDK under Steinberg's proprietary license, and `bw_audio` and these plugins under other terms
->   from their copyright holder. See [`docs/build.md`](https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/build.md).
+>   from their copyright holder. See [`docs/build.md`](https://github.com/aforren1/cave-audio/blob/cf09f64155c1/docs/build.md).
 >
 > This is a summary and not legal advice. Read the current
 > [Unreal Engine EULA](https://www.unrealengine.com/eula/unreal) before you distribute anything.
@@ -197,7 +197,7 @@ audio with one of the two ways above.
 Hear it first: place a **BwAudio Minimal Orbit** actor in an empty level and press Play. A click
 orbits your head for six seconds, in the binaural profile, on the default output device, whatever
 the project's machine settings are. It is the
-same demo every binding of this engine ships (see [docs/integration.md](https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/integration.md),
+same demo every binding of this engine ships (see [docs/integration.md](https://github.com/aforren1/cave-audio/blob/cf09f64155c1/docs/integration.md),
 "The minimal example"), so the bindings can be compared by ear. It needs no audio file.
 
 Then set up a level: **Tools > BwAudio > Create CAVE Rig**. It creates:
@@ -233,7 +233,16 @@ The parts:
    properties of every selected source in one undo step. The presets are starting points, not
    measured values.
 3. The engine runs the **centralized per-frame push**: every source, then the listener, then one
-   `bwa_commit`. Components never push or commit by themselves.
+   commit. Components never push or commit by themselves. By default the commit carries no
+   time (`bwa_commit`). Turn **Stamp Frame Time** on (`bStampFrameTime`, in the **Doppler**
+   group) and it carries `UWorld::GetRealTimeSeconds` (`bwa_commit_stamped`), so a Doppler
+   source's pitch does not follow how long the tick took. To use another clock, set the static
+   `FBwaCluster::FrameTimeProvider`. Setting it is an opt-in by itself, whatever the switch
+   says. Return NaN from it to commit with no time. Under a fixed time step no world clock is
+   real time, so set a provider then or leave the frame time off. The clock rule, and when the
+   frame time is worth it, are in
+   [docs/integration.md](https://github.com/aforren1/cave-audio/blob/cf09f64155c1/docs/integration.md#the-frame-time). This path has not been
+   compiled against Unreal yet.
 
 ### NatNet on a machine with several network adapters
 
@@ -514,7 +523,7 @@ The command line is the other way to get sound at a desk, for one launch and wit
 `-BwaProfile=Binaural -BwaSink=Auto -BwaDevice=default`. It does not turn the tracker off. In a
 level with **Feed Listener** off, the engine then tries to connect to Motive.
 
-[docs/integration.md](https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/integration.md#test-a-rig-scene-at-your-desk) lists what the
+[docs/integration.md](https://github.com/aforren1/cave-audio/blob/cf09f64155c1/docs/integration.md#test-a-rig-scene-at-your-desk) lists what the
 device check can and cannot see.
 
 ### A cluster rehearsal at a desk

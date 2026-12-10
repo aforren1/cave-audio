@@ -548,7 +548,7 @@ TArray<FString> FBwaEditorChecks::EngineProblems(const ABwaEngine* A)
 			else if (S.FallbackProfile == EBwaFallbackProfile::Binaural)
 			{
 				Out.Add(FString::Printf(TEXT("WARNING: speaker layout not found. The engine will look for it here:\n%s\nOn the primary device this "
-					"level will NOT start (BWA_ERR_LAYOUT). The Binaural desk fallback runs without the file, on the default grid."), *Full));
+					"level will NOT start. The Binaural desk fallback runs without the file, on the default grid."), *Full));
 			}
 			else
 			{

@@ -1,6 +1,6 @@
-bw_audio for Unreal Engine 0.25.0
-commit b636e45faa0b20dd66daa7c597990eb63b371376
-engine 0.25.0 (bw_audio.dll, Windows x64, with Steam Audio linked statically inside it)
+bw_audio for Unreal Engine 0.26.0
+commit cf09f64155c1b401fe7ad11a252ed4166510ec98
+engine 0.26.0 (bw_audio.dll, Windows x64, with Steam Audio linked statically inside it)
 
 Install: copy BwAudio/ and BwAudioNDisplay/ into your project's Plugins folder and build the
 project. Both plugins are source: Unreal compiles them with the project, so the project needs

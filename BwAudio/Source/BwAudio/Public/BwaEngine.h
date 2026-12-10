@@ -1,7 +1,7 @@
 // BwaEngine.h - the manager. ONE ABwaEngine per world. It owns the native engine handle, loads
 // assets, and runs the CENTRALIZED per-frame push: every source, then the listener, then one
 // bwa_commit, so every block the audio thread sees is internally consistent. Components never
-// push or commit by themselves. See https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/integration.md, "Unreal".
+// push or commit by themselves. See https://github.com/aforren1/cave-audio/blob/cf09f64155c1/docs/integration.md, "Unreal".
 //
 // The shape, and why:
 //
@@ -41,6 +41,7 @@
 #include "BwaRoom.h"
 #include "BwaStatics.h"
 #include "BwaTypes.h"
+#include <limits>
 #include "BwaEngine.generated.h"
 
 class ABwaEngine;
@@ -221,6 +222,18 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Output", meta = (ClampMin = "0.001", ClampMax = "1", EditCondition = "bLimiter"))
 	float LimiterCeiling = 0.891251f;
 
+	// ---- Doppler (live: read at every frame's commit) ---------------------------------------------
+
+	/** Off (the default): each frame's commit carries no time (bwa_commit) and the native engine
+	 *  times it itself. That clock cannot step, stand still or run at a scale. On: the commit
+	 *  carries the world's real time, UWorld::GetRealTimeSeconds (bwa_commit_stamped), so a Doppler
+	 *  source's pitch does not follow how long the tick took. Worth it for an offline render on
+	 *  the manual sink, or when the tick time varies by milliseconds and the device pulls are
+	 *  shallow. Not under a fixed time step, where no world clock is real time. A
+	 *  FBwaCluster::FrameTimeProvider stamps with its own clock whatever this says. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Doppler")
+	bool bStampFrameTime = false;
+
 	// ---- Panning (all live: edit in PIE, or set and call ApplyLiveSettings) ----------------------
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning")
@@ -237,8 +250,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning")
 	float SpcapDensity = 0.f;
 	/** DBAP only: the exponent on DBAP's weight toward the source's bearing, ((1 + cos)/2)^p. 1 is the
-	 *  default cardioid; higher takes energy off the speakers behind the listener (4 is the value
-	 *  under trial against SPCAP). 0 or less = 1. Not part of a setup preset. */
+	 *  default cardioid; higher takes energy off the speakers behind the listener. 0 or less = 1.
+	 *  Not part of a setup preset. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning", meta = (ClampMin = "0", ClampMax = "64"))
 	float DbapDirectionExponent = 1.f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning")
@@ -248,7 +261,7 @@ public:
 	/** Widen sources that come close to the head. Meters; 0 = off. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning", meta = (ClampMin = "0"))
 	float NearSpreadRadius = 0.f;
-	/** Widen sources aimed where the array has no speaker. 1 = the honest width; 0 = off. */
+	/** Widen sources aimed where the array has no speaker. 1 = the width derived from the gap; 0 = off. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BwAudio|Panning", meta = (ClampMin = "0", ClampMax = "2"))
 	float HoleSpread = 0.f;
 	/** m/s. 343 = air, 1480 = underwater. Doppler and reflection delays glide to a change. */
@@ -494,6 +507,10 @@ public:
 	int32 GetStaticRebuilds() const { return StaticRebuilds; }
 	/** How many times the late-bound listener search has run. */
 	int32 GetListenerSearches() const { return ListenerSearches; }
+	/** The frame time the last commit carried, in seconds, or NaN when it carried none: the
+	 *  default (bStampFrameTime off and no FBwaCluster::FrameTimeProvider), before the first
+	 *  commit, or a provider that returned NaN. A diagnostic. */
+	double GetLastFrameTime() const { return LastFrameTime; }
 	/** The component the fed listener is bound to right now, or null (the player camera, or none). */
 	USceneComponent* GetBoundListener() const { return BoundListener.Get(); }
 	/** Follow this component as the listener, ahead of every other source. Null clears it. */
@@ -661,6 +678,8 @@ private:
 	TWeakObjectPtr<USceneComponent> ListenerOverride;
 	TWeakObjectPtr<USceneComponent> BoundListener;
 	int32 ListenerSearches = 0;
+	double FrameTimeSeconds() const;
+	double LastFrameTime = std::numeric_limits<double>::quiet_NaN();
 	double ListenerSearchNext = 0.0, ListenerSearchSince = -1.0;
 	bool bListenerSearchWarned = false;
 	bool bListenerOutside = false, bSpeakerBoxValid = false, bListenerArmed = false, bListenerSeen = false;

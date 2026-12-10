@@ -73,6 +73,29 @@ struct BWAUDIO_API FBwaCluster
 	 *  audio, and only while Unreal feeds the pose. */
 	static TFunction<USceneComponent*(UWorld*)> ListenerProvider;
 
+	/** The FRAME TIME an engine hands the native engine with each frame's commit, in seconds.
+	 *  The frame time is OPT-IN, and setting this is an opt-in by itself: a provider's time is
+	 *  used whatever ABwaEngine::bStampFrameTime says. Null (the default) leaves the choice to
+	 *  that switch: off, a commit carries no time; on, it carries the world's real time,
+	 *  UWorld::GetRealTimeSeconds. Return NaN to commit with no time.
+	 *
+	 *  What the time is for: a Doppler source's delay follows the committed positions, and the
+	 *  native engine has to know WHEN each set of positions was sampled. Without a time it uses
+	 *  the moment the pump reached the commit, which moves within the frame by however long the
+	 *  tick took, and that error is audible as pitch wobble. The time schedules nothing: the
+	 *  commit still takes effect at once.
+	 *
+	 *  A replacement clock must be REAL time (one second per second of audio: no time dilation,
+	 *  no pause) in which your motion is smooth. A constant offset is fine, so a predicted display
+	 *  time works. UWorld::GetTimeSeconds is the wrong clock: under a time dilation of 0.5 it
+	 *  would double every moving source's Doppler shift. The built-in clock is not real time
+	 *  either under a fixed time step (-benchmark, -fixedtimestep, Movie Render Queue): set this
+	 *  then, or leave the frame time off. A clock that steps or runs at the wrong rate costs more
+	 *  pitch than a good one saves (https://github.com/aforren1/cave-audio/blob/cf09f64155c1/docs/integration.md, "The frame time").
+	 *
+	 *  Asked once per frame, on the game thread, on the node that owns audio. */
+	static TFunction<double(UWorld*)> FrameTimeProvider;
+
 	/** Install or remove (null) the toolkit integration. One at a time: the last call wins. The
 	 *  caller keeps ownership and must clear it before the object dies. */
 	static void SetProvider(IBwaClusterProvider* Provider);
@@ -81,6 +104,6 @@ struct BWAUDIO_API FBwaCluster
 	/** The process-wide answer (sources 1 to 3 above). OutWhy says which source decided. */
 	static bool AskOwnsAudio(FString& OutWhy);
 
-	/** Clear both overrides. Tests call it; a project sets its overrides once per process. */
+	/** Clear the three overrides. Tests call it; a project sets its overrides once per process. */
 	static void ResetOverrides();
 };

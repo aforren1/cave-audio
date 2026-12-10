@@ -18,6 +18,7 @@
 #include "Misc/Paths.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include <limits>
 
 namespace
 {
@@ -1331,6 +1332,26 @@ void ABwaEngine::UnregisterBed(UBwaAmbisonicBedComponent* Bed)
 	if (Cur && Cur->Get() == Bed) BedsByHandle.Remove(Bed->GetNativeHandle());
 }
 
+// The time a frame's commit carries: WHEN the transforms it commits were sampled. NaN, which is
+// the default, means none: the frame time is opt-in (bStampFrameTime, or a
+// FBwaCluster::FrameTimeProvider, which is an opt-in by itself).
+//
+// The world's REAL time is the one Unreal clock that fits. It is the sum of the frame deltas the
+// world was ticked with before time dilation and the delta clamp, so it is the time the frame's
+// motion is smooth in (an actor moves by velocity x DeltaSeconds, and DeltaSeconds is that same
+// delta dilated), and it runs at one second per second like the audio does. It also keeps running
+// through a pause, where the positions hold still and the right Doppler shift is none.
+// GetTimeSeconds fails the second half: under a dilation of 0.5 the actors really do cross the
+// room at half speed, and a dilated clock would hide that from the Doppler shift.
+// FPlatformTime::Seconds() fails the first: the pump runs after every tick group, so "now" is the
+// frame's start plus however long the tick took, which is the jitter the time exists to remove.
+double ABwaEngine::FrameTimeSeconds() const
+{
+	UWorld* World = GetWorld();
+	if (FBwaCluster::FrameTimeProvider) return FBwaCluster::FrameTimeProvider(World);
+	return bStampFrameTime && World ? World->GetRealTimeSeconds() : std::numeric_limits<double>::quiet_NaN();
+}
+
 void ABwaEngine::Pump()
 {
 	check(IsInGameThread());
@@ -1356,7 +1377,11 @@ void ABwaEngine::Pump()
 		}
 	}
 	PushExtraListeners();                                                   // ...the other occupants...
-	bwa_commit(Handle);                                                     // ...then ONE atomic snapshot.
+	// ...then ONE atomic snapshot. With no frame time (the default) it is the plain bwa_commit,
+	// spelled out so a reader does not have to know what the stamped call does with a NaN.
+	LastFrameTime = FrameTimeSeconds();
+	if (FMath::IsNaN(LastFrameTime)) bwa_commit(Handle);
+	else                             bwa_commit_stamped(Handle, LastFrameTime);
 
 	// Only THEN the event drains: bwa_commit runs the pass that fills both rings, so polling
 	// before it reads a frame-old picture. The drains are the only feed of OnFinished and OnLoop.
