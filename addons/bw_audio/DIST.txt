@@ -1,5 +1,5 @@
-bw_audio for Godot 0.25.0
-commit b636e45faa0b20dd66daa7c597990eb63b371376
+bw_audio for Godot 0.26.0
+commit cf09f64155c1b401fe7ad11a252ed4166510ec98
 
 Install: copy addons/bw_audio/ into your Godot project, then enable nothing - a GDExtension
 loads on project open. Restart the editor after copying. To hear it work, open

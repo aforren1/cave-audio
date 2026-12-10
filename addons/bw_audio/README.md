@@ -242,10 +242,31 @@ executable, or stage them into `user://` at startup. (Same trap as Unity's
 ## The frame
 
 **One node pushes everything.** Each `_process`, `BwaEngine` pulls every registered
-emitter's transform, pushes the listener pose, then calls `bwa_commit` once. Emitters
+emitter's transform, pushes the listener pose, then commits once. Emitters
 deliberately do *not* push themselves. The commit is what defines frame coherence, so
 everything it covers has to be sampled together. Otherwise you can commit a frame where the
 listener moved but some sources had not.
+
+**The commit carries no time by default** (`bwa_commit`). Turn `stamp_frame_time` on and it
+carries the frame's time (`bwa_commit_stamped`), so a Doppler source's pitch does not follow
+where in the frame `BwaEngine` ran. The time is `BwaEngine`'s own running sum of the `_process`
+delta with `Engine.time_scale` divided out: the clock your motion is smooth in, in real seconds.
+To use another clock, set `frame_time_provider` from a script. Setting it is an opt-in by
+itself, whatever the switch says:
+
+```gdscript
+engine.stamp_frame_time = true                                          # the built-in clock
+engine.frame_time_provider = func() -> float: return my_clock_seconds   # real, unscaled time
+engine.frame_time_provider = func() -> float: return NAN                # commit with no time
+engine.frame_time_provider = Callable()                                 # back to the switch
+```
+
+`get_last_frame_time()` reads back what the last commit carried, `NAN` for none. Leave the
+frame time off under a fixed frame step (Movie Maker, `--fixed-fps`) and behind deep device
+buffers. A node moved in `_physics_process` moves in physics-rate steps, and no frame time
+smooths that: turn on physics interpolation or move the emitter in `_process`. The clock rule,
+and when the frame time is worth it, are in
+[docs/integration.md](https://github.com/aforren1/cave-audio/blob/cf09f64155c1/docs/integration.md#the-frame-time).
 
 Godot has no `LateUpdate`, so freshness comes from `process_priority` instead.
 `BwaEngine` defaults to `1000`, so it runs after ordinary gameplay nodes. Coherence does
@@ -522,7 +543,7 @@ print(BwaSource.get_preset(BwaSource.KIND_AMBIENCE))   # static: no engine neede
 
 The kinds are `KIND_DEFAULT`, `KIND_PROP`, `KIND_VOICE`, `KIND_AMBIENCE`, and `KIND_UI`. They
 name what a source **is**. Nothing in the table is measured: a kind differs from the default
-only where [docs/api.md](https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md) argues the case, and every other field sits at the
+only where [docs/api.md](https://github.com/aforren1/cave-audio/blob/cf09f64155c1/docs/api.md) argues the case, and every other field sits at the
 engine default.
 
 Position, orientation, and playback state are deliberately **out**. Position and orientation
@@ -539,7 +560,7 @@ what the engine is rendering.
 value does rather than just naming it. The short version: **Binaural** is the direct
 headphone render (the default, and what you want at a desk), **CaveSim** auditions the
 speaker array over those same headphones, **Cave** drives the rig and nothing else. On a
-machine with no rig, Cave is correctly, deliberately silent. [docs/api.md](https://github.com/aforren1/cave-audio/blob/b636e45faa0b/docs/api.md)
+machine with no rig, Cave is correctly, deliberately silent. [docs/api.md](https://github.com/aforren1/cave-audio/blob/cf09f64155c1/docs/api.md)
 has the full "pick by question, not habit" table.
 
 Whatever you pick, `get_audio_backend()` reports what actually happened, decode included:
