@@ -147,6 +147,9 @@ the same `setGlide`, and the raw call is `source_set_glide`.
 - Positions have to change on every frame, or the source stops and starts.
 - A frame that moves the source faster than 100 m/s lands at once.
 - To jump on purpose, call `setGlide(false)` and `setGlide(true)` around the move, in one frame.
+- Leave it off for a source attached to the listener or the camera (it trails them), and for
+  a source you place or teleport.
+- In the binaural profile it gains little on a point source: the per-voice HRTF sets the floor.
 
 It is an ordinary call message. The frame slab does not carry it. The playground and the XR page
 turn it on for their source. The delay table and the rest of the rules are in

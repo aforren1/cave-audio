@@ -199,6 +199,9 @@ places it between your commits, about one commit interval late. Glide is off by 
 - Positions have to change on every commit, or the source stops and starts.
 - A commit that moves the source faster than 100 m/s lands at once.
 - To jump on purpose, call `setGlide(false)` and `setGlide(true)` around the move, in one frame.
+- Leave it off for a source attached to the listener or the camera (it trails them), and for
+  a source you place or teleport.
+- In the binaural profile it gains little on a point source: the per-voice HRTF sets the floor.
 
 The delay table and the rest of the rules are in
 [docs/api.md](../../docs/api.md#glide-place-a-moving-source-between-commits).

@@ -321,6 +321,9 @@ your frames, about one frame late. Glide is off by default, and every source com
 - The component has to move on every frame, or the source stops and starts.
 - A frame that moves the source faster than 100 m/s lands at once.
 - To jump on purpose, call `SetGlide(false)` and `SetGlide(true)` in the frame of the move.
+- Leave it off for a source attached to the listener or the camera (it trails them), and for
+  a source you place or teleport.
+- In the binaural profile it gains little on a point source: the per-voice HRTF sets the floor.
 - At run time, call `SetGlide`. The property is read when the voice is created and on a
   Details edit.
 

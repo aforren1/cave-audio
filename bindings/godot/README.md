@@ -541,6 +541,9 @@ late. Glide is off by default, and every source class has it.
   interpolation for a body that moves in `_physics_process`: physics steps at its own rate.
 - A frame that moves the source faster than 100 m/s lands at once.
 - To jump on purpose, set `glide` to `false` and back to `true` in the frame of the move.
+- Leave it off for a source attached to the listener or the camera (it trails them), and for
+  a source you place or teleport.
+- In the binaural profile it gains little on a point source: the per-voice HRTF sets the floor.
 
 `get_desc()` carries it as the `glide` key. The playground turns it on for its source. The
 delay table and the rest of the rules are in

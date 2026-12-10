@@ -388,6 +388,9 @@ one frame late. Glide is off by default, and `PushEmitter` has it too.
   Rigidbody (`Rigidbody.interpolation`): physics steps at its own rate.
 - A frame that moves the source faster than 100 m/s lands at once.
 - To jump on purpose, set `Glide` to `false` and back to `true` in the frame of the move.
+- Leave it off for a source attached to the listener or the camera (it trails them), and for
+  a source you place or teleport.
+- In the `Binaural` profile it gains little on a point source: the per-voice HRTF sets the floor.
 - From a script, use the `Glide` property. The `glide` field is read when the voice is
   created and on an inspector edit.
 

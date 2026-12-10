@@ -1357,6 +1357,25 @@ commit.
 Turn glide on for a source you animate every frame. Leave it off for a source you place. The
 call is per-frame safe and takes effect on the next block.
 
+**When to use it.** Glide costs a late position (23 to 29 ms at 60 Hz) and more gain solves.
+It pays only where the staircase is audible:
+
+| Source | Glide | Why |
+|---|---|---|
+| Moves every frame, tonal or steady sound, on the array or in `CAVE_SIM` with DBAP or SPCAP | on | The case it is for: -29 dBc becomes -46 to -68 |
+| The same with VBAP | on, less gain | VBAP stops at -37 |
+| Placed, teleported, or pooled and played once where it is put | off | Nothing moves between commits |
+| Attached to the listener or the camera | off | It trails the listener by speed times the delay |
+| Still, under a moving listener | off | The listener is live either way: same samples |
+| Must be where you put it on the next block | off | Glide renders it one delay late |
+| Set only when it changes, not every frame | off | Each change is stretched over the time since the last commit |
+| Physics body that steps slower than your frames | off, or interpolate it first | A repeated position is a stop and a start |
+| Point source in `BWA_PROFILE_BINAURAL` | little gain | The per-voice HRTF sets the floor: -18 against -14 to -17 |
+
+The figures are one probe: a 1 kHz tone at 7.8 m/s, 0.8 m from the head. A slower or more
+distant source has a smaller staircase to begin with, and noise hides it better than a tone
+does. How slow is slow enough is not measured.
+
 **Glide off is the engine without the call.** A commit lands on the next block, and the render
 is the same samples, bit for bit.
 
