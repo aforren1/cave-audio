@@ -132,8 +132,13 @@ static void wb_commit(RtCore* rt, const WbCase* w, double stamp, uint32_t extra_
 
 /* Renders the case and returns the output's instantaneous frequency (f, one value per WB_HOP) and
  * the reference playback rate on the same grid (ref). Caller frees both. */
-static float wb_bus[BWA_DEFAULT_GRID * 1024];
+/* Sized for the largest block any case renders, and wb_render refuses a larger one. It was sized
+ * for 1024 while --stamped's pause rows render 2048: the overflow landed on padding under MSVC and
+ * on the st_* counters under clang, so the macOS run printed bus samples as cell counts and failed. */
+#define WB_MAX_NB 2048
+static float wb_bus[BWA_DEFAULT_GRID * WB_MAX_NB];
 static int wb_render(const WbCase* w, int snapshots, WbOut* o) {
+    if (w->nb == 0 || w->nb > WB_MAX_NB) { printf("wb_render: block %u is outside 1..%d\n", (unsigned)w->nb, WB_MAX_NB); return 0; }
     static Layout L; layout_default(&L);
     RtCore* rt = rt_create(8, 4, SR, BWA_DEFAULT_GRID);
     if (!rt) return 0;
