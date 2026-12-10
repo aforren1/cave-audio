@@ -4,6 +4,8 @@ All notable changes to `com.brainworks.bw_audio`.
 
 ## [Unreleased]
 
+## [0.26.0]
+
 ### Added: an opt-in frame time on the commit
 
 - `Engine.stampFrameTime` (off by default). On, `Engine.LateUpdate` commits with
